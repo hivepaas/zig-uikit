@@ -140,7 +140,16 @@ pub const View = struct {
     /// made it worth doing properly once the text itself drew correctly.
     pub fn caretX(self: View, b: usize) f32 {
         const sp = self.spanFor(b) orelse return self.right_edge;
+        return self.caretXIn(sp, b);
+    }
 
+    /// Where a caret before byte `b` sits **in a given stretch**.
+    ///
+    /// `caretX` picks the stretch; a selection names it, because the boundary
+    /// between two stretches is two different places on the screen and a
+    /// selection that ends there wants the end of the one it covered, not the
+    /// start of the one it did not.
+    pub fn caretXIn(self: View, sp: Span, b: usize) f32 {
         // The glyph whose cluster is the smallest one at or after `b`. In a
         // left-to-right stretch the clusters ascend along the array, so that
         // is the first match going forwards; in a right-to-left one they
@@ -200,6 +209,69 @@ pub const View = struct {
             (if (near) after else g.cluster)
         else
             (if (near) g.cluster else after);
+    }
+
+    /// The rectangles covering bytes `start..end`, one per direction stretch
+    /// the range touches, left to right.
+    ///
+    /// **Not one rectangle.** The bytes between two offsets are one run of
+    /// text and are not one run on the screen: a selection from the middle of
+    /// an English word to the middle of a Hebrew one covers two pieces with a
+    /// gap between them that belongs to neither. One rectangle around the
+    /// whole thing highlights text the user did not select, which is a lie
+    /// about what is about to be deleted.
+    ///
+    /// Returns how many there are, which may be more than `out.len`: the
+    /// first `out.len` are written and the caller knows it is short of room
+    /// rather than quietly losing the rest.
+    pub fn rangeRects(self: View, start: usize, end: usize, y: f32, h: f32, out: []Rect) usize {
+        const lo = @min(start, end);
+        const hi = @max(start, end);
+        if (hi <= lo) return 0;
+        var n: usize = 0;
+        for (self.spans) |sp| {
+            const a = @max(lo, sp.start);
+            const b = @min(hi, sp.end);
+            if (b <= a) continue;
+            const x0 = self.caretXIn(sp, a);
+            const x1 = self.caretXIn(sp, b);
+            if (n < out.len) out[n] = .{
+                .x = @min(x0, x1),
+                .y = y,
+                .w = @abs(x1 - x0),
+                .h = h,
+            };
+            n += 1;
+        }
+        return n;
+    }
+
+    /// One rectangle around all of `rangeRects`, without needing somewhere to
+    /// put them.
+    pub fn rangeBounds(self: View, start: usize, end: usize, y: f32, h: f32) Rect {
+        const lo = @min(start, end);
+        const hi = @max(start, end);
+        var left: f32 = 0;
+        var right: f32 = 0;
+        var any = false;
+        for (self.spans) |sp| {
+            const a = @max(lo, sp.start);
+            const b = @min(hi, sp.end);
+            if (b <= a) continue;
+            const x0 = self.caretXIn(sp, a);
+            const x1 = self.caretXIn(sp, b);
+            if (!any) {
+                left = @min(x0, x1);
+                right = @max(x0, x1);
+                any = true;
+            } else {
+                left = @min(left, @min(x0, x1));
+                right = @max(right, @max(x0, x1));
+            }
+        }
+        // An empty range is a caret, which is where it begins.
+        if (!any) return .{ .x = self.caretX(lo), .y = y, .w = 0, .h = h };
+        return .{ .x = left, .y = y, .w = right - left, .h = h };
     }
 
     /// Where glyph `i` ends: where the next one in scope starts, or the
@@ -406,18 +478,27 @@ pub const TextRun = struct {
         return @min(self.view(&one).byteAt(x) orelse len, len);
     }
 
-    /// The rectangle covering bytes `start..end`, relative to the run's
-    /// origin. A zero-width rectangle is a caret; a wide one is a selection.
+    /// The rectangles covering bytes `start..end`, relative to the run's
+    /// origin: one per direction stretch, left to right. See
+    /// `View.rangeRects`, including what the returned count means.
+    pub fn rangeRects(self: TextRun, start: usize, end: usize, out: []Rect) usize {
+        var one: [1]Span = undefined;
+        return self.view(&one).rangeRects(start, end, 0, self.height(), out);
+    }
+
+    /// One rectangle around all of them.
     ///
-    /// **One rectangle**, so a selection that crosses a direction boundary is
-    /// not this: the bytes between two offsets are not one stretch on screen
-    /// when half of them run the other way. That wants a rectangle per span,
-    /// the way a selection across a line break already wants one per line,
-    /// and it is said here rather than approximated.
+    /// What a protocol that asks for one gets -- `firstRectForCharacterRange:`
+    /// and its two cousins each want a single rectangle to put a candidate
+    /// window beside. It is the right answer to *that* question and the wrong
+    /// shape for a highlight: across a direction boundary it covers text
+    /// between the two ends that is not selected, which is a lie about what
+    /// is about to be deleted. Draw `rangeRects`; send this.
+    ///
+    /// A zero-width rectangle is a caret.
     pub fn rangeRect(self: TextRun, start: usize, end: usize) Rect {
-        const x0 = self.caretX(@min(start, end));
-        const x1 = self.caretX(@max(start, end));
-        return .{ .x = @min(x0, x1), .y = 0, .w = @abs(x1 - x0), .h = self.height() };
+        var one: [1]Span = undefined;
+        return self.view(&one).rangeBounds(start, end, 0, self.height());
     }
 };
 

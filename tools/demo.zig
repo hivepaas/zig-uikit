@@ -58,11 +58,14 @@ pub const Editable = struct {
     /// which line a byte is on is a fact about how the text was set, and this
     /// is where it is known. Valid until the next `refreshEditable`.
     wrapped: ?ui.text_layout.Wrapped = null,
-    /// Behind the text, so they are created before the label. Three,
-    /// because that is how many rectangles a selection is however many lines
-    /// it crosses: the rest of its first line, a block of the whole lines
-    /// between, and the start of its last. On one line only the first is used.
-    selection: [3]Overlay,
+    /// Behind the text, so they are created before the label.
+    ///
+    /// Eight, because a selection is one rectangle per direction stretch per
+    /// line it touches and this field is two lines of mostly one direction.
+    /// `Wrapped.rangeRects` says how many it needs, so a widget could size
+    /// the pool to the lines it has; a demo with a pool this size never finds
+    /// out, which is why it asks anyway and draws what fits.
+    selection: [8]Overlay,
     /// Under the provisional text while an input method is composing, and
     /// zero-width otherwise. `docs/text-and-accessibility.md` §2 says
     /// provisional text is drawn differently and is part of the laid-out
@@ -177,23 +180,22 @@ pub fn refreshEditable(
     // spliced in the macOS and Windows shape -- the provisional text is in the
     // document already -- so there the selection stays.
     //
-    // Across a line break it is three rectangles, whatever the number of
-    // lines: the rest of the first line to the field's edge, one block for
-    // every whole line between, and the last line up to the focus. The first
-    // two are a line pitch tall rather than a run tall, so the three abut
-    // instead of being stripes with the leading showing between them.
+    // One rectangle per direction stretch per line, which is the shape a
+    // selection actually has: across a line break it is one per line, and
+    // across a direction boundary it is two on the same line with the text
+    // between them left alone. `fill_to` highlights the break itself on a
+    // line the selection runs past, and the pitch makes consecutive lines
+    // abut instead of showing the leading between them as stripes.
     for (e.selection) |o| try placeOverlay(t, o, 0, 0, 0, e.run_h);
     if (doc.preedit.items.len == 0) {
         const sel = doc.selection();
-        const a = w.caret(sel.start);
-        const b = w.caret(sel.end);
-        if (a.y == b.y) {
-            try placeOverlay(t, e.selection[0], a.x, top + a.y, b.x - a.x, e.run_h);
-        } else {
-            const pitch = w.run.line_height;
-            try placeOverlay(t, e.selection[0], a.x, top + a.y, avail - a.x, pitch);
-            try placeOverlay(t, e.selection[1], 0, top + a.y + pitch, avail, b.y - a.y - pitch);
-            try placeOverlay(t, e.selection[2], 0, top + b.y, b.x, e.run_h);
+        var rects: [e.selection.len]ui.Rect = undefined;
+        const n = w.rangeRects(sel.start, sel.end, shown.text.len, .{
+            .fill_to = avail,
+            .pitch = w.run.line_height,
+        }, &rects);
+        for (rects[0..@min(n, rects.len)], 0..) |r, i| {
+            try placeOverlay(t, e.selection[i], r.x, top + r.y, r.w, r.h);
         }
     }
 
@@ -247,12 +249,11 @@ pub fn editableRangeRect(t: *const Tree, r: ui.Range) ui.Rect {
         const rr = t.text(e.label).rangeRect(r.start, r.end);
         return .{ .x = b.x + pad + rr.x, .y = b.y + pad + rr.y, .w = rr.w, .h = rr.h };
     };
-    const lo = @min(r.start, r.end);
-    const hi = @max(r.start, r.end);
-    const a = w.caret(lo);
-    const z = w.caret(hi);
-    const right = if (a.y == z.y) z.x else w.lines[w.lineOf(lo)].width;
-    return .{ .x = b.x + pad + a.x, .y = b.y + pad + a.y, .w = @max(0, right - a.x), .h = a.h };
+    // The part on the first line, which is what the three protocols that ask
+    // this question are each named for -- the candidate window opens beside
+    // where the composition starts.
+    const rr = w.rangeRect(r.start, r.end, w.lines[w.lines.len - 1].end + 1024);
+    return .{ .x = b.x + pad + rr.x, .y = b.y + pad + rr.y, .w = rr.w, .h = rr.h };
 }
 
 /// Where a point in layout units is in the editable field's text, or null
@@ -735,10 +736,16 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
     // positioning. The spacer is also why an overlay cannot start left of the
     // label: a negative fixed width clamps to zero.
     {
-        const field_text = "Nháy chuột vào đây: tiếng Việt";
-        const sel = "tiếng Việt";
-        const sel_start = std.mem.indexOf(u8, field_text, sel).?;
-        const sel_end = sel_start + sel.len;
+        // The selection runs from the start of `tiếng` to the middle of the
+        // Hebrew word, which is **two** rectangles with a gap between them:
+        // the two Hebrew letters that are not selected are drawn to the LEFT
+        // of the one that is, because that word runs the other way. One
+        // rectangle around the whole range would highlight them, and so say
+        // that the next keystroke deletes letters it will not touch.
+        const field_text = "Nháy chuột vào đây: tiếng אבג Việt";
+        const sel_start = std.mem.indexOf(u8, field_text, "tiếng").?;
+        // Two bytes into the Hebrew: one letter of it, the rightmost.
+        const sel_end = std.mem.indexOf(u8, field_text, "אבג").? + 2;
 
         const field = try textField(t, content);
         if (ui_font) |f| {
@@ -748,9 +755,15 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
             // glyph already in the atlas -- rather than the demo reaching into
             // the element's run after the fact.
             const run = try f.shape(atlas.?, field_text);
-            const r = run.rangeRect(sel_start, sel_end);
-            _ = try overlay(t, field, r.x, 0, r.w, r.h, run.height(), Color.hex(0x2F4B8F));
-            _ = try overlay(t, field, r.x + r.w, 0, 1, r.h, run.height(), Color.white);
+            var rects: [4]ui.Rect = undefined;
+            const n = run.rangeRects(sel_start, sel_end, &rects);
+            for (rects[0..@min(n, rects.len)]) |r| {
+                _ = try overlay(t, field, r.x, 0, r.w, r.h, run.height(), Color.hex(0x2F4B8F));
+            }
+            // The focus of the selection, which is inside the Hebrew word and
+            // so on the left-hand side of the letter it is before.
+            const cx = run.caretX(sel_end);
+            _ = try overlay(t, field, cx, 0, 1, run.height(), run.height(), Color.white);
         }
         _ = try label(t, field, ui_font, atlas, field_text, bright);
     }
@@ -806,7 +819,7 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         if (ui_font) |f| {
             const run = try f.shape(atlas.?, editable_initial);
             const h = run.height();
-            var sel: [3]Overlay = undefined;
+            var sel: @FieldType(Editable, "selection") = undefined;
             for (&sel) |*o| o.* = try overlay(t, field, 0, 0, 0, h, h, selection_color);
             // The same place and thickness as the composition row above.
             const under = try overlay(t, field, 0, run.ascent + 2, 0, 1, h, accent);

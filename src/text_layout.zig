@@ -280,6 +280,103 @@ pub const Wrapped = struct {
         return @min(hit, self.lineEnd(li, len));
     }
 
+    /// What a highlight needs beyond the bytes themselves.
+    pub const RectOptions = struct {
+        /// Extend the selection on a line it continues past to this x, so the
+        /// line break looks selected rather than leaving the highlight to
+        /// stop at the last word. Null measures only the text.
+        ///
+        /// The extension goes on the side the text runs *towards*: the right
+        /// of a left-to-right paragraph, the left of a right-to-left one,
+        /// because that is where the rest of the line is.
+        fill_to: ?f32 = null,
+        /// The height of a rectangle on a line the selection continues past:
+        /// the line pitch, so consecutive lines abut instead of showing the
+        /// leading between them as stripes. Zero takes the run's height,
+        /// which is right for the last line and leaves gaps above it.
+        pitch: f32 = 0,
+    };
+
+    /// The rectangles covering bytes `start..end`: one per direction stretch
+    /// per line, in reading order of lines and left to right within each.
+    ///
+    /// Returns how many there are, which may be more than `out.len` -- the
+    /// first `out.len` are written and the caller is told it is short rather
+    /// than losing the rest silently. A highlight that is quietly missing a
+    /// piece is worse than one that is not drawn: it says the text under it
+    /// will survive the next keystroke.
+    pub fn rangeRects(
+        self: Wrapped,
+        start: usize,
+        end: usize,
+        len: usize,
+        opts: RectOptions,
+        out: []Rect,
+    ) usize {
+        const lo = @min(@min(start, end), len);
+        const hi = @min(@max(start, end), len);
+        if (hi <= lo or self.lines.len == 0) return 0;
+
+        const run_h = self.run.ascent + self.run.descent;
+        const pitch = if (opts.pitch > 0) opts.pitch else run_h;
+        const rtl = self.run.base_level & 1 == 1;
+
+        const first = self.lineOwning(lo);
+        const last = self.lineOwning(hi - 1);
+
+        var n: usize = 0;
+        var i = first;
+        while (i <= last and i < self.lines.len) : (i += 1) {
+            const ln = self.lines[i];
+            // The line's bytes include the space it ends with, which is
+            // selected along with the break when the range runs past it.
+            const owned = self.lineSpan(i, len).end;
+            const a = @max(lo, ln.start);
+            const b = @min(hi, owned);
+            if (b <= a) continue;
+
+            var one: [1]Span = undefined;
+            const v = self.viewOfLine(i, &one);
+            const h = if (i < last) pitch else run_h;
+            const before = n;
+            n += v.rangeRects(a, b, ln.y, h, if (n < out.len) out[n..] else out[0..0]);
+
+            // The break itself. Only on a line the selection continues past,
+            // and only onto the side the rest of the line is on.
+            if (opts.fill_to) |fx| {
+                if (hi > owned and n > before and n <= out.len) {
+                    if (rtl) {
+                        const r = &out[before];
+                        const right = r.x + r.w;
+                        r.x = 0;
+                        r.w = right;
+                    } else {
+                        const r = &out[n - 1];
+                        r.w = @max(r.w, fx - r.x);
+                    }
+                }
+            }
+        }
+        return n;
+    }
+
+    /// One rectangle around the part of `start..end` on its first line.
+    ///
+    /// What `firstRectForCharacterRange:` and its two cousins ask for: a
+    /// single rectangle to put a candidate window beside. A highlight wants
+    /// `rangeRects`.
+    pub fn rangeRect(self: Wrapped, start: usize, end: usize, len: usize) Rect {
+        const lo = @min(@min(start, end), len);
+        const hi = @min(@max(start, end), len);
+        if (self.lines.len == 0) return .{ .x = 0, .y = 0, .w = 0, .h = self.run.height() };
+        const i = self.lineOwning(lo);
+        const ln = self.lines[i];
+        var one: [1]Span = undefined;
+        const v = self.viewOfLine(i, &one);
+        const b = @min(hi, self.lineSpan(i, len).end);
+        return v.rangeBounds(lo, @max(lo, b), ln.y, self.run.ascent + self.run.descent);
+    }
+
     fn lineEnd(self: Wrapped, i: usize, len: usize) usize {
         // The trailing spaces are on this line, but a caret dropped past the
         // end of it belongs before them: a click in the margin should land
@@ -1294,6 +1391,102 @@ test "a mixed paragraph that fits is one line, and its spans survive" {
     try testing.expectEqual(src.glyphs.len, w.lines[0].count);
     try testing.expectEqual(@as(usize, 3), w.lines[0].span_count);
     try testing.expectEqual(src.width, w.lines[0].width);
+}
+
+test "a selection across a line break is one rectangle per line" {
+    var b: Bits = .{};
+    defer b.deinit();
+    const s = "one two three";
+    const w = try b.run(s, 8 * adv);
+    try testing.expectEqual(@as(usize, 2), w.lines.len);
+
+    var rects: [8]Rect = undefined;
+    const n = w.rangeRects(4, 11, s.len, .{ .fill_to = 10 * adv, .pitch = 12 }, &rects);
+    try testing.expectEqual(@as(usize, 2), n);
+
+    // The first line from the fourth character to the field's edge, a line
+    // pitch tall so the two abut; the second from its start to the focus,
+    // which is a run tall because nothing is below it to meet.
+    try testing.expectEqual(@as(f32, 4 * adv), rects[0].x);
+    try testing.expectEqual(@as(f32, 0), rects[0].y);
+    try testing.expectEqual(@as(f32, 6 * adv), rects[0].w);
+    try testing.expectEqual(@as(f32, 12), rects[0].h);
+
+    try testing.expectEqual(@as(f32, 0), rects[1].x);
+    try testing.expectEqual(@as(f32, 12), rects[1].y);
+    try testing.expectEqual(@as(f32, 3 * adv), rects[1].w);
+    try testing.expectEqual(@as(f32, asc + desc), rects[1].h);
+
+    // Without a width to fill to, the first line stops where its text does.
+    const plain = w.rangeRects(4, 11, s.len, .{ .pitch = 12 }, &rects);
+    try testing.expectEqual(@as(usize, 2), plain);
+    try testing.expectEqual(@as(f32, 3 * adv), rects[0].w);
+
+    // A selection inside one line is one rectangle, and an empty one is none
+    // -- a caret is `caret`, not a selection of nothing.
+    try testing.expectEqual(@as(usize, 1), w.rangeRects(1, 3, s.len, .{}, &rects));
+    try testing.expectEqual(@as(usize, 0), w.rangeRects(3, 3, s.len, .{}, &rects));
+}
+
+test "a selection across a direction boundary is not one rectangle" {
+    // This is the whole reason the function returns a list. The range covers
+    // `e `, then the first two letters of the right-to-left word -- which are
+    // its two *rightmost* on screen. What is between them visually is the
+    // word's last letter, which is not selected.
+    var b: Bits = .{};
+    defer b.deinit();
+    const s = "one TWO three";
+    const src = try fakeMixedRun(s, 0, &.{
+        .{ .start = 0, .end = 4, .level = 0 },
+        .{ .start = 4, .end = 7, .level = 1 },
+        .{ .start = 7, .end = 13, .level = 0 },
+    }, &b.src, &b.src_spans);
+    const w = try wrap(testing.allocator, src, s, &b.buf, .{ .width = 8 * adv, .line_height = 12 });
+
+    var rects: [8]Rect = undefined;
+    const n = w.rangeRects(2, 6, s.len, .{}, &rects);
+    try testing.expectEqual(@as(usize, 2), n);
+
+    // Left to right: the Latin piece, then the right-to-left piece, with a
+    // character of daylight between them.
+    try testing.expectEqual(@as(f32, 2 * adv), rects[0].x);
+    try testing.expectEqual(@as(f32, 2 * adv), rects[0].w);
+    try testing.expectEqual(@as(f32, 5 * adv), rects[1].x);
+    try testing.expectEqual(@as(f32, 2 * adv), rects[1].w);
+    try testing.expect(rects[0].x + rects[0].w < rects[1].x);
+
+    // And the gap holds a glyph: the one the selection does not cover. A
+    // single rectangle around the two would highlight it, and so claim that
+    // the next keystroke will delete a letter it will not touch.
+    const gap_x = rects[0].x + rects[0].w;
+    const under = w.clusterAt(gap_x + adv / 2, 0, s.len);
+    try testing.expectEqual(@as(usize, 6), under);
+    try testing.expect(under < 2 or under >= 6);
+
+    // `rangeRect` is the bounding box, and says so: it covers the gap. It is
+    // the answer to a different question -- where to put a candidate window.
+    const one_rect = w.rangeRect(2, 6, s.len);
+    try testing.expectEqual(@as(f32, 2 * adv), one_rect.x);
+    try testing.expectEqual(@as(f32, 5 * adv), one_rect.w);
+}
+
+test "running out of room is reported rather than dropped" {
+    var b: Bits = .{};
+    defer b.deinit();
+    const s = "one two three";
+    const w = try b.run(s, 8 * adv);
+
+    var small: [1]Rect = undefined;
+    const n = w.rangeRects(0, s.len, s.len, .{ .pitch = 12 }, &small);
+    // Two lines, one rectangle of room: the count is what was needed, not
+    // what fitted, and the one that fitted is the first.
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expectEqual(@as(f32, 0), small[0].x);
+    try testing.expectEqual(@as(f32, 0), small[0].y);
+
+    // None of room at all is still counted, so a caller can ask first.
+    var none: [0]Rect = undefined;
+    try testing.expectEqual(@as(usize, 2), w.rangeRects(0, s.len, s.len, .{}, &none));
 }
 
 test "no width loses or duplicates a glyph of a mixed paragraph" {

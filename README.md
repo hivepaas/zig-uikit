@@ -10,10 +10,10 @@ A declarative GPU UI toolkit for Zig.
 > There are no widgets. Expect the API to change without notice.
 
 ```sh
-zig build test                           # 238 tests, no platform dependencies
+zig build test                           # 241 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png in software
 zig build bench -Doptimize=ReleaseFast   # what it costs
-zig build test-text                      # 27 tests, needs a font installed
+zig build test-text                      # 28 tests, needs a font installed
 zig build test-input                     # 14 tests, needs xkbcommon and a layout
 zig build check-macos                    # type-checks the macOS sources, from Linux
 zig build test-gpu                       # Vulkan: 8 tests; Metal: 11 tests
@@ -239,7 +239,7 @@ discovered later.
 
 ## Text
 
-`zig build test-text` — 27 tests, and they need a font installed, which is why
+`zig build test-text` — 28 tests, and they need a font installed, which is why
 they are not in `zig build test`.
 
 **HarfBuzz is in the first slice of text, not a later one.** The tempting
@@ -468,13 +468,32 @@ above was written down to catch.
 A click rounds the other way too: the left half of a letter means "after it"
 in right-to-left text, because the next letter is to its left.
 
-Two things are still not done. A **selection across a direction boundary** is
-not one rectangle, for the same reason one across a line break is not — the
-bytes between two offsets are not one stretch on screen. And a byte at a
-boundary has **two** valid caret positions, the end of one stretch and the
-start of the next; `caretX` takes the stretch that contains the offset, which
-keeps a caret moving forward as the offset grows and is one convention of
-several.
+**A selection is a list of rectangles, not one.** The bytes between two
+offsets are one run of text and are not one run on the screen: a selection
+from the middle of an English word to the middle of a Hebrew one covers two
+pieces, and what lies *between* them on screen is the rest of the Hebrew word,
+which is not selected. `rangeRects` returns one rectangle per direction
+stretch per line, in reading order; `rangeRect` is the box around them, which
+is the right answer to a different question — `firstRectForCharacterRange:`
+and its two cousins each want one rectangle to put a candidate window beside.
+Draw the first; send the second. Drawing the second says the next keystroke
+will delete letters it will not touch.
+
+![a selection that stops inside a Hebrew word, in two pieces](docs/demo.png)
+
+The demo's first field selects from `tiếng` to the middle of `אבג`: two
+highlights with the two unselected letters showing between them, and the
+caret on the left-hand side of the letter it is before.
+
+It returns **how many rectangles there are**, which can be more than the
+caller had room for, and writes the ones that fit. A highlight quietly
+missing a piece is worse than one that is not drawn at all, because it says
+the text under it will survive.
+
+One thing is still a convention rather than an answer: a byte at a boundary
+has **two** valid caret positions, the end of one stretch and the start of the
+next. `caretX` takes the stretch that contains the offset, which keeps a caret
+moving forward as the offset grows and is one convention of several.
 
 `src/offsets.zig` is the other half, and it is §1 of the spec made executable:
 

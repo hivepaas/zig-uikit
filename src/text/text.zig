@@ -1159,6 +1159,41 @@ test "a mixed-direction paragraph wraps, with a real font" {
     try testing.expect(pair.caret(two.len).x > pair.caret(first_word).x);
 }
 
+test "a selection across a direction boundary is two rectangles, with a real font" {
+    var lib = try Library.init();
+    defer lib.deinit();
+    var font = try openSans(&lib, testing.allocator);
+    defer font.deinit();
+    var atlas = try Atlas.init(testing.allocator, 512, 512);
+    defer atlas.deinit();
+
+    const s = "abc אבג def";
+    const run = try font.shape(&atlas, s);
+    const heb = std.mem.indexOf(u8, s, "אבג").?;
+
+    // From the middle of the Latin to the middle of the Hebrew: the letters
+    // the range does not cover are drawn *between* the two it does, because
+    // the second word runs the other way.
+    var rects: [8]ui.Rect = undefined;
+    const n = run.rangeRects(1, heb + 2, &rects);
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expect(rects[0].x + rects[0].w <= rects[1].x + 0.01);
+    try testing.expect(rects[0].w > 0 and rects[1].w > 0);
+
+    // The gap is real: the two rectangles cover less than the box around
+    // them, and what is in between is the rest of the Hebrew word.
+    const bounds = run.rangeRect(1, heb + 2);
+    try testing.expect(rects[0].w + rects[1].w < bounds.w - 0.01);
+    const gap_mid = rects[0].x + rects[0].w + (rects[1].x - rects[0].x - rects[0].w) / 2;
+    const under = run.clusterAt(gap_mid, s.len);
+    try testing.expect(under >= heb + 2 and under < heb + 6);
+
+    // A range inside one direction is one rectangle, and an empty one is
+    // none.
+    try testing.expectEqual(@as(usize, 1), run.rangeRects(0, 3, &rects));
+    try testing.expectEqual(@as(usize, 0), run.rangeRects(2, 2, &rects));
+}
+
 test "a character the family lacks is shaped by a font that has it" {
     // Noto Sans has no CJK, no Hebrew and no arrows; before this, all three
     // came out as the font's `.notdef` box and nothing said so.
