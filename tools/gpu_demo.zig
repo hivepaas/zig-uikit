@@ -69,19 +69,11 @@ pub fn main() !void {
     // done by hand at the one call site that needs it -- and it is why
     // `buildUi` leaves the field's text on one line: it has no width to wrap
     // to until this has happened.
-    var doc = ui.Document.init(gpa);
-    defer doc.deinit();
-    _ = try doc.insert(.application, demo.editable_initial);
-    // Outside the branch, because `demo.editable.wrapped` borrows them and
-    // the field outlives any block they could be scoped to.
-    var scratch: std.ArrayList(u8) = .empty;
-    defer scratch.deinit(gpa);
-    var wbuf: ui.text_layout.Buffers = .{};
-    defer wbuf.deinit(gpa);
-    if (fonts) |*f| {
-        try demo.refreshEditable(&t, f, &doc, &scratch, &wbuf);
-        _ = t.flush();
-    }
+    // The document, the scratch and the line buffers are the field's own, so
+    // there is nothing here but the call.
+    defer if (demo.editable) |*e| e.deinit();
+    try demo.refreshEditable(&t);
+    _ = t.flush();
 
     var scene = ui.Scene.init(gpa);
     defer scene.deinit();

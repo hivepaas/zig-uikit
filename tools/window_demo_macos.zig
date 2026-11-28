@@ -115,16 +115,16 @@ const Live = struct {
 const Field = struct {
     win: *mac.Window,
     t: *ui.Tree,
-    fonts: *demo.Fonts,
-    doc: *ui.Document,
-    shown: *std.ArrayList(u8),
-    buf: *ui.text_layout.Buffers,
+    /// The widget itself, which owns the document, the scratch the preedit is
+    /// spliced into and the line breaker's buffers. Four fields of this struct
+    /// used to be those three things and the fonts.
+    f: *ui.TextField,
 
     /// Shapes and wraps the field again, and hands the text target the new
-    /// line table -- `demo.editableLines` is null until the first wrap.
+    /// line table -- `TextField.lines` is null until the first wrap.
     fn refresh(self: *Field) !void {
-        try demo.refreshEditable(self.t, self.fonts, self.doc, self.shown, self.buf);
-        if (self.win.text) |*tt| tt.options.lines = demo.editableLines();
+        try self.f.refresh(self.t);
+        if (self.win.text) |*tt| tt.options.lines = self.f.lines();
     }
 };
 
@@ -138,8 +138,8 @@ fn syncField(ctx: ?*anyopaque) void {
 /// The text target for the field: the window edits its document while the
 /// field has focus, and has none otherwise.
 fn fieldTarget(f: *Field) mac.Window.TextTarget {
-    var tt: mac.Window.TextTarget = .{ .doc = f.doc, .rect = rangeRect, .hit = hitTest, .sync = syncField, .ctx = f };
-    tt.options.lines = demo.editableLines();
+    var tt: mac.Window.TextTarget = .{ .doc = &f.f.doc, .rect = rangeRect, .hit = hitTest, .sync = syncField, .ctx = f };
+    tt.options.lines = f.f.lines();
     return tt;
 }
 
@@ -199,14 +199,10 @@ const Focus = struct {
             if (self.press.armed == demo.button_node and self.press.over) p.background = ui.Color.hex(0x3A62C0);
             self.t.setPaint(demo.button_el, p);
         }
-        if (demo.editable) |ed| {
-            const c = if (self.node == demo.editable_node) demo.selection_color else ui.Color.hex(0x464A52);
-            for (ed.selection) |o| {
-                var p = self.t.paint(o.box);
-                p.background = c;
-                self.t.setPaint(o.box, p);
-            }
-        }
+        if (demo.editable) |*ed| ed.setSelectionColor(
+            self.t,
+            if (self.node == demo.editable_node) demo.selection_color else ui.Color.hex(0x464A52),
+        );
     }
 
     fn activate(self: *Focus, n: ui.access.NodeId) void {
@@ -302,7 +298,7 @@ fn checkPresentedFrame(
         // In pixels: the frame is two pixels per point, and the crop is of
         // the frame.
         const s = swapchain.scale;
-        const b = t.bounds(ed.field);
+        const b = t.bounds(ed.box);
         try demo.writeCrop(gpa, io, &fb, .{
             .x = b.x * s,
             .y = b.y * s,
@@ -613,7 +609,7 @@ fn layoutToGlobal(win: *mac.Window, p: ui.Point) CGPoint {
 }
 
 fn cursorScript(win: *mac.Window, t: *const ui.Tree) [6]CursorStep {
-    const f = t.bounds(demo.editable.?.field);
+    const f = t.bounds(demo.editable.?.box);
     const in_field: ui.Point = .{ .x = f.x + f.w / 2, .y = f.y + f.h / 2 };
     // Above the field, on the label that names it: content, not text.
     const off_field: ui.Point = .{ .x = f.x + 10, .y = f.y - 40 };
@@ -631,9 +627,9 @@ fn cursorScript(win: *mac.Window, t: *const ui.Tree) [6]CursorStep {
     };
 }
 
-fn hitTest(ctx: ?*anyopaque, doc: *const ui.Document, p: ui.Point, clamp: bool) ?ui.editing.Hit {
+fn hitTest(ctx: ?*anyopaque, _: *const ui.Document, p: ui.Point, clamp: bool) ?ui.editing.Hit {
     const f: *const Field = @ptrCast(@alignCast(ctx.?));
-    return demo.editableHit(f.t, doc.len(), p, clamp);
+    return demo.editableHit(f.t, p, clamp);
 }
 
 const MouseEv = struct { p: ui.Point, kind: mac.Window.MouseKind, clicks: u32 = 1, shift: bool = false };
@@ -676,7 +672,7 @@ fn clickScript(arena: std.mem.Allocator, t: *const ui.Tree, s: []const u8) ![]Cl
     const day_end = q.at("đây") + "đây".len;
     const tieng = q.at("tiếng");
     const colon_end = q.at(":") + 1;
-    const field = t.bounds(demo.editable.?.field);
+    const field = t.bounds(demo.editable.?.box);
 
     var steps: std.ArrayList(ClickStep) = .empty;
     const dbl = try arena.dupe(MouseEv, &.{
@@ -832,38 +828,22 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer scene.deinit();
     scene.setPixelScale(win.scale);
 
-    // The text the editable field holds, attached to the window so that the
-    // Mac's text system edits it directly.
-    var doc = ui.Document.init(gpa);
-    defer doc.deinit();
-
-    // Scratch for `displayText`, which the field now shapes instead of the
-    // document's own bytes. On this platform nothing is ever spliced -- marked
-    // text is written into the document -- so this stays empty here and is
-    // used on Wayland, where the preedit is not in the document. One call for
-    // both shapes is the point of that function.
-    var shown: std.ArrayList(u8) = .empty;
-    defer shown.deinit(gpa);
-    // The field's wrapped run, line table and direction spans. Owned here
-    // because `demo.editable` borrows them for as long as the field exists.
-    var wrapped: ui.text_layout.Buffers = .{};
-    defer wrapped.deinit(gpa);
-    _ = try doc.insert(.application, demo.editable_initial);
-    var field: Field = .{
-        .win = win,
-        .t = &t,
-        .fonts = &fonts,
-        .doc = &doc,
-        .shown = &shown,
-        .buf = &wrapped,
-    };
+    // The text the editable field holds is the widget's, and the widget is
+    // attached to the window so that the Mac's text system edits it directly.
+    // The document, the scratch `displayText` splices a preedit into and the
+    // line breaker's buffers were all declared here and are all inside the
+    // field now.
+    const ed = &(demo.editable orelse return error.NoFonts);
+    defer ed.deinit();
+    const doc = &ed.doc;
+    var field: Field = .{ .win = win, .t = &t, .f = ed };
     win.setTextTarget(fieldTarget(&field));
     defer win.setTextTarget(null);
     // Wrapped once before anything asks where the text is: `buildUi` set it
     // as one line, and the field's width is known now that it is laid out.
     try field.refresh();
     _ = t.flush();
-    at.setDocument(demo.editable_node, &doc);
+    at.setDocument(demo.editable_node, doc);
     at.setFocus(demo.editable_node);
     win.setAccessTarget(.{ .tree = &at, .layout = &t });
     defer win.setAccessTarget(null);
@@ -909,7 +889,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var keystroke_ns_worst: u64 = 0;
     var unhandled: u64 = 0;
     var atlas_uploads: u64 = 0;
-    var caret_visible = true;
     var capture_pending = false;
     var ax_typed: usize = 0;
     var live: Live = .{
@@ -1016,7 +995,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 at.deinit();
                 at = try ui.access.Tree.init(gpa, "zig-uikit");
                 try demo.buildUi(&t, &fonts);
-                at.setDocument(demo.editable_node, &doc);
+                at.setDocument(demo.editable_node, doc);
                 win.setAccessTarget(.{ .tree = &at, .layout = &t });
                 // The nodes were registered in the same order, so the ids
                 // are the same ones; the paint and the tree's focus are new.
@@ -1195,7 +1174,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 std.debug.print("  {s} -- {s}\n", .{ focus_steps[i], if (ok) "ok" else "WRONG" });
             }
             if (focus_at < focus_steps.len) {
-                const fb = t.bounds(demo.editable.?.field);
+                const fb = t.bounds(demo.editable.?.box);
                 const bb = t.bounds(demo.button_el);
                 const button_mid: ui.Point = .{ .x = bb.x + bb.w / 2, .y = bb.y + bb.h / 2 };
                 const label: ui.Point = .{ .x = fb.x + 10, .y = fb.y - 40 };
@@ -1313,15 +1292,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             }
             if (since > 10_000_000_000) break;
         }
-        if (demo.editable) |ed| {
-            const show_caret = win.focused and focus.node == demo.editable_node;
-            if (show_caret != caret_visible) {
-                caret_visible = show_caret;
-                t.setPaint(ed.caret.box, .{
-                    .background = if (caret_visible) demo.caret_color else ui.Color.rgba(0, 0, 0, 0),
-                });
-            }
-        }
+        ed.setCaretVisible(&t, win.focused and focus.node == demo.editable_node);
 
         // `--scroll`: checks first, one step every four frames, then 200
         // alternating 12-point trackpad scrolls through AppKit, one a frame,
@@ -1349,7 +1320,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 }
                 if (scroll_at < scroll_steps.len) {
                     const st = scroll_steps[scroll_at];
-                    const fb = t.bounds(demo.editable.?.field);
+                    const fb = t.bounds(demo.editable.?.box);
                     const at_p = if (st.over_field) ui.Point{ .x = fb.x + fb.w / 2, .y = fb.y + fb.h / 2 } else over_list;
                     _ = CGWarpMouseCursorPosition(layoutToGlobal(win, at_p));
                     win.postScroll(st.dy, st.precise);
@@ -1409,7 +1380,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // in it. A hit test against the field's rectangle, which is what
         // `editableHit` does when it is not clamping.
         if (sweep == 0) {
-            const over_text = inside and demo.editableHit(&t, doc.len(), .{ .x = px, .y = py }, false) != null;
+            const over_text = inside and demo.editableHit(&t, .{ .x = px, .y = py }, false) != null;
             const want_cursor = ui.cursor.forPointer(over_text, win.gesture != null);
             if (want_cursor != win.cursor) win.setCursor(want_cursor);
         }

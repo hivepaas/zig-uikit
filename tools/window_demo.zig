@@ -82,7 +82,7 @@ fn checkPresentedFrame(
     // compositor was handed. The caret is one pixel wide; in a 900x560
     // screenshot it is a claim nobody can check.
     if (crop) |path| if (demo.editable) |ed| {
-        const b = t.bounds(ed.field);
+        const b = t.bounds(ed.box);
         try demo.writeCrop(gpa, io, &fb, .{
             .x = b.x,
             .y = b.y - 30,
@@ -235,27 +235,22 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .h = @floatFromInt(swapchain.extent.height),
     });
 
-    // The text the editable field holds. `demo.buildUi` put the same string
-    // into the element, which is the one piece of duplication in this
-    // arrangement: the document is the truth and the element is a view of it,
-    // but the view has to exist before there is anything to drive it.
-    var doc = ui.Document.init(gpa);
-    defer doc.deinit();
-    _ = try doc.insert(.application, demo.editable_initial);
+    // The field's document, the field's layout buffers and the field's
+    // scratch for the spliced preedit all belong to the field now. What used
+    // to be twenty lines of them here is a pointer: the widget was built by
+    // `buildUi` with the same initial string, and this is the document that
+    // string went into.
+    //
+    // There is a `defer` missing on purpose -- `demo.editable.?.deinit()`
+    // frees all of it, and it is next to the tree's own teardown below.
+    const field = &(demo.editable orelse return error.NoFonts);
+    defer field.deinit();
+    const doc = &field.doc;
 
-    // Scratch for `displayText`, which splices the preedit in at the caret.
-    var shown: std.ArrayList(u8) = .empty;
-    defer shown.deinit(gpa);
-    // The wrapped run, its line table and its direction spans. Owned here
-    // because `demo.editable` borrows them: they live as long as the field
-    // does.
-    var wrapped: ui.text_layout.Buffers = .{};
-    defer wrapped.deinit(gpa);
-
-    // Wrap the field once before anything reads its geometry: `buildUi` set
-    // the text unwrapped, and the bridge and the input method below both ask
+    // Wrap the field once before anything reads its geometry: `init` set the
+    // text unwrapped, and the bridge and the input method below both ask
     // where the caret is.
-    try demo.refreshEditable(&t, &fonts, &doc, &shown, &wrapped);
+    try field.refresh(&t);
     _ = t.flush();
 
     // Where the candidate window should go. Surface coordinates, which is
@@ -264,19 +259,19 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // reported a fixed box here and had their candidate windows appear at the
     // window's origin; this is the first time the real rectangle is available
     // to send.
-    if (demo.editable) |ed| win.setCaretRect(t.bounds(ed.caret.box));
+    win.setCaretRect(field.caretRect(&t));
 
     // The field's node already exists; this is what gives it a value. The
     // document is the same one the keyboard and the input method write to, so
     // a screen reader reads what is actually there rather than a copy.
     if (demo.editable_node != ui.access.no_node) {
-        ax.setDocument(demo.editable_node, &doc);
+        ax.setDocument(demo.editable_node, doc);
         ax.setFocus(demo.editable_node);
     }
 
     // Hands the document to the input method. From here the compositor may
     // write into it from inside `win.pump`.
-    win.focusTextInput(&doc);
+    win.focusTextInput(doc);
 
     // --- the accessibility tree ---
     //
@@ -361,7 +356,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var upload_ns_total: u64 = 0;
     var hot_ns_total: u64 = 0;
     var hot_shapes: u64 = 0;
-    var caret_visible = false;
 
     const script: []ui.KeyEvent = if (type_test) try typeScript(gpa) else &.{};
     defer if (type_test) gpa.free(script);
@@ -373,9 +367,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var rewrap = false;
     var scrolls: u64 = 0;
     var scroll_ns_total: u64 = 0;
-    // The column a run of vertical arrow keys is aiming for. See
-    // `editing.Options.goal_x`.
-    var goal_x: ?f32 = null;
 
     while (!win.closed) {
         win.pump();
@@ -427,7 +418,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             if (ime_at < ime_script.len) {
                 // Applied to the document directly, through the same function
                 // `tiDone` calls. Only the socket is missing.
-                const r = try ui.input_method.apply(&doc, ime_script[ime_at]);
+                const r = try ui.input_method.apply(doc, ime_script[ime_at]);
                 ime_at += 1;
                 if (r.document_changed or r.preedit_changed) text_dirty = true;
                 if (r.document_changed) {
@@ -449,10 +440,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 win.closed = true;
                 break;
             }
-            const r = ui.editing.apply(&doc, ev, .{
-                .lines = demo.editableLines(),
-                .goal_x = goal_x,
-            }) catch |e| switch (e) {
+            // The field keeps its own goal column, so a run of Up and Down
+            // aims at the x the caret had before the first of them without
+            // this loop having to carry it.
+            const r = field.key(ev) catch |e| switch (e) {
                 // No input method is attached to this document yet, so there
                 // is nothing to hold a lock or to be composing. Reported
                 // rather than ignored, because if it ever happens it means the
@@ -470,9 +461,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 },
                 else => return e,
             };
-            // Kept across keystrokes and cleared by anything that is not a
-            // vertical move, which reports null.
-            goal_x = r.goal_x;
             if (r.handled) keystrokes += 1 else unhandled += 1;
             if (r.edited or r.moved) {
                 text_dirty = true;
@@ -488,7 +476,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
         if (text_dirty) {
             const e0 = nowNs();
-            demo.refreshEditable(&t, &fonts, &doc, &shown, &wrapped) catch |e| switch (e) {
+            field.refresh(&t) catch |e| switch (e) {
                 // 512x512 holds thousands of glyphs at this size, so this
                 // needs a lot of distinct characters to reach. It is caught
                 // rather than propagated because losing the window over it
@@ -545,15 +533,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // A window without keyboard focus draws no caret. A paint change, so
         // it costs no layout -- which is the whole point of `Paint` being
         // separate from `Style`, demonstrated on the smallest possible case.
-        if (demo.editable) |ed| {
-            const want_caret = win.focused;
-            if (want_caret != caret_visible) {
-                caret_visible = want_caret;
-                t.setPaint(ed.caret.box, .{
-                    .background = if (want_caret) demo.caret_color else ui.Color.rgba(0, 0, 0, 0),
-                });
-            }
-        }
+        field.setCaretVisible(&t, win.focused);
 
         // --- the wheel ---
         //
@@ -618,7 +598,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // already been answered inside `tiDone`, and answering it again here
         // would be the second half of the resync loop.
         if (app_changed) {
-            if (demo.editable) |ed| win.setCaretRect(t.bounds(ed.caret.box));
+            win.setCaretRect(field.caretRect(&t));
             win.notifyTextChanged();
         }
 

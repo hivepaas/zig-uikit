@@ -426,6 +426,80 @@ pub fn main() !void {
                 report("break a mixed-direction paragraph", nowNs() - t0, iters, "clip, reorder and place per line");
             }
         }
+        {
+            // A whole keystroke through `ui.TextField`, which is what the
+            // three demos now do and what nothing measured before: the edit on
+            // the document, the reshape, the wrap, the caret and the selection
+            // moved, and the incremental layout that places them. Everything
+            // above is one stage of this number.
+            //
+            // Typed rather than replayed from one string, because the cost
+            // grows with the text: the field is reshaped and rebroken whole on
+            // every keystroke, and starting from sixty characters is the
+            // length the demo's field actually holds.
+            var t3 = try Tree.init(gpa);
+            defer t3.deinit();
+            const box = try t3.appendChild(t3.root(), .{
+                .axis = .row,
+                .width = .{ .fixed = 420 },
+                .height = .content,
+                .min_height = 34,
+                .padding = 8,
+                .align_items = .center,
+            });
+            var fs: text.FontShaper = .{ .font = &font, .atlas = &atlas };
+            // The same length and shape as the demo's field, written out
+            // here so the benchmark does not import a demo.
+            const held = "Gõ vào đây: ô này tự xuống dòng khi chữ dài hơn bề ngang " ++
+                "của nó, và mũi tên lên xuống đi được giữa các dòng.";
+            var fld = try ui.TextField.init(gpa, &t3, box, fs.shaper(), held, .{ .multiline = true });
+            defer fld.deinit();
+            t3.layout(.{ .w = 900, .h = 560 });
+            try fld.refresh(&t3);
+            _ = t3.flush();
+
+            // Typing and deleting in pairs, and moving left and right in
+            // pairs, so the field stays the length it started at. The first
+            // version of this loop typed two thousand characters into it and
+            // then measured caret moves over all of them; it reported 89 and
+            // 168 microseconds, which is a true measurement of a field nobody
+            // has, and the length is asserted below so that cannot come back.
+            const held_len = held.len;
+            const iters = 2_000;
+            {
+                const t0 = nowNs();
+                for (0..iters) |_| {
+                    _ = try fld.key(.typed("a"));
+                    try fld.refreshIfNeeded(&t3);
+                    _ = t3.flush();
+                    _ = try fld.key(.{ .key = .backspace });
+                    try fld.refreshIfNeeded(&t3);
+                    _ = t3.flush();
+                }
+                report("a keystroke through a text field", nowNs() - t0, iters * 2, "edit, reshape, wrap, place, lay out");
+            }
+            {
+                const t0 = nowNs();
+                for (0..iters) |_| {
+                    _ = try fld.key(.{ .key = .left });
+                    try fld.refreshIfNeeded(&t3);
+                    _ = t3.flush();
+                    _ = try fld.key(.{ .key = .right });
+                    try fld.refreshIfNeeded(&t3);
+                    _ = t3.flush();
+                }
+                // The same number as the row above, and it should not be:
+                // `editing.Result` separates `moved` from `edited` because
+                // "a caret move repositions one rectangle, an edit reshapes a
+                // line", and `refresh` reshapes either way. This row is here
+                // so that the day the field keeps that promise, the
+                // difference is on the record.
+                report("a caret move through a text field", nowNs() - t0, iters * 2, "no edit, and reshaped anyway");
+            }
+            if (fld.doc.len() != held_len) {
+                std.debug.print("  !! the field drifted to {d} bytes from {d}\n", .{ fld.doc.len(), held_len });
+            }
+        }
     }
 
     // --- raster ---

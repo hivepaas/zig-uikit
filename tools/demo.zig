@@ -46,48 +46,28 @@ pub var composition_field: Index = std.math.maxInt(Index);
 /// guessed offset that moves whenever the string does.
 pub var composition_text_w: f32 = 0;
 
-/// The field `window_demo.zig` types into, and the three elements whose
-/// geometry a keystroke changes.
+/// The field `window_demo.zig` types into.
+///
+/// A `ui.TextField` and nothing else: it owns the document, the lines, the
+/// caret, the selection and the underline, and the two hundred lines that
+/// used to be here -- reshaping on a keystroke, placing the overlays, finding
+/// the byte under a click -- are in `src/text_field.zig` now. What is left in
+/// this file is the box the field is drawn in, which is the part that is
+/// genuinely an application's business.
 ///
 /// Null when `buildUi` was given no fonts: there is nothing to type into when
 /// there is no shaper. See `label`.
-pub const Editable = struct {
-    field: Index,
-    label: Index,
-    /// The field's lines as they were last laid out, for `editing.Options`:
-    /// which line a byte is on is a fact about how the text was set, and this
-    /// is where it is known. Valid until the next `refreshEditable`.
-    wrapped: ?ui.text_layout.Wrapped = null,
-    /// Behind the text, so they are created before the label.
-    ///
-    /// Eight, because a selection is one rectangle per direction stretch per
-    /// line it touches and this field is two lines of mostly one direction.
-    /// `Wrapped.rangeRects` says how many it needs, so a widget could size
-    /// the pool to the lines it has; a demo with a pool this size never finds
-    /// out, which is why it asks anyway and draws what fits.
-    selection: [8]Overlay,
-    /// Under the provisional text while an input method is composing, and
-    /// zero-width otherwise. `docs/text-and-accessibility.md` §2 says
-    /// provisional text is drawn differently and is part of the laid-out
-    /// line, which is what a byte range over one shaped run buys.
-    underline: Overlay,
-    caret: Overlay,
-    run_h: f32,
-};
-pub var editable: ?Editable = null;
+pub var editable: ?ui.TextField = null;
+
+/// The font and atlas the field shapes through, in a place that does not move:
+/// `ui.text_field.Shaper` holds a pointer to this. Module-level because the
+/// field outlives `buildUi`, and a widget whose shaper pointed at a dead
+/// stack frame is a bug this file is not going to reintroduce.
+pub var field_shaper: text.FontShaper = undefined;
 
 /// The clipped list, for the demo tools that scroll it without a pointer.
 pub var list_panel: Index = std.math.maxInt(Index);
 
-/// The editable field's lines, for `editing.Options`. Null before the field
-/// has been laid out, which is what tells the editing layer to report a
-/// vertical arrow unhandled rather than guess.
-pub fn editableLines() ?*const ui.text_layout.Wrapped {
-    if (editable) |*e| {
-        if (e.wrapped) |*w| return w;
-    }
-    return null;
-}
 
 /// The accessibility tree `buildUi` registers its nodes in, when the caller
 /// wants one: a screen reader's view of the same interface. Null for the
@@ -129,157 +109,36 @@ pub const editable_initial =
 pub const caret_color = Color.white;
 pub const selection_color = Color.hex(0x2F4B8F);
 
-/// Reshapes the editable field and repositions its caret and selection.
+/// The demo's accessors onto the field the three tools share.
 ///
-/// Everything a keystroke costs is in this function: one shaping pass over the
-/// line, three style changes, and a copy of the run into the element. It is
-/// here rather than in `window_demo.zig` so that the software demo and the GPU
-/// demo can call it too, and so that the cost is measured in one place.
-///
-/// Provisional text is underlined whichever shape it arrives in.
-/// `displayText` returns the document unchanged on macOS and Windows, where
-/// the input method has already written into it, and the document with the
-/// Wayland preedit spliced in at the caret otherwise -- with the provisional
-/// byte range either way. Nothing below learns which protocol it is talking
-/// to, which is the whole reason that function exists.
-pub fn refreshEditable(
-    t: *Tree,
-    fonts: *Fonts,
-    doc: *const ui.Document,
-    scratch: *std.ArrayList(u8),
-    buf: *ui.text_layout.Buffers,
-) !void {
-    // `if (editable) |*p|` and not `&(editable orelse return)`: the second
-    // takes the address of the unwrapped payload as an expression, and the
-    // store to `e.wrapped` below has to reach the module variable.
-    const e = if (editable) |*p| p else return;
-
-    const shown = try doc.displayText(scratch);
-    const one = try fonts.ui.shape(&fonts.atlas, shown.text);
-
-    // The width to wrap to is the field's content box *as it was last laid
-    // out*. There is no better answer available: the width comes from layout
-    // and layout needs the text's size, so on the frame a resize happens the
-    // wrap is one frame behind. The window relays out and calls this again,
-    // so it catches up immediately; it is a frame of staleness and not a
-    // wrong answer that stays wrong.
-    const avail = editableWrapWidth(t);
-    const w = try ui.text_layout.wrap(t.gpa, one, shown.text, buf, .{
-        .width = avail,
-        .line_height = fonts.ui.line_height,
-    });
-    e.wrapped = w;
-
-    // A field of one line centres its text; a field of several fills its
-    // content box, so the offset is zero. One expression covers both.
-    const top = @max(0, (t.bounds(e.field).h - field_padding * 2 - w.run.height()) / 2);
-
-    // The selection's offsets index the document. When a Wayland preedit has
-    // been spliced into the laid-out line they no longer index *it*, so the
-    // highlight is dropped rather than drawn over the wrong bytes. Nothing is
-    // spliced in the macOS and Windows shape -- the provisional text is in the
-    // document already -- so there the selection stays.
-    //
-    // One rectangle per direction stretch per line, which is the shape a
-    // selection actually has: across a line break it is one per line, and
-    // across a direction boundary it is two on the same line with the text
-    // between them left alone. `fill_to` highlights the break itself on a
-    // line the selection runs past, and the pitch makes consecutive lines
-    // abut instead of showing the leading between them as stripes.
-    for (e.selection) |o| try placeOverlay(t, o, 0, 0, 0, e.run_h);
-    if (doc.preedit.items.len == 0) {
-        const sel = doc.selection();
-        var rects: [e.selection.len]ui.Rect = undefined;
-        const n = w.rangeRects(sel.start, sel.end, shown.text.len, .{
-            .fill_to = avail,
-            .pitch = w.run.line_height,
-        }, &rects);
-        for (rects[0..@min(n, rects.len)], 0..) |r, i| {
-            try placeOverlay(t, e.selection[i], r.x, top + r.y, r.w, r.h);
-        }
-    }
-
-    if (shown.composing) |cmp| {
-        const a = w.caret(cmp.start);
-        const b = w.caret(cmp.end);
-        if (a.y == b.y) {
-            try moveOverlay(t, e.underline, a.x, top + a.y + one.ascent + 2, b.x - a.x);
-        } else {
-            try moveOverlay(t, e.underline, 0, 0, 0);
-        }
-    } else {
-        try moveOverlay(t, e.underline, 0, 0, 0);
-    }
-
-    // Null when the input method asked for no caret while its candidate list
-    // is up. A zero-width quad is culled, so that needs no other special case.
-    if (doc.displayCaret()) |at| {
-        const c = w.caret(at);
-        try moveOverlay(t, e.caret, c.x, top + c.y, 1);
-    } else {
-        try moveOverlay(t, e.caret, 0, 0, 0);
-    }
-
-    // Last, because it copies the run out of the list above and the calls
-    // here read it.
-    try t.setText(e.label, w.run);
+/// Every one of them is a line over `ui.TextField`, and that is the point:
+/// what used to be here was a reshape function, a hit test and a rectangle
+/// lookup, about a hundred and fifty lines of it, and all three are now in
+/// `src/text_field.zig` where something other than a demo can use them.
+/// These exist so that the tools do not each unwrap the same optional.
+pub fn editableLines() ?*const ui.text_layout.Wrapped {
+    if (editable) |*e| return e.lines();
+    return null;
 }
 
-/// The width the editable field's text wraps to: its content box as last
-/// laid out. Public so that a test replaying the same keystrokes elsewhere can
-/// wrap the same text the same way.
+/// Reshapes the field if a keystroke, a click or a relayout has made it stale.
+pub fn refreshEditable(t: *Tree) !void {
+    if (editable) |*e| try e.refreshIfNeeded(t);
+}
+
 pub fn editableWrapWidth(t: *const Tree) f32 {
-    const e = editable orelse return 0;
-    return @max(0, t.bounds(e.field).w - field_padding * 2);
+    if (editable) |*e| return e.wrapWidth(t);
+    return 0;
 }
 
-/// Where a byte range of the editable field's text is drawn, in layout units
-/// from the top-left of the window: what an input method asks so that its
-/// candidate window opens beside the text. Read from the tree after layout,
-/// so it is wherever the field actually is, not where it was built.
-///
-/// A range that crosses a line break answers with the part on its first line,
-/// which is what `firstRectForCharacterRange:` is named for: the candidate
-/// window opens beside where the composition starts.
 pub fn editableRangeRect(t: *const Tree, r: ui.Range) ui.Rect {
-    const e = editable orelse return .{};
-    const b = t.bounds(e.label);
-    const pad = t.style(e.label).padding;
-    const w = editableLines() orelse {
-        const rr = t.text(e.label).rangeRect(r.start, r.end);
-        return .{ .x = b.x + pad + rr.x, .y = b.y + pad + rr.y, .w = rr.w, .h = rr.h };
-    };
-    // The part on the first line, which is what the three protocols that ask
-    // this question are each named for -- the candidate window opens beside
-    // where the composition starts.
-    const rr = w.rangeRect(r.start, r.end, w.lines[w.lines.len - 1].end + 1024);
-    return .{ .x = b.x + pad + rr.x, .y = b.y + pad + rr.y, .w = rr.w, .h = rr.h };
+    if (editable) |*e| return e.rangeRect(t, r);
+    return .{};
 }
 
-/// Where a point in layout units is in the editable field's text, or null
-/// outside the field; with `clamp`, the nearer end instead.
-/// The other half of `editableRangeRect`, and the platform's whole view of
-/// where a click landed: what the click *does* is `editing.press`.
-///
-/// Offsets are into the shaped run, which is the document's text unless a
-/// Wayland preedit is spliced into it; a click during one is refused before
-/// this matters (`editing.press` returns `error.Locked`).
-pub fn editableHit(t: *const Tree, doc_len: usize, p: ui.Point, clamp: bool) ?ui.editing.Hit {
-    const e = editable orelse return null;
-    const f = t.bounds(e.field);
-    if (!clamp and (p.x < f.x or p.y < f.y or p.x >= f.x + f.w or p.y >= f.y + f.h)) return null;
-    const b = t.bounds(e.label);
-    const pad = t.style(e.label).padding;
-    const x = p.x - (b.x + pad);
-    // The line comes from y, so a click on the second line is on it -- and a
-    // drag that leaves the field above or below clamps to the first or the
-    // last line, which is how a selection is dragged to either end.
-    if (editableLines()) |w| {
-        const y = p.y - (b.y + pad);
-        return .{ .caret = w.byteAt(x, y, doc_len), .char = w.clusterAt(x, y, doc_len) };
-    }
-    const run = t.text(e.label);
-    return .{ .caret = run.byteAt(x, doc_len), .char = run.clusterAt(x, doc_len) };
+pub fn editableHit(t: *const Tree, p: ui.Point, clamp: bool) ?ui.editing.Hit {
+    if (editable) |*e| return e.hit(t, p, clamp);
+    return null;
 }
 
 /// More rows than the panel can show, so the clip and the culling both have
@@ -803,45 +662,52 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         // --- the field that is actually typed into ---
         //
         // The two rows above are pictures of a text field. This one is a text
-        // field: `window_demo.zig` holds a `Document` for it, drains the
-        // window's key queue into `editing.apply`, and calls
-        // `refreshEditable` when something changed. Nothing about the
-        // keyboard reaches this file.
+        // field, and as of `ui.TextField` that sentence is a construction
+        // call and not an essay: this file builds the box, the widget builds
+        // everything inside it, and the window drains its key queue into
+        // `field.key`.
         //
-        // An input method is attached on both platforms now, through
+        // An input method is attached on both platforms, through
         // `NSTextInputClient` on a Mac and `zwp_text_input_v3` on Wayland,
-        // and provisional text in it is underlined by `refreshEditable`.
-        // The two protocols disagree about where that text lives and this
-        // file never finds out which one it is drawing.
+        // and provisional text in it is underlined by the widget. The two
+        // protocols disagree about where that text lives and neither this
+        // file nor the widget ever finds out which one it is drawing.
         _ = try label(t, content, ui_font, atlas, "Gõ được thật — bàn phím, bộ gõ, và Document:", dim);
 
         const field = try textField(t, content);
         if (ui_font) |f| {
-            const run = try f.shape(atlas.?, editable_initial);
-            const h = run.height();
-            var sel: @FieldType(Editable, "selection") = undefined;
-            for (&sel) |*o| o.* = try overlay(t, field, 0, 0, 0, h, h, selection_color);
-            // The same place and thickness as the composition row above.
-            const under = try overlay(t, field, 0, run.ascent + 2, 0, 1, h, accent);
-            const caret = try overlay(t, field, run.width, 0, 1, h, h, caret_color);
             // Named by the label above it, as a form would be; its value is
-            // the document, attached by the window that owns the document.
+            // the document, which the widget owns and the window attaches.
+            // Registered before the field is built so that the node names the
+            // box rather than the glyphs inside it.
             editable_node = try register(t, field, .{
                 .role = .text_field,
                 .name = "Gõ được thật",
                 .state = .{ .focusable = true, .editable = true },
             });
-            access_mute = true;
-            const lbl = try label(t, field, ui_font, atlas, editable_initial, Color.white);
-            access_mute = false;
-            editable = .{
-                .field = field,
-                .label = lbl,
-                .selection = sel,
-                .underline = under,
-                .caret = caret,
-                .run_h = h,
-            };
+            field_shaper = .{ .font = f, .atlas = atlas.? };
+            // Called a second time when a display change throws the whole
+            // tree away: the elements are rebuilt and the document -- the
+            // text somebody typed -- is kept, which is what `attach` is for.
+            // Rebuilding the field instead would lose it.
+            if (editable) |*e| {
+                try e.attach(t, field, field_shaper.shaper());
+            } else {
+                editable = try ui.TextField.init(t.gpa, t, field, field_shaper.shaper(), editable_initial, .{
+                    // The arrow keys have more than one line to move between,
+                    // which is why the initial text is long enough to wrap.
+                    .multiline = true,
+                    .colors = .{
+                        .caret = caret_color,
+                        .selection = selection_color,
+                        // The same colour and thickness as the composition
+                        // row above, because it is the same thing drawn by
+                        // the same rule.
+                        .composition = accent,
+                        .text = Color.white,
+                    },
+                });
+            }
         } else {
             _ = try label(t, field, ui_font, atlas, editable_initial, Color.white);
         }
@@ -912,14 +778,8 @@ pub fn main() !void {
     // again. The measure pass this engine does not have, done by hand at the
     // one call site that needs it: `buildUi` sets the field's text on one
     // line because it has no width to wrap to until this has happened.
-    var doc = ui.Document.init(gpa);
-    defer doc.deinit();
-    _ = try doc.insert(.application, editable_initial);
-    var scratch: std.ArrayList(u8) = .empty;
-    defer scratch.deinit(gpa);
-    var wbuf: ui.text_layout.Buffers = .{};
-    defer wbuf.deinit(gpa);
-    try refreshEditable(&t, &fonts, &doc, &scratch, &wbuf);
+    defer if (editable) |*e| e.deinit();
+    try refreshEditable(&t);
     _ = t.flush();
 
     var sc = ui.Scene.init(gpa);

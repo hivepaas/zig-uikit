@@ -7,10 +7,11 @@ A declarative GPU UI toolkit for Zig.
 > stack, a keyboard and input methods on both platforms that type into one
 > document, and an AT-SPI accessibility tree, exist and are tested. Both
 > backends draw text; accessibility is Linux-only so far.
-> There are no widgets. Expect the API to change without notice.
+> There is **one** widget, a text field, and nothing else — no button, no
+> checkbox, no list. Expect the API to change without notice.
 
 ```sh
-zig build test                           # 241 tests, no platform dependencies
+zig build test                           # 253 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png in software
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 28 tests, needs a font installed
@@ -865,12 +866,13 @@ measure pass, written at the one call site that needs it instead of hidden
 inside the engine. In the window it costs a frame of staleness on a resize and
 nothing otherwise.
 
-A selection that runs across a line break is three rectangles however many
-lines it crosses — the rest of its first line, one block of the whole lines
-between, and the start of its last — so the demo's three overlays draw it
-without a repeat over the line table. The first two are a line pitch tall
-rather than a run tall, so they abut instead of showing the leading between
-them as stripes.
+A selection is drawn from a **fixed pool** of rectangles, eight of them in
+the demo's field. `rangeRects` says how many it needs and the field reports
+the shortfall rather than drawing a highlight with a piece missing, but it
+cannot grow the pool: the tree is append-only and paint order is creation
+order, so a rectangle made later would paint *over* the glyphs instead of
+behind them. That is a limitation of the tree and not of the field, and it is
+what an `insertBefore` would fix.
 
 Of the eight requirements in
 [docs/text-and-accessibility.md](docs/text-and-accessibility.md), §1 (unit
@@ -993,8 +995,9 @@ here §6 makes it an error the caller has to answer, because the right recovery
 
 ### What a keystroke costs, measured in the window
 
-The third field in the demo is a real text field: a `Document`, the window's
-key queue drained into `editing.apply`, and a reshape when something changed.
+The third field in the demo is a real text field: a `ui.TextField`, with the
+window's key queue drained into `field.key` and one reshape per frame
+(see [The first widget](#the-first-widget), below).
 `zig build window` with `--type` scripts a sequence through it — multi-byte
 insertion, deletion of a character whose bytes are not one, word movement
 across a Vietnamese syllable, and typing over a selection — and reports what
@@ -1314,6 +1317,153 @@ and Zig has no C bitfield support, so `translate-c` renders the whole struct as
 field offsets. It is the only thing in this project that `translate-c` could
 not handle at all, and it is a layout no compiler will check against the real
 header.
+
+## The first widget
+
+Everything above this line is a layer. A `Document` holds text, `editing`
+turns a keystroke into an edit on it, `text_layout` breaks the result into
+lines, `Tree` draws them, `access` tells a screen reader about them. Nothing
+held those five together, so every program that wanted a text field held them
+itself — and `tools/demo.zig` carried about a hundred and fifty lines of
+exactly that, which the three demo programs shared and each surrounded with
+its own document, scratch buffer and line-breaker buffers.
+
+`ui.TextField` is that code, moved into `src/text_field.zig` where something
+other than a demo can use it:
+
+```zig
+// The application builds and styles the box. The widget builds what is in it.
+const box = try t.appendChild(parent, .{
+    .height = .content, .min_height = 34, .padding = 8, .align_items = .center,
+});
+t.setPaint(box, .{ .background = card, .border_color = line, .border_width = 1 });
+
+var shaper: text.FontShaper = .{ .font = &font, .atlas = &atlas };
+var field = try ui.TextField.init(gpa, &t, box, shaper.shaper(), "Gõ vào đây", .{
+    .multiline = true,
+});
+defer field.deinit();
+
+// Per key, from the window's queue. An unhandled one is the application's.
+const r = try field.key(ev);
+// Once per frame, however many keys arrived.
+try field.refreshIfNeeded(&t);
+```
+
+### It cannot shape its own text, and that is the point
+
+`src/text_field.zig` is in the core, and the core links nothing: no FreeType,
+no HarfBuzz, no fontconfig. A widget that called a shaper directly would drag
+all three in, and `zig build test` would stop running on a machine with no
+fonts installed. So shaping arrives as a `Shaper` — a context pointer, one
+function, and the line height that function's font has:
+
+```zig
+pub const Shaper = struct {
+    ctx: *anyopaque,
+    shapeFn: *const fn (ctx: *anyopaque, s: []const u8) anyerror!TextRun,
+    line_height: f32 = 0,
+};
+```
+
+`text.FontShaper` is the whole adapter, four lines of it, and it is the one
+place the two halves of this toolkit are joined. `shapeFn` returns `anyerror`
+because the context is type-erased: the real one fails with a full glyph
+atlas, and narrowing that here would mean this module naming errors from a
+module it is not allowed to import.
+
+The field's tests then run with a fake shaper that measures every character as
+ten units, so every expectation in them is an integer somebody worked out by
+hand rather than whatever the distribution's `sans` happened to be — and they
+run under `zig build test`, with no font, no window and no GPU.
+
+### What it owns, and the one thing it refuses to
+
+It owns the document, the scratch `displayText` splices a Wayland preedit
+into, the line breaker's buffers, the goal column a run of vertical arrows
+aims for, the mouse gesture a drag is extending, and the elements that draw
+the caret, the selection and the provisional underline.
+
+It does not own the box. The bordered, padded, coloured rectangle around the
+text belongs to whatever is building the rest of the window; the field reads
+its padding to find where the text starts and otherwise leaves it alone. A
+toolkit that insists on drawing that rectangle is a toolkit you spend your
+time fighting.
+
+It also does not decide when to redraw. `key`, `press` and `drag` change the
+document and set a flag; `refreshIfNeeded` is what reshapes. A frame loop
+drains a queue of keys and reshapes once, because reshaping per keystroke is
+the expensive way to the same pixels.
+
+### What a keystroke through it costs
+
+ReleaseFast, on an AMD Ryzen 9 9950X, `zig build bench` — a sixty-character
+Vietnamese field in a 420-unit box, two lines:
+
+| | cost |
+| --- | --- |
+| a keystroke: edit, reshape, wrap, place the overlays, lay out | **8.3-8.5 us** |
+| a caret move: the same, with no edit | **8.0-8.1 us** |
+
+Those two numbers should not be the same. `editing.Result` separates `moved`
+from `edited` precisely because "a caret move repositions one rectangle, an
+edit reshapes a line" — and `refresh` reshapes either way, so the promise in
+that comment is not kept. Both rows are in the benchmark so that the day it is
+kept, the difference is on the record. Reusing the existing wrap when only the
+caret moved is the next thing to do here.
+
+The window's `--type` run reports **19 us** for a keystroke against this
+benchmark's 8.4, and both are true for the same reason the shaping numbers
+differ by a factor of six: a benchmark runs in a tight loop with the font
+tables, the glyph cache and the scratch buffer in L1, and a keystroke arrives
+tens of milliseconds after the last one with all of that evicted.
+
+**The first version of this benchmark was wrong, and wrong in a way worth
+writing down.** It typed two thousand characters into the field and then
+measured caret moves across all of them, and reported 89 and 168
+microseconds. Nothing in it was broken; it was a true measurement of a field
+nobody has. The loop now types and deletes in pairs, and asserts the field is
+the length it started at, so that cannot come back quietly.
+
+### The evidence that it is the same field
+
+`docs/demo.png` is **byte-identical** to the version committed before this
+widget existed: 183 elements, 740 quads, 700 of them glyphs. The rewrite moved
+a hundred and fifty lines out of a demo and changed no pixel. `gpu-demo`
+agrees with the software reference to within one channel step, with zero glyph
+pixels differing by more than one, as it did before.
+
+### The regression it caused, and the test that holds it shut
+
+The macOS demo throws the whole element tree away when the backing scale
+changes: the runs in it were shaped for the old display and their bitmaps are
+the wrong size, so the fonts, the atlas, the tree and the accessibility tree
+all go and `buildUi` runs again. Under the hand-wired version the document
+lived in `main` and survived that. Under the first draft of this widget it did
+not — `buildUi` built a *new* field, which put the initial string back and
+silently discarded everything typed since.
+
+`attach` is the fix: it replaces the elements and keeps the document, the
+selection and the goal column, because the text somebody typed is not a
+property of the display. `init` is now `attach` plus the allocations. There is
+a test that rebuilds the tree under a field and checks the text, the selection
+and then the redrawn highlight — and it is a test and not a note because this
+path cannot be run on the machine the work was done on.
+
+### What one widget is not
+
+A widget set. There is no button, no checkbox, no list, no scroll view with a
+bar you can drag — the demo's button is still a box with a label and a focus
+ring painted by hand, and its scrolling list is a clipped column.
+
+And one road into the field does not go through it yet. On macOS the text
+system does not say "Option and Left were pressed"; it runs the key through
+the user's bindings and calls `moveWordLeft:`, and `src/platform/macos.zig`
+applies that command to the document it was handed by `TextTarget`, keeping
+its own goal column. `TextField.command` exists and is tested, and that path
+does not call it — so on a Mac the field's own goal column is unused. Closing
+that seam means `TextTarget` holding a field instead of a document, which is a
+change to the platform layer rather than to this one.
 
 ## The Vulkan backend
 

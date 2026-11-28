@@ -676,6 +676,31 @@ pub const Font = struct {
 /// and a string, and the font engine, the atlas and the tree are the three
 /// things it has to have already decided about.
 /// Shapes `s`, wraps it to `max_width`, and installs it on `el`.
+/// A `ui.text_field.Shaper` over a font and the atlas it caches into.
+///
+/// The one place the two halves of this toolkit are joined. `text_field.zig`
+/// lives in the core, which links nothing -- no FreeType, no HarfBuzz, no
+/// fontconfig -- so a widget there cannot call `Font.shape`. It takes a
+/// function pointer instead, and this is the function. Four lines, and they
+/// are the reason `zig build test` still runs on a machine with no fonts.
+///
+/// Both pointers are captured, so this struct has to outlive every field
+/// built from it, and it has to stay where it was made: `shaper` hands out a
+/// pointer to it.
+pub const FontShaper = struct {
+    font: *Font,
+    atlas: *Atlas,
+
+    pub fn shaper(self: *FontShaper) ui.text_field.Shaper {
+        return .{ .ctx = self, .shapeFn = shapeFn, .line_height = self.font.line_height };
+    }
+
+    fn shapeFn(ctx: *anyopaque, s: []const u8) anyerror!ui.TextRun {
+        const self: *FontShaper = @ptrCast(@alignCast(ctx));
+        return self.font.shape(self.atlas, s);
+    }
+};
+
 pub fn setWrappedText(
     t: *ui.Tree,
     el: ui.Index,

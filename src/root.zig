@@ -37,6 +37,7 @@ pub const a11y = @import("a11y.zig");
 pub const bidi = @import("bidi.zig");
 pub const linebreak = @import("linebreak.zig");
 pub const text_layout = @import("text_layout.zig");
+pub const text_field = @import("text_field.zig");
 pub const scene = @import("scene.zig");
 pub const raster = @import("raster.zig");
 
@@ -55,6 +56,8 @@ pub const Color = paint.Color;
 pub const Paint = paint.Paint;
 pub const Layer = paint.Layer;
 pub const layers = paint.layers;
+
+pub const TextField = text_field.Field;
 
 pub const Document = document.Document;
 pub const Range = document.Range;
@@ -103,6 +106,7 @@ test {
     _ = bidi;
     _ = linebreak;
     _ = text_layout;
+    _ = text_field;
     _ = scene;
     _ = raster;
     _ = @import("layout_test.zig");
