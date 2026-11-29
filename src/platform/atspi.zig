@@ -376,6 +376,40 @@ pub const Bridge = struct {
         );
     }
 
+    /// One `object:state-changed` signal per state the change moved.
+    ///
+    /// `was` is the state `access.Tree.setState` returned. The signals are the
+    /// difference between the state set this node described then and the one
+    /// it describes now, so they cannot disagree with what a fresh
+    /// `GetState` would answer. Nothing is sent when nothing moved, so a
+    /// caller may hand over the result of a `setState` that changed nothing
+    /// without checking first.
+    pub fn stateChanged(self: *Bridge, id: ui.access.NodeId, was: ui.access.State) void {
+        if (!self.emitting()) return;
+        const n = self.access.get(id) orelse return;
+        const focused = self.access.focus == id;
+        var out: [a11y.announced.len]a11y.StateChange = undefined;
+        const changes = a11y.stateChangesBetween(
+            a11y.statesWere(n, was, focused),
+            a11y.statesOf(n, focused),
+            &out,
+        );
+        if (changes.len == 0) return;
+        var buf: [64]u8 = undefined;
+        const path = self.pathOf(.{ .node = id }, &buf);
+        for (changes) |ch| {
+            self.emit(
+                path,
+                EV_OBJECT,
+                "StateChanged",
+                ch.state.changeName(),
+                if (ch.on) 1 else 0,
+                0,
+                .none,
+            );
+        }
+    }
+
     pub fn windowActivated(self: *Bridge, active: bool) void {
         if (!self.emitting()) return;
         var buf: [64]u8 = undefined;

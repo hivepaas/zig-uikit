@@ -12,7 +12,7 @@ A declarative GPU UI toolkit for Zig.
 > without notice.
 
 ```sh
-zig build test                           # 274 tests, no platform dependencies
+zig build test                           # 279 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png in software
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 28 tests, needs a font installed
@@ -21,6 +21,7 @@ zig build check-macos                    # type-checks the macOS sources, from L
 zig build test-gpu                       # Vulkan: 10 tests; Metal: 11 tests
 zig build gpu-demo                       # renders on the GPU, diffs against the reference
 zig build window                         # opens a window and renders into it
+zig build a11y-probe                     # drives the accessibility bridge with no window
 ```
 
 `window` takes `--capture`, `--sweep`, `--type`, `--scroll` and
@@ -1323,6 +1324,120 @@ withdrew it on exit — `ChildrenChanged add` then `remove`, from the registry's
 own bus name, visible in the same capture. That is third-party confirmation
 that the registration is real and not just exported objects nobody looks at.
 
+### A state that can change, and the signals that have to agree with it
+
+Everything above describes a node whose state was fixed when it was
+registered. `access.Tree` had `setName` and `setDocument` and no way to change
+`State`, so a button could be *born* disabled — the paint was right, `Tab`
+skipped it, a screen reader was told — and could never become enabled. The
+second widget is what made that visible: `State.disabled` existed, was
+honoured everywhere, and was unreachable.
+
+`Tree.setState` replaces it and returns **the state it had**:
+
+```zig
+bridge.stateChanged(node, at.setState(node, .{ .focusable = true }));
+```
+
+### The mistake, which a test of mine papered over
+
+The first version returned a mask of which bits moved, and the bridge sent one
+signal per moved bit. That is wrong, and the way it is wrong is worth keeping.
+
+`a11y.statesOf` does not derive an AT-SPI state set from these bits alone. It
+adds states from the **role**: a node whose role is `button` is `focusable`
+whatever its own flag says, and a `text_field` is `single_line`. So disabling a
+button moved the `focusable` bit, the bridge announced `focusable` going off,
+and a fresh `GetState` on that same node went on reporting it. A screen reader
+applying those signals would hold a state set this toolkit would never
+describe.
+
+I wrote the test that catches this — apply the signals to the set described
+before the change, require the result to equal the set described after — and
+then made it pass by patching `focusable` back in before comparing. The test
+was green and the code was wrong. The patched line is the evidence that the
+bit-wise design could not satisfy its own contract.
+
+So the contract became the implementation. The signals are the difference of
+two `StateSet`s:
+
+```zig
+pub fn stateChangesBetween(before: StateSet, after: StateSet, out: *…) []StateChange
+```
+
+which cannot drift from `statesOf`, because it is made of nothing else. The
+test is now a bare equality over two nodes and five state transitions each,
+with nothing patched, and a second one states the case that caused it: a
+disabled button is still focusable to AT-SPI, so that is not one of the
+signals.
+
+**One toolkit bit is still two AT-SPI states.** `disabled` moves `enabled` and
+`sensitive` together, which the header says accompany each other for a
+user-actionable control — but that now falls out of `statesOf` rather than
+being restated. The detail strings were read out of `libatspi.so.0` rather than
+from memory: all five this toolkit sends appear in it verbatim, and a state of
+more than one word is hyphenated there (`multi-line`, `single-line`) and not
+underscored, which is the thing that would have been guessed wrong.
+
+### The bridge, driven with no window
+
+None of that could have been captured here. The only way to make the bridge
+emit anything was `window_demo --a11y-events`, whose script runs inside the
+frame loop — and on this machine the compositor delivers no frame callbacks,
+so the window demo hangs and `--focus` with it. A new signal could have been
+claimed and not measured.
+
+`atspi.Bridge.init` takes two trees and no window, which is what makes
+`tools/a11y_probe.zig` a hundred lines rather than a second demo. It builds a
+field and two buttons by hand, registers them, and then does what a widget
+does. `tools/a11y_capture.sh` puts `dbus-monitor` on the accessibility bus
+around it — asked of `org.a11y.Bus` for its address, because the accessibility
+bus is not the session bus:
+
+```
+bridge on :1.44, 0 registered listeners (emitting anyway)
+focused the button
+enabled "Để sau"
+disabled "Đồng ý", tree focus now nothing
+disabled it again: nothing moved
+made the field read-only
+6 signals emitted
+
+--- on the wire ---
+member=ChildrenChanged  detail=add  detail1=11
+member=StateChanged  detail=focused  detail1=1
+member=StateChanged  detail=enabled  detail1=1
+member=StateChanged  detail=sensitive  detail1=1
+member=StateChanged  detail=enabled  detail1=0
+member=StateChanged  detail=sensitive  detail1=0
+member=StateChanged  detail=editable  detail1=0
+member=ChildrenChanged  detail=remove  detail1=11
+```
+
+Two signals for each `setDisabled`, in the two directions, and **no**
+`focusable` — which is the fix, measured rather than argued. The bit-wise
+version emitted eight signals here instead of six, and the two extra were the
+wrong ones.
+
+The fourth call set `disabled` to what it already was and sent nothing: the gap
+between `disabled it again` and `editable` in that list is the evidence, not an
+assurance. And `ChildrenChanged add` and `remove` are the registry's own
+broadcast of our arrival and departure, which is third-party confirmation that
+the registration is real.
+
+`always_emit` is on in the probe, for the reason that option exists: this
+machine has no screen reader, the registry reports **0 listeners**, and a
+correct bridge is therefore silent. The count is printed so the override is
+visible rather than hidden.
+
+Nothing in the demos disables anything yet, so no picture in this repository
+shows a disabled button. The widget's paint for it is unit-tested, the signals
+are captured above, and that is all that is claimed. The macOS adapter is not
+told about a state change at all: `macos_access.zig` posts `AXValueChanged`,
+`AXSelectedTextChanged` and `AXFocusedUIElementChanged`, and what AppKit
+expects for an enabled change is something to read off a Mac rather than
+guess at from here.
+
 ### One thing that is wrong, and is reported rather than hidden
 
 `Component.GetExtents` is specified in **screen** coordinates. On Wayland a
@@ -1665,12 +1780,12 @@ shared with the keyboard path and with every other button a window has; a
 widget that re-implemented it would be a second answer to the question of
 what a click means.
 
-And it cannot be disabled after it is built. `State.disabled` is an `init`
-argument: the paint is right, `Tab` skips it and a screen reader is told,
-but `access.Tree` has no setter for a node's state, and adding one means
-emitting `object:state-changed:enabled` on the AT-SPI side and the matching
-notification on the macOS one. That is a change to two platform adapters,
-one of which cannot be run from here. Named rather than half-done.
+It also does not move focus when it is disabled under the keyboard.
+`access.Tree.setState` drops focus from a node that can no longer hold it,
+because that is the tree's own invariant, but where focus should go instead is
+policy — GTK moves it to the next stop, a dialog may keep it nowhere — so
+`focus.next` from the disabled node is what a caller that wants GTK's
+behaviour calls.
 
 ## The Vulkan backend
 

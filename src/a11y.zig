@@ -103,7 +103,76 @@ pub const State = enum(u6) {
     single_line = 26,
     visible = 30,
     read_only = 43,
+
+    /// The `detail` string an `object:state-changed` signal carries.
+    ///
+    /// Read out of `libatspi.so.0` rather than from memory: all five appear
+    /// in it verbatim, and a state of more than one word is hyphenated there
+    /// (`multi-line`, `single-line`) and not underscored, which is the thing
+    /// that would have been guessed wrong. None of these five has two words.
+    ///
+    /// Only the states this toolkit announces have a name here. The rest are
+    /// reported inside a `StateSet` and never as a change, so asking for one
+    /// is a bug caught here rather than a wrong string on the wire.
+    pub fn changeName(self: State) [:0]const u8 {
+        return switch (self) {
+            .editable => "editable",
+            .enabled => "enabled",
+            .focusable => "focusable",
+            .focused => "focused",
+            .sensitive => "sensitive",
+            else => unreachable,
+        };
+    }
 };
+
+/// One `object:state-changed` signal: which state, and whether it is now on.
+///
+/// On the wire the state's name is the signal's `detail` string and `on` is
+/// `detail1`, which is how `focusChanged` has always sent `focused`.
+pub const StateChange = struct {
+    state: State,
+    on: bool,
+};
+
+/// The states this toolkit will announce a change to. Every one has a
+/// `changeName`; a state outside this list is reported inside a `StateSet`
+/// and never as a change, because nothing here can move it.
+pub const announced = [_]State{ .editable, .enabled, .focusable, .focused, .sensitive };
+
+/// The signals that take a listener from the state set `statesOf` described
+/// **before** a change to the one it describes **after** it.
+///
+/// Computed from the two sets and not from `access.State`'s bits, which is
+/// the whole point. `statesOf` reports states this layer has no bit for --
+/// `focusable` for any node whose role is `button`, whatever its own flag
+/// says -- so a signal list built from the bits announced `focusable` going
+/// off for a button that a fresh `statesOf` still reports as focusable. A
+/// screen reader that applied that would hold a state set this toolkit would
+/// never describe. Taking the difference of the two sets cannot drift from
+/// `statesOf`, because it is made of nothing else.
+pub fn stateChangesBetween(
+    before: StateSet,
+    after: StateSet,
+    out: *[announced.len]StateChange,
+) []StateChange {
+    var n: usize = 0;
+    for (announced) |st| {
+        if (before.has(st) == after.has(st)) continue;
+        out[n] = .{ .state = st, .on = after.has(st) };
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// `statesOf` for a node as it was before its `State` was replaced: what a
+/// listener was last told. `access.Tree.setState` returns the old `State` for
+/// exactly this.
+pub fn statesWere(node: *const access.Node, was: access.State, focused: bool) StateSet {
+    var copy = node.*;
+    copy.state = was;
+    return statesOf(&copy, focused);
+}
 
 /// AT-SPI sends the state set as two 32-bit words, low first. Kept as one u64
 /// here because that is what it is.
@@ -654,4 +723,93 @@ test "an empty edit produces no events" {
     const e = try doc.deleteBackwards(.application);
     const ch = changesFor(e, doc.text(), doc.text(), &out);
     try testing.expectEqual(@as(usize, 0), ch.len);
+}
+
+test "one toolkit bit is two AT-SPI states, and an unmoved set is no signals" {
+    var out: [announced.len]StateChange = undefined;
+
+    // Nothing moved: nothing to say.
+    const same = StateSet.of(&.{ .showing, .visible, .enabled, .sensitive });
+    try testing.expectEqual(@as(usize, 0), stateChangesBetween(same, same, &out).len);
+
+    // Enabled again. `enabled` and `sensitive` move together, because that is
+    // how `statesOf` describes a node and these signals have to agree with it.
+    const off = StateSet.of(&.{ .showing, .visible, .focusable });
+    const on = off.with(.enabled).with(.sensitive);
+    const back = stateChangesBetween(off, on, &out);
+    try testing.expectEqual(@as(usize, 2), back.len);
+    try testing.expectEqual(State.enabled, back[0].state);
+    try testing.expectEqual(State.sensitive, back[1].state);
+    try testing.expect(back[0].on and back[1].on);
+
+    // And the other way, off.
+    const gone = stateChangesBetween(on, off, &out);
+    try testing.expectEqual(@as(usize, 2), gone.len);
+    try testing.expect(!gone[0].on and !gone[1].on);
+
+    // A state outside the announced list is not reported as a change, because
+    // nothing in this toolkit can move it.
+    const resized = stateChangesBetween(on, on.without(.single_line), &out);
+    try testing.expectEqual(@as(usize, 0), resized.len);
+
+    // The names are the ones in the library, not invented here.
+    try testing.expectEqualStrings("enabled", State.enabled.changeName());
+    try testing.expectEqualStrings("sensitive", State.sensitive.changeName());
+    try testing.expectEqualStrings("focusable", State.focusable.changeName());
+    try testing.expectEqualStrings("editable", State.editable.changeName());
+    try testing.expectEqualStrings("focused", State.focused.changeName());
+}
+
+test "the signals for a change land exactly on what statesOf then reports" {
+    var lt = try @import("tree.zig").Tree.init(testing.allocator);
+    defer lt.deinit();
+    var at = try access.Tree.init(testing.allocator, "w");
+    defer at.deinit();
+    const row = try lt.appendChild(lt.root(), .{});
+    const b_el = try lt.appendChild(row, .{});
+    const f_el = try lt.appendChild(row, .{});
+    const b = try at.add(&lt, b_el, .{ .role = .button, .name = "OK", .state = .{ .focusable = true } });
+    const f = try at.add(&lt, f_el, .{
+        .role = .text_field,
+        .name = "x",
+        .state = .{ .focusable = true, .editable = true },
+    });
+
+    // The invariant, with nothing patched: a listener holding the set this
+    // node described, told only these signals, ends up with the set a fresh
+    // query would answer. This is what the bit-wise version got wrong -- a
+    // button is `focusable` to AT-SPI by its role, so disabling one announced
+    // `focusable` going off while `statesOf` went on reporting it.
+    var out: [announced.len]StateChange = undefined;
+    for ([_]access.NodeId{ b, f }) |id| {
+        for ([_]access.State{
+            .{ .focusable = false, .disabled = true },
+            .{ .focusable = true, .disabled = false },
+            .{ .focusable = true, .editable = false },
+            .{ .focusable = true, .editable = true },
+            .{},
+        }) |next_state| {
+            const node = at.get(id).?;
+            const focused = at.focus == id;
+            const before = statesOf(node, focused);
+            const was = at.setState(id, next_state);
+            const after = statesOf(at.get(id).?, at.focus == id);
+            var applied = before;
+            for (stateChangesBetween(statesWere(at.get(id).?, was, focused), after, &out)) |ch| {
+                applied = applied.set(ch.state, ch.on);
+            }
+            try testing.expectEqual(after.bits, applied.bits);
+        }
+    }
+
+    // And the case that motivated it, stated on its own: a disabled button is
+    // still focusable to AT-SPI, so that is not one of the signals.
+    _ = at.setState(b, .{ .focusable = true, .disabled = false });
+    const node = at.get(b).?;
+    const before = statesOf(node, false);
+    const was = at.setState(b, .{ .focusable = false, .disabled = true });
+    const changes = stateChangesBetween(statesWere(at.get(b).?, was, false), statesOf(at.get(b).?, false), &out);
+    try testing.expectEqual(@as(usize, 2), changes.len);
+    try testing.expect(before.has(.focusable) and statesOf(at.get(b).?, false).has(.focusable));
+    for (changes) |ch| try testing.expect(ch.state != .focusable);
 }

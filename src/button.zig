@@ -310,6 +310,45 @@ pub const Button = struct {
         return true;
     }
 
+    /// Enables or disables the button, and returns the accessibility state it
+    /// had, which is what `atspi.Bridge.stateChanged` takes. A state equal to
+    /// the one it has now means nothing moved, which is what comes back when
+    /// the button was already in that state or has no node at all.
+    ///
+    /// **Focus is not moved.** `access.Tree.setState` drops focus from a node
+    /// that can no longer hold it, because that is its own invariant, but
+    /// where focus should go instead is policy -- GTK moves it to the next
+    /// stop, a dialog may keep it nowhere -- and a window that moves it will
+    /// tell its adapter anyway. `focus.next` from the disabled node finds the
+    /// next stop, which is what a caller that wants GTK's behaviour calls.
+    pub fn setDisabled(
+        self: *Button,
+        t: *Tree,
+        at: ?*access.Tree,
+        on: bool,
+    ) access.State {
+        // What the node's state will be, which is also what is returned when
+        // nothing moves: a difference against itself is empty.
+        const target: access.State = .{ .focusable = !on, .disabled = on };
+        if (self.state.disabled == on) return target;
+        self.state.disabled = on;
+        // A press in flight is not armed on something that cannot fire.
+        // `focus.Press.up` already refuses to activate a disabled node, so
+        // this is about the fill rather than about the event; `hovered` and
+        // `focused` are left alone because `paintFor` ignores both while
+        // disabled and the pointer and the keyboard will say where they are
+        // soon enough.
+        if (on) self.state.armed = false;
+        _ = self.refresh(t);
+        t.setPaint(self.label, .{
+            .text_color = if (on) self.look.text_disabled else self.look.text,
+        });
+        if (at) |a| if (self.node != access.no_node) {
+            return a.setState(self.node, target);
+        };
+        return target;
+    }
+
     /// Replaces the caption. The node's name is updated with it, because a
     /// button whose label and accessible name disagree is a button a screen
     /// reader describes wrongly.
@@ -635,4 +674,60 @@ test "a caption and the name a screen reader is told change together" {
 
     try testing.expectEqualStrings("Thử lại", h.at.get(b.node).?.name);
     try testing.expectEqual(Fake.width("Thử lại"), h.t.bounds(b.label).w);
+}
+
+test "a button can be disabled after it is built, and says what changed" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    var b = try h.button("Đồng ý", .{});
+    h.t.layout(.{ .w = 200, .h = 60 });
+    h.at.setFocus(b.node);
+    b.setFocus(b.node, .{ .armed = b.node, .over = true });
+    _ = b.refresh(&h.t);
+    try testing.expectEqual(b.look.armed, h.t.paint(b.box).background);
+
+    // Disabled under a held pointer: the armed fill goes, the ring goes, and
+    // the caption dims.
+    const was = b.setDisabled(&h.t, &h.at, true);
+    try testing.expect(!was.disabled and was.focusable); // it had been enabled
+    try testing.expectEqual(b.look.disabled, h.t.paint(b.box).background);
+    try testing.expectEqual(@as(f32, 0), h.t.paint(b.box).border_width);
+    try testing.expectEqual(b.look.text_disabled, h.t.paint(b.label).text_color);
+
+    // The keyboard and a screen reader agree with the picture.
+    try testing.expectEqual(access.no_node, h.at.focus);
+    try testing.expectEqual(@as(?NodeId, null), focus.next(&h.at, access.no_node, false, .{}));
+    try testing.expect(h.at.get(b.node).?.state.disabled);
+
+    // Enabled again: Tab stops here, and the two states come back.
+    const was2 = b.setDisabled(&h.t, &h.at, false);
+    try testing.expect(was2.disabled and !was2.focusable); // it had been disabled
+    try testing.expectEqual(@as(?NodeId, b.node), focus.next(&h.at, access.no_node, false, .{}));
+    try testing.expectEqual(b.look.text, h.t.paint(b.label).text_color);
+
+    // Setting it to what it already is returns the state it already has, so
+    // the difference an adapter takes is empty.
+    const same = b.setDisabled(&h.t, &h.at, false);
+    try testing.expectEqual(
+        @as(u8, @bitCast(h.at.get(b.node).?.state)),
+        @as(u8, @bitCast(same)),
+    );
+}
+
+test "a disabled button that is let go of does not fire" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    var b = try h.button("OK", .{});
+    var press: focus.Press = .{};
+    try testing.expect(press.down(&h.at, b.node));
+
+    // Disabled while held. `focus.Press` reads the tree, so the release over
+    // the same element activates nothing -- which is why `setDisabled` only
+    // has to deal with the fill.
+    _ = b.setDisabled(&h.t, &h.at, true);
+    try testing.expectEqual(@as(?NodeId, null), press.up(&h.at, b.node));
 }

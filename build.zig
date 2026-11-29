@@ -238,6 +238,25 @@ fn addLinux(
     const run_window_demo = b.addRunArtifact(window_demo);
     b.step("window", "Open a window and render the demo on the GPU").dependOn(&run_window_demo.step);
 
+    // The accessibility bridge with no window, so its signals can be read off
+    // the bus on a machine where the window demo's frame loop does not run.
+    const a11y_probe = b.addExecutable(.{
+        .name = "a11y_probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/a11y_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zig-uikit", .module = mod },
+                .{ .name = "zig-uikit-atspi", .module = atspi_mod },
+            },
+        }),
+    });
+    b.installArtifact(a11y_probe);
+    const run_a11y_probe = b.addRunArtifact(a11y_probe);
+    b.step("a11y-probe", "Drive the accessibility bridge with no window")
+        .dependOn(&run_a11y_probe.step);
+
     const gpu_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/gpu/gpu_test.zig"),

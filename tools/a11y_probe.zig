@@ -1,0 +1,109 @@
+//! The accessibility bridge, driven with no window, so its signals can be
+//! read off the bus.
+//!
+//! Until this existed the only way to make the bridge emit anything was
+//! `window_demo --a11y-events`, which needs a compositor that delivers frame
+//! callbacks: the script runs inside the frame loop. On a machine where that
+//! does not happen the bridge could not be exercised at all, so a new signal
+//! could only be claimed and not captured. `atspi.Bridge.init` takes two
+//! trees and no window, which is what makes this twenty lines instead of a
+//! second demo.
+//!
+//! It builds a small interface by hand -- a window with a text field and two
+//! buttons -- registers it, and then changes the states a widget changes,
+//! printing what it did. Run it under `dbus-monitor` to see the other side:
+//!
+//! ```sh
+//! dbus-monitor --address "$(…a11y bus address…)" "interface='org.a11y.atspi.Event.Object'" &
+//! zig build a11y-probe
+//! ```
+//!
+//! `tools/a11y_capture.sh` does both and prints the capture, which is where
+//! the table in the README comes from.
+//!
+//! `always_emit` is on, for the reason the option exists: this machine has no
+//! screen reader, so the registry reports no listeners and a correct bridge
+//! stays silent. The listener count is printed so that the override is
+//! visible rather than hidden.
+
+const std = @import("std");
+const ui = @import("zig-uikit");
+const atspi = @import("zig-uikit-atspi");
+
+pub fn main() !void {
+    const gpa = std.heap.smp_allocator;
+
+    var t = try ui.Tree.init(gpa);
+    defer t.deinit();
+    var at = try ui.access.Tree.init(gpa, "zig-uikit a11y probe");
+    defer at.deinit();
+
+    // A row with a field and two buttons in it. No fonts: nothing here is
+    // drawn, and a node's name is a string rather than a shaped run.
+    const row = try t.appendChild(t.root(), .{ .axis = .row, .gap = 8 });
+    const field_el = try t.appendChild(row, .{ .width = .{ .fixed = 200 }, .height = .{ .fixed = 24 } });
+    const field = try at.add(&t, field_el, .{
+        .role = .text_field,
+        .name = "Gõ được thật",
+        .state = .{ .focusable = true, .editable = true },
+    });
+
+    var ok: ui.Button = try .init(&t, &at, row, null, "Đồng ý", .{}, .{ .flex_shrink = 0 });
+    var later: ui.Button = .{
+        .box = row,
+        .label = row,
+        .node = ui.access.no_node,
+        .look = .{},
+        .state = .{ .disabled = true },
+    };
+    try later.attach(&t, &at, row, null, "Để sau", .{ .flex_shrink = 0 });
+
+    t.layout(.{ .w = 400, .h = 60 });
+    _ = t.flush();
+
+    const bridge = atspi.Bridge.init(gpa, &at, &t, .{
+        .app_name = "zig-uikit a11y probe",
+        .always_emit = true,
+    }) catch |e| {
+        std.debug.print("no accessibility bus: {t}\n", .{e});
+        std.debug.print("This needs one running; `busctl --user list | grep a11y` says whether there is.\n", .{});
+        return e;
+    };
+    defer bridge.deinit();
+
+    std.debug.print(
+        "bridge on {s}, {d} registered listeners (emitting anyway)\n",
+        .{ bridge.busName(), bridge.listeners() },
+    );
+
+    // Focus, so there is a `focused` signal in the capture beside the new
+    // ones: the state change that already worked, for comparison.
+    at.setFocus(ok.node);
+    bridge.focusChanged(ok.node);
+    std.debug.print("focused the button\n", .{});
+
+    // The one this exists for. Each of these is a `setState` through the
+    // widget, and each gives back the state the node had, which is what the
+    // bridge turns into signals.
+    bridge.stateChanged(later.node, later.setDisabled(&t, &at, false));
+    std.debug.print("enabled \"Để sau\"\n", .{});
+
+    bridge.stateChanged(ok.node, ok.setDisabled(&t, &at, true));
+    std.debug.print("disabled \"Đồng ý\", tree focus now {s}\n", .{
+        if (at.focus == ui.access.no_node) "nothing" else "something",
+    });
+
+    // Already disabled: the state it had equals the state it has, the
+    // difference is empty, and a correct bridge sends nothing. The gap in the
+    // capture is what proves it.
+    bridge.stateChanged(ok.node, ok.setDisabled(&t, &at, true));
+    std.debug.print("disabled it again: nothing moved\n", .{});
+
+    // The field becoming read-only, so the capture covers a second toolkit
+    // bit and not only `disabled`.
+    bridge.stateChanged(field, at.setState(field, .{ .focusable = true, .editable = false }));
+    std.debug.print("made the field read-only\n", .{});
+
+    bridge.pump();
+    std.debug.print("{d} signals emitted\n", .{bridge.events_emitted});
+}

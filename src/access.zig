@@ -221,6 +221,34 @@ pub const Tree = struct {
         n.name = copy;
     }
 
+    /// Replaces a node's state and returns **the state it had**.
+    ///
+    /// The old value and not a mask of what moved, because the adapter needs
+    /// more than the difference of these bits. What a listener was told is a
+    /// `StateSet`, which `a11y.statesOf` derives from the role as well --
+    /// a button is `focusable` to AT-SPI whatever this flag says -- so the
+    /// signals to send are the difference of the set *before* and the set
+    /// *after*, and the set before needs the state before.
+    /// `a11y.statesWere` takes this value and gives that set.
+    ///
+    /// An unchanged state and a node that is gone both come back as the state
+    /// that is already there, so a caller may hand the result straight to its
+    /// adapter: the difference is empty and nothing is sent.
+    ///
+    /// Focus is dropped if the node can no longer hold it, because "only a
+    /// focusable node can hold focus" is this tree's own invariant and
+    /// `setFocus` already enforces the other direction. Where focus should go
+    /// *instead* is policy -- GTK moves it on, a dialog may not -- so that is
+    /// the caller's, and a caller that moves it will tell its adapter anyway.
+    pub fn setState(self: *Tree, id: NodeId, s: State) State {
+        if (self.get(id) == null) return s;
+        const n = &self.nodes.items[id];
+        const old = n.state;
+        n.state = s;
+        if (self.focus == id and (!s.focusable or s.disabled)) self.focus = no_node;
+        return old;
+    }
+
     pub fn setDocument(self: *Tree, id: NodeId, doc: ?*const Document) void {
         if (self.get(id) == null) return;
         self.nodes.items[id].doc = doc;
@@ -331,4 +359,41 @@ test "only a focusable node takes focus" {
     try testing.expectEqual(no_node, at.focus);
     at.setFocus(field);
     try testing.expectEqual(field, at.focus);
+}
+
+test "setState reports which bits moved, and drops focus it cannot keep" {
+    var lt = try LayoutTree.init(std.testing.allocator);
+    defer lt.deinit();
+    var at = try Tree.init(std.testing.allocator, "w");
+    defer at.deinit();
+    const el = try lt.appendChild(lt.root(), .{});
+    const b = try at.add(&lt, el, .{
+        .role = .button,
+        .name = "OK",
+        .state = .{ .focusable = true },
+    });
+    at.setFocus(b);
+    try std.testing.expectEqual(b, at.focus);
+
+    // Disabling it gives back the state it had, which is what an adapter
+    // needs to work out what a listener was told before.
+    const was = at.setState(b, .{ .focusable = false, .disabled = true });
+    try std.testing.expect(was.focusable and !was.disabled);
+    // It cannot hold focus any more, so it does not.
+    try std.testing.expectEqual(no_node, at.focus);
+    try std.testing.expect(at.get(b).?.state.disabled);
+
+    // Setting the same state again gives back that same state, so the
+    // difference is empty and a signal goes to nobody.
+    const again = at.setState(b, .{ .focusable = false, .disabled = true });
+    try std.testing.expectEqual(
+        @as(u8, @bitCast(@as(State, .{ .focusable = false, .disabled = true }))),
+        @as(u8, @bitCast(again)),
+    );
+
+    // And a node that is gone is not an error: it reports the state asked
+    // for, so the difference is empty there too.
+    at.remove(b);
+    const dead = at.setState(b, .{ .focusable = true });
+    try std.testing.expect(dead.focusable);
 }
