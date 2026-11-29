@@ -11,7 +11,7 @@ A declarative GPU UI toolkit for Zig.
 > checkbox, no list. Expect the API to change without notice.
 
 ```sh
-zig build test                           # 253 tests, no platform dependencies
+zig build test                           # 255 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png in software
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 28 tests, needs a font installed
@@ -1011,6 +1011,10 @@ each one cost. ReleaseFast, on an AMD Ryzen 9 9950X with RADV:
 | worst CPU in any one frame | **105-123 us** |
 | stage the atlas after a never-seen character | **16-25 us** |
 
+Measured before `TextField` split a reshape from a reposition, so the first
+row is a reshape's cost and still stands. The run now reports caret moves
+separately — a line not in this table because it has not been run since.
+
 The atlas gained a `generation` counter so that last row happens only when it
 has to: typing a character the font has already rasterised changes no texels
 and stages nothing. Across 28 scripted keystrokes, three.
@@ -1402,21 +1406,50 @@ Vietnamese field in a 420-unit box, two lines:
 
 | | cost |
 | --- | --- |
-| a keystroke: edit, reshape, wrap, place the overlays, lay out | **8.3-8.5 us** |
-| a caret move: the same, with no edit | **8.0-8.1 us** |
+| a keystroke: edit, reshape, wrap, place the overlays, lay out | **8.4-8.5 us** |
+| a caret move: place the overlays, lay out | **109-115 ns** |
 
-Those two numbers should not be the same. `editing.Result` separates `moved`
-from `edited` precisely because "a caret move repositions one rectangle, an
-edit reshapes a line" — and `refresh` reshapes either way, so the promise in
-that comment is not kept. Both rows are in the benchmark so that the day it is
-kept, the difference is on the record. Reusing the existing wrap when only the
-caret moved is the next thing to do here.
+Those were **the same number**, 8.4 microseconds each, for the first two
+versions of this widget, and that was the bug. `editing.Result` separates
+`moved` from `edited` precisely because "a caret move repositions one
+rectangle, an edit reshapes a line", and `refresh` reshaped either way, so
+that sentence was not true of anything. `need` is now three-valued — nothing,
+place, shape — and `refreshIfNeeded` does as little as it allows. An arrow key
+costs a seventy-fifth of what it did.
+
+The test for it counts shaping calls rather than nanoseconds:
+`Shaper` is a function pointer, so the fake one in the tests can count how
+often it was asked, and three arrow keys asking zero times is a claim that
+holds on a loaded machine. It also checks the line table is the same
+allocation afterwards — not rebuilt, not reallocated — and that typing still
+does reshape, so that the two levels are actually two.
+
+A composition raises every `place` to a `shape`. Nothing known needs that —
+the provisional range does not move when the caret moves inside it — but the
+underline is the one thing the cheap path does not touch, and being
+conservative there costs a reshape on a key nobody presses while composing
+against having to re-derive that argument every time either side changes.
+
+**Only the Wayland demo takes the cheap path.** On macOS the text system
+applies the command itself and the demo is told `win.text_changed`, one bit,
+so every key there reshapes. The platform layer does have the distinction —
+`text_stale` is set only on an edit — but `textGeometry` consumes it before the
+frame loop sees it, so the demo cannot read it. Giving the demo a flag of its
+own is three lines in `platform/macos.zig` written blind from Linux, and that
+is why it is not written.
 
 The window's `--type` run reports **19 us** for a keystroke against this
 benchmark's 8.4, and both are true for the same reason the shaping numbers
 differ by a factor of six: a benchmark runs in a tight loop with the font
 tables, the glyph cache and the scratch buffer in L1, and a keystroke arrives
 tens of milliseconds after the last one with all of that evicted.
+
+That 19 us is from before the cheap path existed, and it is still a reshape's
+number so it still stands. `--type` now reports a second line — caret moves
+with no reshape — which **has never been printed**, because `zig build window`
+cannot be run on the machine this was written on: it opens a window and gets
+no frame callbacks, and it times out identically on the commit before this
+work, so that is the machine and not the change.
 
 **The first version of this benchmark was wrong, and wrong in a way worth
 writing down.** It typed two thousand characters into the field and then

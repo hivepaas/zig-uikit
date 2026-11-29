@@ -350,6 +350,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var keystrokes: u64 = 0;
     var unhandled: u64 = 0;
     var edit_ns_total: u64 = 0;
+    // Counted apart from the reshapes, because they are two different costs
+    // now: a reshape is the text and the lines, a reposition is eleven
+    // out-of-flow elements. One mean over both would be a number that
+    // describes neither, and would move when the script's mix of keys moved.
+    var places: u64 = 0;
+    var place_ns_total: u64 = 0;
+    var place_worst_ns: u64 = 0;
     var edits: u64 = 0;
     var edit_worst_ns: u64 = 0;
     var atlas_uploads: u64 = 0;
@@ -405,7 +412,22 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // input method's own edit is not news to it, and `tiDone` has already
         // answered it.
         const ime_changed = win.takeImeDirty();
-        var text_dirty = ime_changed or rewrap;
+        // The compositor and the resize both change the field from outside,
+        // so the field is told rather than asked: an input method's preedit
+        // and a narrower box are both reasons to reshape, and neither of them
+        // went through `field.key`. Keys do tell it themselves, which is how
+        // a caret move ends up costing a tenth of a microsecond instead of
+        // eight -- `refreshIfNeeded` does only what the field says it owes.
+        // The compositor and the resize both change the field from outside,
+        // so the field is told rather than asked: an input method's preedit
+        // and a narrower box are both reasons to reshape, and neither of them
+        // went through `field.key`. Keys tell it themselves, which is how a
+        // caret move costs a tenth of a microsecond instead of eight --
+        // `refreshIfNeeded` does only what the field says it owes, and
+        // `field.need` is the only thing this loop consults. A source of
+        // change that forgets to say so here is a field that stops updating,
+        // which is the cost of letting the widget decide.
+        if (ime_changed or rewrap) field.invalidate();
         rewrap = false;
         var app_changed = false;
         // The input method's edit happened inside `pump` and produced no
@@ -420,7 +442,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 // `tiDone` calls. Only the socket is missing.
                 const r = try ui.input_method.apply(doc, ime_script[ime_at]);
                 ime_at += 1;
-                if (r.document_changed or r.preedit_changed) text_dirty = true;
+                if (r.document_changed or r.preedit_changed) field.invalidate();
                 if (r.document_changed) {
                     if (bridge) |b| b.textChanged(demo.editable_node, null);
                 }
@@ -462,10 +484,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 else => return e,
             };
             if (r.handled) keystrokes += 1 else unhandled += 1;
-            if (r.edited or r.moved) {
-                text_dirty = true;
-                app_changed = true;
-            }
+            if (r.edited or r.moved) app_changed = true;
             // Told to the screen reader per edit rather than per frame,
             // because the events carry offsets into the text as it was at
             // each step. Collapsing two edits into one frame's worth of
@@ -474,9 +493,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 if (r.edited) b.textChanged(demo.editable_node, r.edit) else if (r.moved) b.caretMoved(demo.editable_node);
             }
         }
-        if (text_dirty) {
+        if (field.need != .none) {
+            const shaping = field.need == .shape;
             const e0 = nowNs();
-            field.refresh(&t) catch |e| switch (e) {
+            field.refreshIfNeeded(&t) catch |e| switch (e) {
                 // 512x512 holds thousands of glyphs at this size, so this
                 // needs a lot of distinct characters to reach. It is caught
                 // rather than propagated because losing the window over it
@@ -500,15 +520,21 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // process on the same line a microsecond after the cold one, so
             // the report carries its own explanation instead of a figure that
             // disagrees with the benchmark for no stated reason.
-            if (type_test) {
+            if (type_test and shaping) {
                 const h0 = nowNs();
                 _ = try fonts.ui.shape(&fonts.atlas, doc.text());
                 hot_ns_total += nowNs() - h0;
                 hot_shapes += 1;
             }
-            edit_ns_total += spent;
-            edit_worst_ns = @max(edit_worst_ns, spent);
-            edits += 1;
+            if (shaping) {
+                edit_ns_total += spent;
+                edit_worst_ns = @max(edit_worst_ns, spent);
+                edits += 1;
+            } else {
+                place_ns_total += spent;
+                place_worst_ns = @max(place_worst_ns, spent);
+                places += 1;
+            }
 
             // Timed separately, because it is a different cost with a
             // different fix, and folding the two into one number would have
@@ -682,6 +708,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         \\{d} keystrokes handled, {d} left for the application
         \\  keys dropped because the queue filled   {d}
         \\  {d} edits: mean {d} ns each, worst {d} ns
+        \\  {d} caret moves with no reshape: mean {d} ns each, worst {d} ns
         \\  the same line shaped again, hot         {d} ns ({d} samples)
         \\  atlas re-uploads                        {d}, mean {d} ns each
         \\  text-input focus gained {d} times, {d} resyncs sent, {d} stale `done` events
@@ -711,6 +738,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         edits,
         if (edits == 0) 0 else edit_ns_total / edits,
         edit_worst_ns,
+        places,
+        if (places == 0) 0 else place_ns_total / places,
+        place_worst_ns,
         if (hot_shapes == 0) 0 else hot_ns_total / hot_shapes,
         hot_shapes,
         atlas_uploads,

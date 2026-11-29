@@ -464,6 +464,9 @@ pub fn main() !void {
             // then measured caret moves over all of them; it reported 89 and
             // 168 microseconds, which is a true measurement of a field nobody
             // has, and the length is asserted below so that cannot come back.
+            //
+            // Both rows go through `refreshIfNeeded`, which is what a frame
+            // loop calls: the field decides how much work the key earned.
             const held_len = held.len;
             const iters = 2_000;
             {
@@ -488,13 +491,14 @@ pub fn main() !void {
                     try fld.refreshIfNeeded(&t3);
                     _ = t3.flush();
                 }
-                // The same number as the row above, and it should not be:
-                // `editing.Result` separates `moved` from `edited` because
-                // "a caret move repositions one rectangle, an edit reshapes a
-                // line", and `refresh` reshapes either way. This row is here
-                // so that the day the field keeps that promise, the
-                // difference is on the record.
-                report("a caret move through a text field", nowNs() - t0, iters * 2, "no edit, and reshaped anyway");
+                // Two orders of magnitude under the row above, which is the
+                // point of there being two rows. `editing.Result` separates
+                // `moved` from `edited` because "a caret move repositions one
+                // rectangle, an edit reshapes a line"; for two commits the
+                // field reshaped either way and these two numbers were the
+                // same 8.4 us. What is left here is the incremental layout of
+                // eleven out-of-flow elements.
+                report("a caret move through a text field", nowNs() - t0, iters * 2, "no shaping, no breaking, no new run");
             }
             if (fld.doc.len() != held_len) {
                 std.debug.print("  !! the field drifted to {d} bytes from {d}\n", .{ fld.doc.len(), held_len });

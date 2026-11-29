@@ -34,9 +34,19 @@
 //! alone.
 //!
 //! It also does not decide when to redraw. `key`, `press` and `drag` change
-//! the document and set `dirty`; `refreshIfNeeded` is what reshapes, and a
-//! frame loop calls it once however many keys arrived. Reshaping per
-//! keystroke would be the expensive way to get the same pixels.
+//! the document and raise `need`; `refreshIfNeeded` does as little as that
+//! allows, and a frame loop calls it once however many keys arrived.
+//! Reshaping per keystroke would be the expensive way to get the same pixels,
+//! and reshaping for a caret move is the expensive way to move a rectangle:
+//! 8.4 us against 112 ns, measured by `zig build bench`.
+//!
+//! **Only the Wayland demo takes the cheap path.** On macOS the text system
+//! applies the command itself and the demo is told `win.text_changed`, a
+//! single bit, so every key there reshapes. The platform layer does have the
+//! distinction -- `text_stale` is set only on an edit -- but `textGeometry`
+//! consumes it, so the demo cannot read it, and giving the demo its own flag
+//! is a change to `platform/macos.zig` written blind from Linux. Not done, and
+//! named rather than guessed at.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -94,6 +104,22 @@ pub const Colors = struct {
     composition: Color = Color.hex(0x4C7EF3),
     /// The glyphs.
     text: Color = Color.white,
+};
+
+/// How much of the drawn field is out of date.
+///
+/// `editing.Result` separates `moved` from `edited` because "a caret move
+/// repositions one rectangle, an edit reshapes a line", and for two commits
+/// this field reshaped either way, so that sentence was not true of anything.
+/// These are the two amounts of work it was promising.
+pub const Need = enum {
+    /// Nothing. A frame that changed nothing does nothing.
+    none,
+    /// The caret or the selection moved, and the lines are still right: no
+    /// shaping, no breaking, no new run on the label.
+    place,
+    /// The text changed, or the box it is wrapped to did.
+    shape,
 };
 
 pub const Options = struct {
@@ -171,10 +197,12 @@ pub const Field = struct {
     goal_x: ?f32 = null,
     /// The drag in progress, if the pointer is down in the field.
     gesture: ?editing.Gesture = null,
-    /// Set when the document, the selection or the box's size has changed
-    /// since the drawn field was built. True at `init`: a field that has
-    /// never been refreshed is not showing its own text yet.
-    dirty: bool = true,
+    /// How much of the drawn field is out of date. `.shape` at `init`: a
+    /// field that has never been refreshed is not showing its own text yet.
+    ///
+    /// Only ever raised, never lowered, by `want`: two keystrokes in one frame
+    /// where the first edits and the second only moves still need a reshape.
+    need: Need = .shape,
     /// How many selection rectangles the last `refresh` needed, which may be
     /// more than `rects.len`. Checked rather than assumed: a highlight
     /// quietly missing a piece tells the reader the text under it will
@@ -252,7 +280,7 @@ pub const Field = struct {
         self.wrapped = null;
         self.shaped_len = self.doc.len();
         self.caret_visible = true;
-        self.dirty = true;
+        self.need = .shape;
     }
 
     pub fn deinit(self: *Field) void {
@@ -283,7 +311,22 @@ pub const Field = struct {
     /// arriving over the protocol is a change to the text that no call on
     /// this type made.
     pub fn invalidate(self: *Field) void {
-        self.dirty = true;
+        self.need = .shape;
+    }
+
+    /// Raises `need` to `n`, never lowers it.
+    ///
+    /// A `.place` during a composition is raised to `.shape`. Nothing known
+    /// needs that -- the provisional range does not change when the caret
+    /// moves inside it -- but the underline is the one thing the cheap path
+    /// does not touch, and being conservative here costs a reshape on a key
+    /// nobody presses while composing, against having to re-derive that
+    /// argument every time either side changes.
+    fn want(self: *Field, n: Need) void {
+        var level = n;
+        if (level == .place and (self.doc.composition_active or self.doc.preedit.items.len > 0))
+            level = .shape;
+        if (@intFromEnum(level) > @intFromEnum(self.need)) self.need = level;
     }
 
     // ------------------------------------------------------------- the input
@@ -313,7 +356,7 @@ pub const Field = struct {
 
     fn afterEdit(self: *Field, r: editing.Result) editing.Result {
         self.goal_x = r.goal_x;
-        if (r.edited or r.moved) self.dirty = true;
+        if (r.edited) self.want(.shape) else if (r.moved) self.want(.place);
         return r;
     }
 
@@ -433,9 +476,26 @@ pub const Field = struct {
         }
     }
 
-    /// Reshapes and repositions, if anything changed. What a frame loop calls.
+    /// Brings the drawn field up to date, doing as little as `need` allows.
+    /// What a frame loop calls.
     pub fn refreshIfNeeded(self: *Field, t: *Tree) !void {
-        if (self.dirty) try self.refresh(t);
+        switch (self.need) {
+            .none => {},
+            .place => try self.reposition(t),
+            .shape => try self.refresh(t),
+        }
+    }
+
+    /// Moves the caret and the selection over lines that are still correct.
+    ///
+    /// The cheap half of `refresh`: no shaping, no line breaking, and no new
+    /// run installed on the label. A caret move is this; an edit is the other
+    /// one. Falls back to a full reshape when there are no lines yet, because
+    /// a field that has never been laid out has nothing to reposition over.
+    pub fn reposition(self: *Field, t: *Tree) !void {
+        const w = self.wrapped orelse return self.refresh(t);
+        try self.placeCaretAndSelection(t, w);
+        self.need = .none;
     }
 
     /// Reshapes the text and repositions the caret, the selection and the
@@ -458,12 +518,37 @@ pub const Field = struct {
         });
         self.wrapped = w;
         self.shaped_len = shown.text.len;
-        self.dirty = false;
+        self.need = .none;
 
-        // A field of one line centres its text in its box; a field of several
-        // fills the box, so the offset is zero. One expression covers both.
-        const pad = t.style(self.box).padding;
-        const top = @max(0, (t.bounds(self.box).h - pad * 2 - w.run.height()) / 2);
+        try self.placeCaretAndSelection(t, w);
+
+        if (shown.composing) |cmp| {
+            const top = self.textTop(t, w);
+            const a = w.caret(cmp.start);
+            const b = w.caret(cmp.end);
+            // A composition broken across a line would want one underline per
+            // line, which is `rangeRects` again; it is not drawn rather than
+            // drawn in the wrong place.
+            if (a.y == b.y)
+                try move(t, self.underline, a.x, top + a.y + one.ascent + 2, b.x - a.x)
+            else
+                try move(t, self.underline, 0, 0, 0);
+        } else {
+            try move(t, self.underline, 0, 0, 0);
+        }
+
+        // Last, because it copies the run out of the wrap above and every
+        // call before it reads that wrap.
+        try t.setText(self.label, w.run);
+    }
+
+    /// Puts the selection rectangles and the caret where `w` says they go.
+    ///
+    /// The whole of what a caret move costs, and a part of what an edit
+    /// costs. Every call in it is one `setStyle` on one out-of-flow element,
+    /// which can still fail: `setStyle` appends to the tree's dirty list.
+    fn placeCaretAndSelection(self: *Field, t: *Tree, w: Wrapped) !void {
+        const top = self.textTop(t, w);
 
         // One rectangle per direction stretch per line, which is the shape a
         // selection actually has: across a line break it is one per line, and
@@ -481,28 +566,14 @@ pub const Field = struct {
         self.rects_needed = 0;
         if (self.doc.preedit.items.len == 0) {
             const sel = self.doc.selection();
-            const n = w.rangeRects(sel.start, sel.end, shown.text.len, .{
-                .fill_to = avail,
+            const n = w.rangeRects(sel.start, sel.end, self.shaped_len, .{
+                .fill_to = self.wrapWidth(t),
                 .pitch = w.run.line_height,
             }, self.rect_buf);
             self.rects_needed = n;
             for (self.rect_buf[0..@min(n, self.rect_buf.len)], 0..) |r, i| {
                 try place(t, self.rects[i], r.x, top + r.y, r.w, r.h);
             }
-        }
-
-        if (shown.composing) |cmp| {
-            const a = w.caret(cmp.start);
-            const b = w.caret(cmp.end);
-            // A composition broken across a line would want one underline per
-            // line, which is `rangeRects` again; it is not drawn rather than
-            // drawn in the wrong place.
-            if (a.y == b.y)
-                try move(t, self.underline, a.x, top + a.y + one.ascent + 2, b.x - a.x)
-            else
-                try move(t, self.underline, 0, 0, 0);
-        } else {
-            try move(t, self.underline, 0, 0, 0);
         }
 
         // Null when the input method asked for no caret while its candidate
@@ -514,10 +585,15 @@ pub const Field = struct {
         } else {
             try move(t, self.caret_el, 0, 0, 0);
         }
+    }
 
-        // Last, because it copies the run out of the wrap above and every
-        // call before it reads that wrap.
-        try t.setText(self.label, w.run);
+    /// Where the text sits inside the box's content box.
+    ///
+    /// A field of one line centres its text; a field of several fills the
+    /// content box, so the offset is zero. One expression covers both.
+    fn textTop(self: *const Field, t: *const Tree, w: Wrapped) f32 {
+        const pad = t.style(self.box).padding;
+        return @max(0, (t.bounds(self.box).h - pad * 2 - w.run.height()) / 2);
     }
 
     /// Where the text's own origin is, in window coordinates.
@@ -588,6 +664,10 @@ const desc = 2;
 /// hand rather than whatever the distribution's `sans` happened to be.
 const Fake = struct {
     glyphs: std.ArrayList(glyph.Glyph) = .empty,
+    /// How many times the field asked for text to be shaped. The only way to
+    /// prove the cheap path is cheap: a test that measured nanoseconds would
+    /// be a test that fails on a loaded machine.
+    shapes: u32 = 0,
 
     fn deinit(self: *Fake) void {
         self.glyphs.deinit(testing.allocator);
@@ -599,6 +679,7 @@ const Fake = struct {
 
     fn shapeFn(ctx: *anyopaque, s: []const u8) anyerror!TextRun {
         const self: *Fake = @ptrCast(@alignCast(ctx));
+        self.shapes += 1;
         self.glyphs.clearRetainingCapacity();
         var i: usize = 0;
         var k: f32 = 0;
@@ -697,8 +778,8 @@ test "a field starts out showing its own text with a caret after it" {
     // every one of them is culled by the scene builder.
     for (h.field.rects) |el| try testing.expectEqual(@as(f32, 0), h.rect(el).w);
     try testing.expectEqual(@as(usize, 0), h.field.rects_needed);
-    // And it does not think it owes a reshape.
-    try testing.expect(!h.field.dirty);
+    // And it does not think it owes any work at all.
+    try testing.expectEqual(Need.none, h.field.need);
 }
 
 test "a keystroke edits the document, and the field redraws once for all of them" {
@@ -712,7 +793,7 @@ test "a keystroke edits the document, and the field redraws once for all of them
     for ([_][]const u8{ "c", "d", "e" }) |s| {
         const r = try h.field.key(.typed(s));
         try testing.expect(r.handled and r.edited);
-        try testing.expect(h.field.dirty);
+        try testing.expectEqual(Need.shape, h.field.need);
     }
     try testing.expectEqualStrings("abcde", h.field.doc.text());
     // Still the old run until something asks for the new one.
@@ -721,7 +802,83 @@ test "a keystroke edits the document, and the field redraws once for all of them
     try h.settle();
     try testing.expectEqual(@as(f32, 5 * adv), h.t.text(h.field.label).width);
     try testing.expectEqual(h.origin().x + 5 * adv, h.rect(h.field.caret_el).x);
-    try testing.expect(!h.field.dirty);
+    try testing.expectEqual(Need.none, h.field.need);
+}
+
+test "moving the caret reshapes nothing" {
+    // The promise `editing.Result` makes in writing -- "a caret move
+    // repositions one rectangle, an edit reshapes a line" -- which the first
+    // two versions of this widget did not keep: `refresh` shaped and broke the
+    // text whether the text had changed or not.
+    var h: Harness = undefined;
+    try h.init("one two three", 8, .{ .multiline = true });
+    defer h.deinit();
+    try testing.expectEqual(@as(usize, 2), h.field.lines().?.lines.len);
+
+    const before = h.fake.shapes;
+    const lines_before = h.field.lines().?.lines.ptr;
+
+    // Right, three times, from the start of the text.
+    try h.field.doc.setCaret(0);
+    h.field.invalidate();
+    try h.settle();
+    const after_shape = h.fake.shapes;
+
+    for (0..3) |_| {
+        const r = try h.field.key(.{ .key = .right });
+        try testing.expect(r.handled and r.moved and !r.edited);
+        try testing.expectEqual(Need.place, h.field.need);
+        try h.settle();
+        try testing.expectEqual(Need.none, h.field.need);
+    }
+    // Not one shaping pass for the three of them, and the line table is the
+    // one that was there: not rebuilt, not reallocated.
+    try testing.expectEqual(after_shape, h.fake.shapes);
+    try testing.expectEqual(lines_before, h.field.lines().?.lines.ptr);
+    try testing.expect(after_shape > before);
+
+    // The caret did move, which is the other half of the claim: a cheap path
+    // that drew nothing would also shape nothing.
+    try testing.expectEqual(h.origin().x + 3 * adv, h.rect(h.field.caret_el).x);
+
+    // Selecting with Shift is a move too, so the highlight appears without a
+    // reshape either.
+    _ = try h.field.key(.{ .key = .right, .mods = .{ .shift = true } });
+    try testing.expectEqual(Need.place, h.field.need);
+    try h.settle();
+    try testing.expectEqual(after_shape, h.fake.shapes);
+    try testing.expectEqual(@as(usize, 1), h.field.rects_needed);
+    try testing.expectEqual(h.origin().x + 3 * adv, h.rect(h.field.rects[0]).x);
+    try testing.expectEqual(@as(f32, adv), h.rect(h.field.rects[0]).w);
+
+    // And typing still does reshape, so the two levels are actually two.
+    _ = try h.field.key(.typed("x"));
+    try testing.expectEqual(Need.shape, h.field.need);
+    try h.settle();
+    try testing.expect(h.fake.shapes > after_shape);
+}
+
+test "a caret move while composing is not taken cheaply" {
+    // The cheap path does not touch the underline. Nothing known needs it to
+    // -- the provisional range does not move when the caret moves inside it --
+    // but the argument is subtle and the cost of being wrong is an underline
+    // under the wrong letters, so a composition raises every `.place` to a
+    // `.shape`. This test is what stops that being quietly undone.
+    var h: Harness = undefined;
+    try h.init("ab", 20, .{});
+    defer h.deinit();
+
+    try h.field.doc.setPreedit("xyz");
+    h.field.invalidate();
+    try h.settle();
+    const after = h.fake.shapes;
+
+    // `editing` refuses a key outright while a Wayland preedit is live, so the
+    // request is made the way the input method's own code path would.
+    h.field.want(.place);
+    try testing.expectEqual(Need.shape, h.field.need);
+    try h.settle();
+    try testing.expect(h.fake.shapes > after);
 }
 
 test "a command arrives at the same place a chord does" {
@@ -746,8 +903,10 @@ test "a command arrives at the same place a chord does" {
     try testing.expectEqual(@as(usize, 8), h.field.doc.focus);
     try testing.expectEqual(h.field.doc.focus, m.field.doc.focus);
 
-    // And both leave the field needing the same redraw.
-    try testing.expect(h.field.dirty and m.field.dirty);
+    // And both leave the field needing the same work -- `.place` and not
+    // `.shape`, because moving by a word changes no text.
+    try testing.expectEqual(Need.place, h.field.need);
+    try testing.expectEqual(Need.place, m.field.need);
     try h.settle();
     try m.settle();
     try testing.expectEqual(
@@ -765,7 +924,7 @@ test "a key the field does not want is reported unhandled and changes nothing" {
     // field can read it as "submit" instead of having to undo an insertion.
     const r = try h.field.key(.{ .key = .enter });
     try testing.expect(!r.handled);
-    try testing.expect(!h.field.dirty);
+    try testing.expectEqual(Need.none, h.field.need);
     try testing.expectEqualStrings("ab", h.field.doc.text());
 
     // And with `multiline`, the same key is a newline.
@@ -931,7 +1090,7 @@ test "a field that has not been laid out has no lines, and says so" {
 
     try testing.expectEqual(@as(?*const Wrapped, null), f.lines());
     try testing.expectEqual(@as(?*const Wrapped, null), f.editOptions().lines);
-    try testing.expect(f.dirty);
+    try testing.expectEqual(Need.shape, f.need);
     // Down with no lines is not handled, and does not move the caret.
     const r = try f.key(.{ .key = .down });
     try testing.expect(!r.handled);
@@ -982,7 +1141,7 @@ test "a rebuilt tree keeps the text somebody typed" {
     // And the lines are not: they described glyphs that no longer exist, so
     // they are dropped rather than handed to the editing layer.
     try testing.expectEqual(@as(?*const Wrapped, null), h.field.lines());
-    try testing.expect(h.field.dirty);
+    try testing.expectEqual(Need.shape, h.field.need);
 
     h.t.layout(.{ .w = 400, .h = 200 });
     try h.settle();
