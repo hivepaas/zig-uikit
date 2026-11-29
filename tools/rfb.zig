@@ -71,6 +71,43 @@ pub const keysym = struct {
 const encoding_raw: i32 = 0;
 const encoding_cursor: i32 = -239;
 
+/// How the server packs a pixel: from the handshake, and kept, since this
+/// client never asks for another.
+pub const PixelFormat = struct {
+    bpp: u8 = 32,
+    big_endian: bool = false,
+    max: [3]u16 = .{ 255, 255, 255 },
+    shift: [3]u8 = .{ 16, 8, 0 },
+
+    fn parse(b: *const [16]u8) PixelFormat {
+        return .{
+            .bpp = b[0],
+            .big_endian = b[2] != 0,
+            .max = .{
+                std.mem.readInt(u16, b[4..6], .big),
+                std.mem.readInt(u16, b[6..8], .big),
+                std.mem.readInt(u16, b[8..10], .big),
+            },
+            .shift = .{ b[10], b[11], b[12] },
+        };
+    }
+
+    fn rgb(self: PixelFormat, p: []const u8) [3]u8 {
+        var v: u32 = 0;
+        for (0..p.len) |i| {
+            const byte: u32 = if (self.big_endian) p[i] else p[p.len - 1 - i];
+            v = (v << 8) | byte;
+        }
+        var out: [3]u8 = undefined;
+        for (0..3) |ch| {
+            const m: u32 = self.max[ch];
+            const c = (v >> @intCast(self.shift[ch])) & m;
+            out[ch] = if (m == 255) @intCast(c) else if (m == 0) 0 else @intCast(c * 255 / m);
+        }
+        return out;
+    }
+};
+
 /// A pointer image as the server sent it.
 pub const Cursor = struct {
     hotspot_x: u16,
@@ -92,8 +129,14 @@ pub const Client = struct {
     x: u16 = 0,
     y: u16 = 0,
     /// Bits per pixel of the server's pixel format, which cursor images
-    /// arrive in.
+    /// and the picture arrive in.
     bpp: u8 = 32,
+    format: PixelFormat = .{},
+    /// Where raw rectangles go while `readFrame` is reading one, as RGBA;
+    /// otherwise they are read and dropped.
+    frame: ?[]u8 = null,
+    /// Pixels of `frame` written so far.
+    covered: usize = 0,
     /// The cursor as the server last sent it, once `watchCursor` has asked.
     cursor: ?Cursor = null,
     /// Cursor images received.
@@ -139,6 +182,7 @@ pub const Client = struct {
         c.width = std.mem.readInt(u16, init[0..2], .big);
         c.height = std.mem.readInt(u16, init[2..4], .big);
         c.bpp = init[4];
+        c.format = PixelFormat.parse(init[4..20]);
         var name_left = std.mem.readInt(u32, init[20..24], .big);
         var skip: [64]u8 = undefined;
         while (name_left > 0) {
@@ -248,8 +292,46 @@ pub const Client = struct {
     /// an update of one pixel and reads it; `cursor` keeps the last image
     /// received, which is the one showing if none came.
     pub fn pollCursor(self: *Client) !?Cursor {
-        const req: [10]u8 = .{ 3, 0, 0, 0, 0, 0, 0, 1, 0, 1 };
+        try self.request(0, 0, 1, 1);
+        try self.readUpdate();
+        return self.cursor;
+    }
+
+    /// The whole picture, as RGBA, the size the server said at the
+    /// handshake. The caller owns it.
+    pub fn readFrame(self: *Client, gpa: std.mem.Allocator) ![]u8 {
+        const px = try gpa.alloc(u8, @as(usize, self.width) * self.height * 4);
+        errdefer gpa.free(px);
+        @memset(px, 0);
+        self.frame = px;
+        defer self.frame = null;
+        self.covered = 0;
+        try self.request(0, 0, self.width, self.height);
+        // An update may carry only part of it -- or only a new cursor, owed
+        // from before -- so updates are read until every pixel has come.
+        const all = @as(usize, self.width) * self.height;
+        var updates: u32 = 0;
+        while (self.covered < all) : (updates += 1) {
+            if (updates == 8) return error.Unexpected;
+            if (updates > 0) try self.request(0, 0, self.width, self.height);
+            try self.readUpdate();
+        }
+        return px;
+    }
+
+    /// A framebuffer update request, not incremental: the server sends the
+    /// area whether or not it changed.
+    fn request(self: *Client, x: u16, y: u16, w: u16, h: u16) !void {
+        var req: [10]u8 = .{ 3, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        std.mem.writeInt(u16, req[2..4], x, .big);
+        std.mem.writeInt(u16, req[4..6], y, .big);
+        std.mem.writeInt(u16, req[6..8], w, .big);
+        std.mem.writeInt(u16, req[8..10], h, .big);
         try self.send(&req);
+    }
+
+    /// Reads server messages up to and including one framebuffer update.
+    fn readUpdate(self: *Client) !void {
         while (true) {
             var kind: [1]u8 = undefined;
             try self.recv(&kind);
@@ -259,7 +341,7 @@ pub const Client = struct {
                     try self.recv(&head);
                     const rects = std.mem.readInt(u16, head[1..3], .big);
                     for (0..rects) |_| try self.rect();
-                    return self.cursor;
+                    return;
                 },
                 2 => {}, // a bell
                 3 => {
@@ -282,7 +364,7 @@ pub const Client = struct {
         const enc = std.mem.readInt(i32, head[8..12], .big);
         const pixels = @as(u32, w) * h * (self.bpp / 8);
         switch (enc) {
-            encoding_raw => try self.drain(pixels, null, null),
+            encoding_raw => if (self.frame) |f| try self.rawInto(f, x, y, w, h) else try self.drain(pixels, null, null),
             encoding_cursor => {
                 // The hot spot travels as the rectangle's position; then the
                 // pixels, then a bit mask of which of them are drawn.
@@ -294,6 +376,26 @@ pub const Client = struct {
                 self.cursors += 1;
             },
             else => return error.Unexpected,
+        }
+    }
+
+    fn rawInto(self: *Client, f: []u8, x: u16, y: u16, w: u16, h: u16) !void {
+        const bytes: usize = self.bpp / 8;
+        var row: [4 * 4096]u8 = undefined;
+        if (@as(usize, w) * bytes > row.len) return error.Unexpected;
+        for (0..h) |dy| {
+            const line = row[0 .. @as(usize, w) * bytes];
+            try self.recv(line);
+            const fy = @as(usize, y) + dy;
+            if (fy >= self.height) continue;
+            for (0..w) |dx| {
+                const fx = @as(usize, x) + dx;
+                if (fx >= self.width) continue;
+                const rgb = self.format.rgb(line[dx * bytes ..][0..bytes]);
+                const at = (fy * self.width + fx) * 4;
+                if (f[at + 3] == 0) self.covered += 1;
+                f[at..][0..4].* = .{ rgb[0], rgb[1], rgb[2], 255 };
+            }
         }
     }
 

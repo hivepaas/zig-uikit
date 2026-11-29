@@ -22,27 +22,34 @@
 #
 # The VNC port (5900, or $ZUK_VNC_PORT) is open on every interface while it
 # runs; Weston has no option to bind it to loopback.
+#
+# $ZUK_VNC_SCALE (1 if unset) is the output's scale, set the one way the VNC
+# backend takes it, in weston.ini. The output is 900x560 surface units at any
+# scale, so its pixels are that times the scale.
 
 set -eu
 
-demo=${1:?"usage: vnc_demo.sh path/to/window_demo --focus|--cursor"}
+demo=${1:?"usage: vnc_demo.sh path/to/window_demo --focus|--cursor|--capture"}
 mode=${2:---focus}
 case "$mode" in
---focus | --cursor) ;;
+--focus | --cursor | --capture) ;;
 *)
-    echo "vnc_demo.sh: $mode is not --focus or --cursor" >&2
+    echo "vnc_demo.sh: $mode is not --focus, --cursor or --capture" >&2
     exit 2
     ;;
 esac
 : "${ZUK_VNC_PASSWORD_FILE:?set ZUK_VNC_PASSWORD_FILE to a file holding the password of this user}"
 port=${ZUK_VNC_PORT:-5900}
+scale=${ZUK_VNC_SCALE:-1}
 
 run=$(mktemp -d)
 chmod 700 "$run"
 export XDG_RUNTIME_DIR="$run"
+printf '[output]\nname=vnc\nscale=%s\n' "$scale" >"$run/weston.ini"
 
-weston --backend=vnc --disable-transport-layer-security --shell=kiosk-shell.so \
-    --socket=wayland-zuk --port="$port" --idle-time=0 --width=900 --height=560 \
+weston -c "$run/weston.ini" --backend=vnc --disable-transport-layer-security \
+    --shell=kiosk-shell.so --socket=wayland-zuk --port="$port" --idle-time=0 \
+    --width=$((900 * scale)) --height=$((560 * scale)) \
     >"$run/weston.log" 2>&1 </dev/null &
 weston_pid=$!
 trap 'kill "$weston_pid" 2>/dev/null || true; wait "$weston_pid" 2>/dev/null || true; rm -rf "$run"' EXIT

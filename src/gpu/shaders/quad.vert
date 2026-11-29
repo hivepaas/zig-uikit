@@ -9,6 +9,10 @@
 
 layout(push_constant) uniform Push {
     vec2 viewport;
+    // Pixels per layout unit: 1 offscreen, the output's buffer scale in a
+    // window. Every length in the quad is in layout units and is multiplied
+    // here, as the Metal shader does; the fragment shader works in pixels.
+    float scale;
 } pc;
 
 // There is no red/blue swap, whatever the target's byte order. A format such
@@ -47,16 +51,17 @@ void main() {
     // fragment shader has to bounds-check the texel fetch regardless, the
     // waste is a one-pixel border on glyphs that are typically 6 by 10, and one
     // code path here is worth more than that.
-    vec2 p = in_rect.xy - 1.0 + uv * (in_rect.zw + 2.0);
+    vec4 rect = in_rect * pc.scale;
+    vec2 p = rect.xy - 1.0 + uv * (rect.zw + 2.0);
 
     // Vulkan's clip space has +Y down, which is the same direction as the
     // layout engine's pixel coordinates, so there is no flip here.
     gl_Position = vec4(p / pc.viewport * 2.0 - 1.0, 0.0, 1.0);
 
-    v_rect = in_rect;
+    v_rect = rect;
     v_color = in_color;
-    v_params = in_params;
-    v_clip = in_clip;
+    v_params = in_params * pc.scale;
+    v_clip = in_clip * pc.scale;
     v_uv = ivec4(in_uv);
     v_flags = in_flags;
 }

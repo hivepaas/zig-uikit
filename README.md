@@ -1872,6 +1872,86 @@ and each makes the run fail:
 - The cursor's surface never committed: "no cursor", every step.
 - The drag rule switched off: the drag step shows an arrow.
 
+### Scale, on Wayland
+
+The Wayland window used to draw at one pixel per surface unit whatever the
+monitor, and a compositor showing it on a scale-2 output doubled every pixel.
+It now draws at the output's scale, the way the Mac draws at the backing
+scale: the tree is laid out in surface units, the swapchain is that size
+times the scale, the fonts are shaped and rasterised at the scale, and the
+Vulkan vertex shader multiplies every length in a quad -- rectangle, border,
+radius, clip -- as the Metal one does. `wl_surface.set_buffer_scale` tells the
+compositor.
+
+**Which scale.** Weston 14 has neither `preferred_buffer_scale`
+(`wl_surface` version 6) nor fractional scaling, so the window works it out
+the older way that every compositor supports. Each `wl_output` sends its
+scale, and the surface's `enter` and `leave` say which outputs it is on. The
+buffer scale is the largest of those, as in GTK: the sharpest monitor gets
+every pixel and the others scale down. `enter` comes only after the first
+frame is up, so until then the window guesses the largest scale of all the
+outputs. One HiDPI monitor then gets a sharp first frame, not a blurry one
+followed by a resize. A change of scale is a resize to the application: a
+new pixel size for the same layout. In the demo it also throws the tree, the
+fonts and the atlas away and builds them again, as the Mac does on a move to
+another display; the field keeps what was typed, because `buildUi` attaches
+the same field to the new tree. The cursor is read from the theme at its size
+times the scale and attached at that buffer scale, with its hot spot in
+surface units.
+
+**Checked three ways.**
+
+- *The renderer.* `zig build test-gpu` has the Metal suite's two scaled
+  tests: the shader's branches at scale 2 against the reference drawn from
+  `Quad.scaled` (within 2), and a glyph shaped for scale 2 bit-exact. With
+  the clip left unscaled in the shader, the first differs by 202.
+- *The frame.* A headless Weston with `--scale=2`: the window starts at 2,
+  with no rebuild, and the presented 1800x1120 frame is within 1 of the
+  reference at that scale. `--focus` is 13 of 13 there too.
+- *What the compositor did with it.* `--capture --vnc` reads the
+  compositor's own picture back over VNC and compares it with the frame that
+  was presented. At scale 1 every pixel matches: 0 differ. At scale 2 the
+  same holds for the part VNC can see. Weston 14.0.2's VNC backend makes its
+  picture the output's size in surface units, not pixels, so a scale-2
+  output arrives as its top-left quarter, pixel for pixel. That quarter
+  matches the frame exactly, which a buffer the compositor took at scale 1
+  could not: with `set_buffer_scale` removed, kiosk-shell disconnects the
+  window for a buffer larger than the screen. The same run brings the
+  pointer onto the window, and the compositor's cursor is the 48-pixel image
+  the window attached. Its hot spot comes back as (3,1), in surface units as
+  `set_cursor` gave it, beside an image in pixels: Weston's VNC backend mixes
+  the two there as well.
+
+```
+ZUK_VNC_SCALE=2 sh tools/vnc_demo.sh ./window_demo --capture   # as zukvnc, as above
+
+1800x1120 pixels at scale 2, R8G8B8A8_UNORM
+presented frame vs software reference, 1800x1120 pixels at scale 2: largest channel difference 1
+the compositor's picture over VNC, 900x560, the top-left of the output (Weston's VNC picture is in surface units): largest channel difference 0 from the presented frame, 0 pixels differ
+the cursor at scale 2: "default" 48x48 pixels, attached at buffer scale 2, hot at (3,1) in surface units; the compositor shows 48x48 hot at (3,1) -- ok
+```
+
+**A scale that changes while the window is up.** That path cannot be reached
+with Weston here. Its headless backend has one output, and two of its
+Wayland-backend outputs with different scales stall: `weston-simple-shm`
+stops after three frames there, with any shell. So the VM has sway now,
+headless. The window starts on a 1800x1120 output at scale 1, and a second
+later `swaymsg output HEADLESS-1 scale 2` changes it. `--capture` checks a
+frame again nine frames after every change of scale:
+
+```
+presented frame vs software reference, 1800x1120 pixels at scale 1: largest channel difference 1
+presented frame vs software reference, 1800x1120 pixels at scale 2: largest channel difference 1
+the scale changed 1 times, to 2 last; the tree was rebuilt for it 1 times
+```
+
+From 2 to 1 it is the same the other way round. With the rebuild switched
+off, the second check stops with a panic: `Quad.scaled` finds glyphs shaped
+for scale 1 that are not on the scale-2 pixel grid. `zig build test-input`
+covers the choice itself, with made-up outputs driven through the listeners:
+the guess, a wrong guess put right by `enter`, a window across two outputs,
+and an output unplugged.
+
 ## A check that was not checking
 
 Commits from the Linux machine kept saying "every Zig source compiles; only
@@ -1936,7 +2016,8 @@ is turned off** for it: Metal enables it by default, and it licenses the
 compiler to disagree with IEEE 754 in exactly the way a reference comparison
 exists to catch.
 
-The window is Retina, which Wayland's was not: the tree is laid out in
+The window is Retina, which Wayland's was not until later (see "Scale, on
+Wayland"): the tree is laid out in
 **points**, the drawables are two pixels per point, and the vertex shader scales
 every length in the quad so the distance field is evaluated in pixels.
 `--capture` compares the presented 1800x1120 frame against the reference drawn
@@ -2686,10 +2767,17 @@ clients.
 - Cursor shapes beyond the two the toolkit asks for. On Wayland,
   `wp_cursor_shape_v1`, which lets the compositor draw a named shape at the
   user's size and scale: Weston 14 does not offer it, so it would be a path
-  this VM cannot run. The theme image is attached at scale 1, as the window
-  itself is. Attaching again on a second `enter` is written and not
+  this VM cannot run. Attaching again on a second `enter` is written and not
   exercised: kiosk-shell's window fills the output, so the pointer never
   leaves it.
+- Fractional scaling on Wayland (`wp_fractional_scale_v1` with a viewport),
+  and `wl_surface.preferred_buffer_scale`. Weston 14 has neither; sway has
+  both and is on the VM now, so the next step can be measured. Until then a
+  1.5 monitor gets scale 2, downscaled by the compositor.
+- The pointer and the keyboard through VNC at a scale above 1. Weston 14's
+  VNC picture covers a quarter of a scale-2 output (see "Scale, on
+  Wayland"), so `--focus` and `--cursor`, whose points are all over the
+  window, run at scale 1 only.
 - Intel Macs. The `objc_msgSend_stret` path for large struct returns compiles
   and has never run.
 - `tools/window_demo_macos.zig` duplicates the loop in `window_demo.zig`. They

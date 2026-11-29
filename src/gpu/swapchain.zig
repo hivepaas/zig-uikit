@@ -61,6 +61,9 @@ pub const Swapchain = struct {
     /// `--capture` reported a difference of 208.
     bgra: bool = false,
     extent: c.VkExtent2D = .{ .width = 0, .height = 0 },
+    /// Pixels per layout unit: the surface's buffer scale. The extent is in
+    /// pixels and the scene in layout units, and the vertex shader multiplies.
+    scale: f32 = 1,
 
     images: []c.VkImage = &.{},
     views: []c.VkImageView = &.{},
@@ -88,8 +91,9 @@ pub const Swapchain = struct {
     capture_mapped: [*]u8 = undefined,
     capture_size: usize = 0,
 
-    pub fn init(gpa: Allocator, gpu: *Gpu, surface: c.VkSurfaceKHR, w: u32, h: u32) Error!Swapchain {
-        var self: Swapchain = .{ .gpa = gpa, .gpu = gpu, .surface = surface };
+    /// `w` and `h` in pixels.
+    pub fn init(gpa: Allocator, gpu: *Gpu, surface: c.VkSurfaceKHR, w: u32, h: u32, scale: f32) Error!Swapchain {
+        var self: Swapchain = .{ .gpa = gpa, .gpu = gpu, .surface = surface, .scale = scale };
         errdefer self.deinit();
 
         const sci: c.VkSemaphoreCreateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
@@ -245,8 +249,9 @@ pub const Swapchain = struct {
         }
     }
 
-    pub fn recreate(self: *Swapchain, w: u32, h: u32) Error!void {
+    pub fn recreate(self: *Swapchain, w: u32, h: u32, scale: f32) Error!void {
         _ = c.vkDeviceWaitIdle(self.gpu.device);
+        self.scale = scale;
         self.teardown();
         try self.build(w, h);
     }
@@ -381,6 +386,7 @@ pub const Swapchain = struct {
             .view = self.views[index],
             .w = self.extent.width,
             .h = self.extent.height,
+            .scale = self.scale,
             .final_layout = if (capturing)
                 c.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
             else

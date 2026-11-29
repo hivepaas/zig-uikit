@@ -64,25 +64,12 @@ test "a shader module is rejected before Vulkan sees it" {
     try testing.expectError(vk.Error.ShaderRejected, vk.Renderer.init(&gpu, &odd, &odd));
 }
 
-test "the GPU renders what the software reference renders" {
-    // The one test that guards the real duplication in this design: the signed
-    // distance field exists twice, once in GLSL and once in Zig. They are not
-    // expected to be bit-identical -- the reference blends fill and border as
-    // two eight-bit steps where the shader folds them into one premultiplied
-    // source -- so this bounds the disagreement rather than forbidding it.
-    var gpu = try openGpu();
-    defer gpu.deinit();
-
-    const w = 160;
-    const h = 120;
-
-    var t = try ui.Tree.init(testing.allocator);
-    defer t.deinit();
+/// A plain fill, a rounded fill, a thick border, and a clipped overflow:
+/// every branch the fragment shader has, laid out at `w` by `h`.
+fn buildBranches(t: *ui.Tree, w: f32, h: f32) !void {
     t.setPaint(t.root(), .{ .background = ui.Color.hex(0x202225) });
     try t.setStyle(t.root(), .{ .axis = .col, .padding = 10, .gap = 8, .align_items = .stretch });
 
-    // A plain fill, a rounded fill, a thick border, and a clipped overflow:
-    // every branch the fragment shader has.
     const plain = try t.appendChild(t.root(), .{ .height = .{ .fixed = 20 }, .flex_shrink = 0 });
     t.setPaint(plain, .{ .background = ui.Color.hex(0xE06C75) });
 
@@ -116,6 +103,23 @@ test "the GPU renders what the software reference renders" {
     t.setPaint(overflow, .{ .background = ui.Color.hex(0xC678DD) });
 
     t.layout(.{ .w = w, .h = h });
+}
+
+test "the GPU renders what the software reference renders" {
+    // The one test that guards the real duplication in this design: the signed
+    // distance field exists twice, once in GLSL and once in Zig. They are not
+    // expected to be bit-identical -- the reference blends fill and border as
+    // two eight-bit steps where the shader folds them into one premultiplied
+    // source -- so this bounds the disagreement rather than forbidding it.
+    var gpu = try openGpu();
+    defer gpu.deinit();
+
+    const w = 160;
+    const h = 120;
+
+    var t = try ui.Tree.init(testing.allocator);
+    defer t.deinit();
+    try buildBranches(&t, w, h);
 
     var scene = ui.Scene.init(testing.allocator);
     defer scene.deinit();
@@ -154,6 +158,117 @@ test "the GPU renders what the software reference renders" {
             .{ worst, worst_at % w, worst_at / w },
         );
         return error.RendererDivergedFromReference;
+    }
+}
+
+test "at a buffer scale of two the GPU still agrees with the reference" {
+    // The scene is laid out in layout units and drawn at two pixels per unit,
+    // with the scaling done in the vertex shader. The reference draws the same
+    // quads scaled on the CPU. If the shader scaled a length the reference
+    // does not, or forgot one -- the corner radius, the border, the clip --
+    // this differs by far more than two.
+    var gpu = try openGpu();
+    defer gpu.deinit();
+
+    const w = 160;
+    const h = 120;
+    var t = try ui.Tree.init(testing.allocator);
+    defer t.deinit();
+    try buildBranches(&t, w, h);
+    var scene = ui.Scene.init(testing.allocator);
+    defer scene.deinit();
+    _ = try scene.build(&t);
+
+    const clear = ui.Color.hex(0x202225);
+    var fb = try ui.Framebuffer.init(testing.allocator, w * 2, h * 2);
+    defer fb.deinit();
+    fb.clear(clear);
+    for (scene.items()) |q| ui.raster.drawQuad(&fb, q.scaled(2), null);
+
+    var target = try vk.Target.init(&gpu, w * 2, h * 2);
+    defer target.deinit();
+    var renderer = try vk.Renderer.initDefault(&gpu);
+    defer renderer.deinit();
+    try renderer.renderScaled(&target, &scene, clear, 2);
+
+    const got = target.pixels();
+    var worst: u32 = 0;
+    var worst_at: usize = 0;
+    for (0..@as(usize, w * 2) * h * 2) |i| {
+        for (0..3) |ch| {
+            const a = got[i * 4 + ch];
+            const b = fb.px[i * 4 + ch];
+            const d: u32 = if (a > b) a - b else b - a;
+            if (d > worst) {
+                worst = d;
+                worst_at = i;
+            }
+        }
+    }
+    if (worst > 2) {
+        std.debug.print("  GPU and reference differ by {d} at pixel ({d},{d}), scale 2\n", .{ worst, worst_at % (w * 2), worst_at / (w * 2) });
+        return error.RendererDivergedFromReference;
+    }
+}
+
+test "at 2x a glyph shaped for the device lands one texel per device pixel" {
+    // The diagonal again, now as a scene built for a buffer scale of two:
+    // four texels are two layout units, and the glyph sits on a half unit.
+    // The vertex shader scales the quad to whole device pixels and the
+    // fragment shader reads one texel each, so the result is bit-exact
+    // against the reference drawn from `Quad.scaled` -- the path the Wayland
+    // window takes at scale 2, and the Mac's on a Retina display.
+    var gpu = try openGpu();
+    defer gpu.deinit();
+
+    var pixels: [16]u8 = @splat(0);
+    for (0..4) |i| pixels[i * 4 + i] = 255;
+    const atlas: ui.AtlasView = .{ .pixels = &pixels, .w = 4, .h = 4 };
+
+    const w = 12;
+    const h = 12;
+    const clear = ui.Color.hex(0x101010);
+    const fg = ui.Color.hex(0xE0C040);
+
+    var scene = ui.Scene.init(testing.allocator);
+    defer scene.deinit();
+    try scene.quads.append(testing.allocator, .{
+        .x = 1.5,
+        .y = 1,
+        .w = 2,
+        .h = 2,
+        .background = fg.pack(),
+        .border_color = 0,
+        .border_width = 0,
+        .corner_radius = 0,
+        .cx = 0,
+        .cy = 0,
+        .cw = w / 2,
+        .ch = h / 2,
+        .u0 = 0,
+        .v0 = 0,
+        .u1 = 4,
+        .v1 = 4,
+        .flags = .{ .textured = true },
+    });
+
+    var fb = try ui.Framebuffer.init(testing.allocator, w, h);
+    defer fb.deinit();
+    fb.clear(clear);
+    for (scene.items()) |q| ui.raster.drawQuad(&fb, q.scaled(2), atlas);
+
+    var target = try vk.Target.init(&gpu, w, h);
+    defer target.deinit();
+    var renderer = try vk.Renderer.initDefault(&gpu);
+    defer renderer.deinit();
+    try renderer.setAtlas(atlas);
+    try renderer.renderScaled(&target, &scene, clear, 2);
+
+    const got = target.pixels();
+    try testing.expectEqualSlices(u8, fb.px, got);
+    for (0..4) |i| {
+        const on = (2 + i) * w + (3 + i);
+        try testing.expectEqual(fg.r, got[on * 4 + 0]);
     }
 }
 

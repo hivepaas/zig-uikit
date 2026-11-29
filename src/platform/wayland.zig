@@ -34,6 +34,9 @@ pub const CursorImage = struct {
     height: u32 = 0,
     hotspot_x: u32 = 0,
     hotspot_y: u32 = 0,
+    /// The buffer scale it was attached at. Sizes and hot spot above are
+    /// the image's own, in pixels.
+    scale: u32 = 1,
 };
 
 pub const CursorError = enum {
@@ -56,6 +59,34 @@ pub fn cursorNames(shape: ui.Cursor) []const [*:0]const u8 {
 }
 
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+
+/// A monitor, as far as scale goes: its integer scale, and whether the
+/// window's surface is on it.
+pub const Output = struct {
+    proxy: ?*c.struct_wl_output,
+    /// The registry's name for the global, which is how its removal is told.
+    global: u32,
+    scale: u32 = 1,
+    /// `scale` events apply at `done`, like the rest of `wl_output`'s state.
+    pending_scale: u32 = 1,
+    entered: bool = false,
+};
+
+/// The buffer scale for a surface: the largest scale of the outputs it is
+/// on, so that the sharpest of them gets every pixel it has and the others
+/// scale down, which is what GTK does. Before the surface is on any -- its
+/// first frame, before the compositor has said where it put it -- the
+/// largest of them all, so that a single HiDPI monitor gets a sharp first
+/// frame instead of a blurry one and a resize. No outputs at all is one.
+pub fn bufferScale(outputs: []const Output) u32 {
+    var on: u32 = 0;
+    var any: u32 = 0;
+    for (outputs) |o| {
+        any = @max(any, o.scale);
+        if (o.entered) on = @max(on, o.scale);
+    }
+    return if (on > 0) on else if (any > 0) any else 1;
+}
 
 pub const Window = struct {
     gpa: Allocator,
@@ -237,6 +268,23 @@ pub const Window = struct {
     /// Why the last cursor could not be shown, if it could not.
     cursor_error: ?CursorError = null,
 
+    // --- scale ---
+    //
+    // Weston 14 has neither `preferred_buffer_scale` (wl_surface version 6)
+    // nor fractional scaling, so the scale is worked out the older way that
+    // every compositor still supports: each `wl_output` says its scale, and
+    // the surface's `enter` and `leave` say which outputs it is on.
+    outputs: [8]Output = undefined,
+    output_count: usize = 0,
+    /// Pixels per surface unit: what the buffer is drawn at and what
+    /// `wl_surface.set_buffer_scale` says. `width` and `height` stay in
+    /// surface units, which are layout units, and so does the pointer. A
+    /// change sets `resized`, because to the application it is one: a new
+    /// pixel size for the same layout.
+    scale: u32 = 1,
+    /// Times the scale changed after the window opened.
+    scale_changes: u32 = 0,
+
     /// Scroll accumulated since the application last took it, in surface
     /// units -- the same space pointer motion is in, which is what the
     /// protocol says and what makes a touchpad's smooth scrolling come out as
@@ -266,6 +314,10 @@ pub const Window = struct {
         _ = c.wl_display_roundtrip(display);
 
         if (self.compositor == null or self.wm_base == null) return Error.MissingGlobal;
+        // The outputs' scales are sent in answer to binding them, so they
+        // arrive in a second roundtrip -- before the surface exists, so that
+        // the scale it starts at is already the guess.
+        _ = c.wl_display_roundtrip(display);
 
         // Both globals are known by now, which is why this is here and not in
         // the registry handler: a text input is created from the manager *and*
@@ -279,6 +331,9 @@ pub const Window = struct {
         }
 
         self.surface = c.wl_compositor_create_surface(self.compositor) orelse return Error.SurfaceFailed;
+        _ = c.wl_surface_add_listener(self.surface, &surface_listener, self);
+        // The guess, with the first commit.
+        if (self.scale != 1) c.wl_surface_set_buffer_scale(self.surface, @intCast(self.scale));
         self.xdg_surface = c.xdg_wm_base_get_xdg_surface(self.wm_base, self.surface) orelse
             return Error.SurfaceFailed;
         _ = c.xdg_surface_add_listener(self.xdg_surface, &xdg_surface_listener, self);
@@ -318,6 +373,7 @@ pub const Window = struct {
         if (self.xkb_state) |x| c.xkb_state_unref(x);
         if (self.xkb_keymap) |k| c.xkb_keymap_unref(k);
         if (self.xkb_ctx) |x| c.xkb_context_unref(x);
+        for (self.outputs[0..self.output_count]) |o| if (o.proxy) |px| c.wl_output_destroy(px);
         if (self.seat) |s| c.wl_seat_destroy(s);
         if (self.wm_base) |b| c.xdg_wm_base_destroy(b);
         if (self.compositor) |cp| c.wl_compositor_destroy(cp);
@@ -451,7 +507,15 @@ pub const Window = struct {
         const img = found.image;
         const buf = c.wl_cursor_image_get_buffer(img) orelse return;
         const surf = self.cursor_surface orelse return;
-        c.wl_pointer_set_cursor(ptr, self.enter_serial, surf, @intCast(img.*.hotspot_x), @intCast(img.*.hotspot_y));
+        // The image was read at the window's scale and is attached at it. A
+        // theme without an image that size may hand back one whose sides do
+        // not divide by the scale, which as a scaled buffer is a protocol
+        // error; that one goes up unscaled, the size of its pixels.
+        const fits = img.*.width % self.scale == 0 and img.*.height % self.scale == 0;
+        const s: u32 = if (fits) self.scale else 1;
+        c.wl_surface_set_buffer_scale(surf, @intCast(s));
+        // The hot spot is in surface units, the image's in pixels.
+        c.wl_pointer_set_cursor(ptr, self.enter_serial, surf, @intCast(img.*.hotspot_x / s), @intCast(img.*.hotspot_y / s));
         c.wl_surface_attach(surf, buf, 0, 0);
         c.wl_surface_damage_buffer(surf, 0, 0, @intCast(img.*.width), @intCast(img.*.height));
         c.wl_surface_commit(surf);
@@ -465,6 +529,7 @@ pub const Window = struct {
             .height = img.*.height,
             .hotspot_x = img.*.hotspot_x,
             .hotspot_y = img.*.hotspot_y,
+            .scale = s,
         };
     }
 
@@ -488,7 +553,7 @@ pub const Window = struct {
                 self.cursor_error = .no_shm;
                 return null;
             };
-            self.cursor_surface = c.wl_compositor_create_surface(self.compositor) orelse {
+            if (self.cursor_surface == null) self.cursor_surface = c.wl_compositor_create_surface(self.compositor) orelse {
                 self.cursor_error = .no_surface;
                 return null;
             };
@@ -497,7 +562,9 @@ pub const Window = struct {
                 const n = std.fmt.parseInt(c_int, std.mem.span(s), 10) catch break :blk 24;
                 break :blk if (n > 0 and n <= 256) n else 24;
             };
-            self.cursor_theme = c.wl_cursor_theme_load(getenv("XCURSOR_THEME"), size, shm) orelse {
+            // The size is in surface units, so the images are read at that
+            // many pixels per unit.
+            self.cursor_theme = c.wl_cursor_theme_load(getenv("XCURSOR_THEME"), size * @as(c_int, @intCast(self.scale)), shm) orelse {
                 self.cursor_error = .no_theme;
                 return null;
             };
@@ -511,6 +578,40 @@ pub const Window = struct {
         }
         self.cursor_error = .not_in_theme;
         return null;
+    }
+
+    /// The buffer's size, which is what the swapchain has to be.
+    pub fn pixelWidth(self: *const Window) u32 {
+        return self.width * self.scale;
+    }
+    pub fn pixelHeight(self: *const Window) u32 {
+        return self.height * self.scale;
+    }
+
+    /// Takes up a new scale, if the outputs say there is one.
+    ///
+    /// `set_buffer_scale` is double-buffered: it applies with the next
+    /// commit, which is the next frame presented, and the application
+    /// recreates its swapchain at the new pixel size before that because
+    /// `resized` is set. A buffer whose size is not a multiple of the scale
+    /// is a protocol error, and `pixelWidth` is one by construction.
+    fn rescale(self: *Window) void {
+        const want = bufferScale(self.outputs[0..self.output_count]);
+        if (want == self.scale) return;
+        self.scale = want;
+        if (self.surface) |surf| c.wl_surface_set_buffer_scale(surf, @intCast(want));
+        if (self.configured) {
+            self.resized = true;
+            self.scale_changes += 1;
+        }
+        // The theme was read at the old size. The new one is read and its
+        // image attached before the old one goes, so the compositor is never
+        // left showing a buffer that has been destroyed.
+        const old = self.cursor_theme;
+        self.cursor_theme = null;
+        self.cursor_shown = null;
+        self.applyCursor();
+        if (old) |th| c.wl_cursor_theme_destroy(th);
     }
 
     pub fn layoutName(self: *const Window) []const u8 {
@@ -734,7 +835,6 @@ fn regGlobal(
     iface: [*c]const u8,
     version: u32,
 ) callconv(.c) void {
-    _ = version;
     const self: *Window = @ptrCast(@alignCast(data.?));
     const s = std.mem.span(iface);
     if (std.mem.eql(u8, s, "wl_compositor")) {
@@ -747,6 +847,15 @@ fn regGlobal(
         // reporting rather than crashing on: it means Wayland IME is
         // impossible for *any* client there, not just this one.
         self.ti_manager = @ptrCast(c.wl_registry_bind(reg, name, &c.zwp_text_input_manager_v3_interface, 1));
+    } else if (std.mem.eql(u8, s, "wl_output")) {
+        // Version 2 has `scale` and `done`, which is all this needs. One
+        // beyond the array is ignored: its scale is not counted, which can
+        // only leave a window on it drawn at a smaller scale than it could be.
+        if (self.output_count == self.outputs.len) return;
+        const o: *c.struct_wl_output = @ptrCast(c.wl_registry_bind(reg, name, &c.wl_output_interface, @min(version, 2)) orelse return);
+        self.outputs[self.output_count] = .{ .proxy = o, .global = name };
+        _ = c.wl_output_add_listener(o, &output_listener, self);
+        self.output_count += 1;
     } else if (std.mem.eql(u8, s, "wl_shm")) {
         self.shm = @ptrCast(c.wl_registry_bind(reg, name, &c.wl_shm_interface, 1));
     } else if (std.mem.eql(u8, s, "wl_seat")) {
@@ -757,7 +866,73 @@ fn regGlobal(
     }
 }
 
-fn regRemove(_: ?*anyopaque, _: ?*c.struct_wl_registry, _: u32) callconv(.c) void {}
+/// A monitor unplugged. Only outputs are looked for: the other globals this
+/// window binds do not go away while it runs.
+fn regRemove(data: ?*anyopaque, _: ?*c.struct_wl_registry, name: u32) callconv(.c) void {
+    const self: *Window = @ptrCast(@alignCast(data.?));
+    for (self.outputs[0..self.output_count], 0..) |o, i| {
+        if (o.global != name) continue;
+        if (o.proxy) |px| c.wl_output_destroy(px);
+        self.outputs[i] = self.outputs[self.output_count - 1];
+        self.output_count -= 1;
+        self.rescale();
+        return;
+    }
+}
+
+// --------------------------------------------------------------------- outputs
+
+fn outputOf(self: *Window, o: ?*c.struct_wl_output) ?*Output {
+    for (self.outputs[0..self.output_count]) |*out| if (out.proxy == o) return out;
+    return null;
+}
+
+fn outGeometry(_: ?*anyopaque, _: ?*c.struct_wl_output, _: i32, _: i32, _: i32, _: i32, _: i32, _: [*c]const u8, _: [*c]const u8, _: i32) callconv(.c) void {}
+fn outMode(_: ?*anyopaque, _: ?*c.struct_wl_output, _: u32, _: i32, _: i32, _: i32) callconv(.c) void {}
+fn outDone(data: ?*anyopaque, o: ?*c.struct_wl_output) callconv(.c) void {
+    const self: *Window = @ptrCast(@alignCast(data.?));
+    const out = outputOf(self, o) orelse return;
+    out.scale = out.pending_scale;
+    self.rescale();
+}
+fn outScale(data: ?*anyopaque, o: ?*c.struct_wl_output, factor: i32) callconv(.c) void {
+    const self: *Window = @ptrCast(@alignCast(data.?));
+    const out = outputOf(self, o) orelse return;
+    out.pending_scale = if (factor > 0) @intCast(factor) else 1;
+}
+fn outName(_: ?*anyopaque, _: ?*c.struct_wl_output, _: [*c]const u8) callconv(.c) void {}
+fn outDescription(_: ?*anyopaque, _: ?*c.struct_wl_output, _: [*c]const u8) callconv(.c) void {}
+
+const output_listener: c.struct_wl_output_listener = .{
+    .geometry = outGeometry,
+    .mode = outMode,
+    .done = outDone,
+    .scale = outScale,
+    .name = outName,
+    .description = outDescription,
+};
+
+fn surfEnter(data: ?*anyopaque, _: ?*c.struct_wl_surface, o: ?*c.struct_wl_output) callconv(.c) void {
+    const self: *Window = @ptrCast(@alignCast(data.?));
+    const out = outputOf(self, o) orelse return;
+    out.entered = true;
+    self.rescale();
+}
+fn surfLeave(data: ?*anyopaque, _: ?*c.struct_wl_surface, o: ?*c.struct_wl_output) callconv(.c) void {
+    const self: *Window = @ptrCast(@alignCast(data.?));
+    const out = outputOf(self, o) orelse return;
+    out.entered = false;
+    self.rescale();
+}
+fn surfPreferredScale(_: ?*anyopaque, _: ?*c.struct_wl_surface, _: i32) callconv(.c) void {}
+fn surfPreferredTransform(_: ?*anyopaque, _: ?*c.struct_wl_surface, _: u32) callconv(.c) void {}
+
+const surface_listener: c.struct_wl_surface_listener = .{
+    .enter = surfEnter,
+    .leave = surfLeave,
+    .preferred_buffer_scale = surfPreferredScale,
+    .preferred_buffer_transform = surfPreferredTransform,
+};
 
 const registry_listener: c.struct_wl_registry_listener = .{
     .global = regGlobal,
@@ -1407,6 +1582,63 @@ test "a double-click arrives counted, and a drag between press and release" {
     try testing.expectEqual(@as(u32, 2), second.clicks);
     try testing.expectEqual(ui.pointer.Kind.up, w.buttons.pop().?.kind);
     try testing.expectEqual(@as(?ui.PointerEvent, null), w.buttons.pop());
+}
+
+test "the buffer scale is the largest of the outputs the surface is on" {
+    const o = struct {
+        fn at(scale: u32, entered: bool) Output {
+            return .{ .proxy = null, .global = 0, .scale = scale, .entered = entered };
+        }
+    }.at;
+    try testing.expectEqual(@as(u32, 1), bufferScale(&.{}));
+    // On none yet: the largest there is, as the guess for the first frame.
+    try testing.expectEqual(@as(u32, 2), bufferScale(&.{ o(1, false), o(2, false) }));
+    // On the scale-1 monitor only: one, though a scale-2 monitor exists.
+    try testing.expectEqual(@as(u32, 1), bufferScale(&.{ o(1, true), o(2, false) }));
+    // Across both: the sharper.
+    try testing.expectEqual(@as(u32, 2), bufferScale(&.{ o(1, true), o(2, true) }));
+}
+
+test "a scale arrives at done, and moving between outputs is a resize" {
+    // The listeners as a compositor drives them, with made-up proxies: they
+    // are compared and never called through, and with no surface and no
+    // pointer nothing is sent.
+    var w: Window = .{ .gpa = testing.allocator, .display = undefined, .width = 100, .height = 80 };
+    const a: *c.struct_wl_output = @ptrFromInt(0x1000);
+    const b: *c.struct_wl_output = @ptrFromInt(0x2000);
+    w.outputs[0] = .{ .proxy = a, .global = 7 };
+    w.outputs[1] = .{ .proxy = b, .global = 8 };
+    w.output_count = 2;
+
+    outScale(&w, b, 2);
+    // Not yet: `scale` waits for `done`.
+    try testing.expectEqual(@as(u32, 1), w.scale);
+    outDone(&w, a);
+    outDone(&w, b);
+    // Before the window is configured the guess is taken quietly.
+    try testing.expectEqual(@as(u32, 2), w.scale);
+    try testing.expect(!w.resized);
+    try testing.expectEqual(@as(u32, 200), w.pixelWidth());
+
+    w.configured = true;
+    // The compositor puts it on the scale-1 monitor: the guess was wrong.
+    surfEnter(&w, null, a);
+    try testing.expectEqual(@as(u32, 1), w.scale);
+    try testing.expect(w.resized);
+    w.resized = false;
+    // Dragged until it spans both, then onto the second alone.
+    surfEnter(&w, null, b);
+    try testing.expectEqual(@as(u32, 2), w.scale);
+    surfLeave(&w, null, a);
+    try testing.expectEqual(@as(u32, 2), w.scale);
+    try testing.expectEqual(@as(u32, 2), w.scale_changes);
+    // And that monitor unplugged: back to the guess over what is left. Its
+    // made-up proxy is taken away first, since removal destroys it.
+    w.outputs[1].proxy = null;
+    regRemove(&w, null, 8);
+    try testing.expectEqual(@as(usize, 1), w.output_count);
+    try testing.expectEqual(@as(u32, 1), w.scale);
+    try testing.expectEqual(@as(u32, 80), w.pixelHeight());
 }
 
 test "a letter key produces text and a base character" {

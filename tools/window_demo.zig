@@ -62,7 +62,10 @@ fn checkPresentedFrame(
     var reference = try ui.Framebuffer.init(gpa, w, h);
     defer reference.deinit();
     reference.clear(bg);
-    ui.raster.drawScene(&reference, scene, atlas);
+    // The same scene scaled the way the vertex shader scales it. `scaled`
+    // checks that every glyph sits on the device grid at its texel size,
+    // which shaping at the buffer scale guarantees.
+    for (scene.items()) |q| ui.raster.drawQuad(&reference, q.scaled(swapchain.scale), atlas);
 
     var worst: u32 = 0;
     for (0..@as(usize, w) * h) |i| {
@@ -83,19 +86,115 @@ fn checkPresentedFrame(
     // compositor was handed. The caret is one pixel wide; in a 900x560
     // screenshot it is a claim nobody can check.
     if (crop) |path| if (demo.editable) |ed| {
+        // In layout units, and the frame is in pixels. At a scale of two
+        // the frame is already twice the size, so it is magnified less.
+        const s = swapchain.scale;
         const b = t.bounds(ed.box);
         try demo.writeCrop(gpa, io, &fb, .{
-            .x = b.x,
-            .y = b.y - 30,
-            .w = @min(b.w, 420),
-            .h = b.h + 30,
-        }, 3, path);
+            .x = b.x * s,
+            .y = (b.y - 30) * s,
+            .w = @min(b.w, 420) * s,
+            .h = (b.h + 30) * s,
+        }, @max(1, 3 / @as(u32, @intFromFloat(s))), path);
         std.debug.print("wrote {s}\n", .{path});
     };
     std.debug.print(
-        "presented frame vs software reference: largest channel difference {d}\nwrote docs/demo-window.png\n\n",
-        .{worst},
+        "presented frame vs software reference, {d}x{d} pixels at scale {d}: largest channel difference {d}\nwrote docs/demo-window.png\n\n",
+        .{ w, h, swapchain.scale, worst },
     );
+}
+
+/// The compositor's own picture, read back over VNC, against the frame this
+/// window presented: what the compositor did with the buffer -- at which
+/// scale it took it, where it put it -- rather than what was in it.
+fn compareWithCompositor(gpa: std.mem.Allocator, swapchain: *const vk.Swapchain, v: *rfb.Client) !void {
+    // The frame was just presented; give the compositor a repaint to show it.
+    var ts: std.c.timespec = .{ .sec = 0, .nsec = 200 * std.time.ns_per_ms };
+    _ = std.c.nanosleep(&ts, &ts);
+    const ours = try swapchain.captureRgba(gpa);
+    defer gpa.free(ours);
+    const theirs = try v.readFrame(gpa);
+    defer gpa.free(theirs);
+
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const io = threaded.io();
+    var fb: ui.Framebuffer = .{ .gpa = gpa, .w = v.width, .h = v.height, .px = theirs };
+    try fb.writePng(io, "compositor-frame.png");
+
+    const w = swapchain.extent.width;
+    const h = swapchain.extent.height;
+    // Weston 14.0.2's VNC backend makes its picture the output's size in
+    // surface units, not pixels: at scale 2 a 900x560 picture of an
+    // 1800x1120 output, which is its top-left quarter, pixel for pixel. That
+    // quarter is still a fair test of what the compositor did with the
+    // buffer -- taken at scale 1 it would show a quarter of that, doubled --
+    // so it is compared with the same quarter of the frame.
+    const s: u32 = @intFromFloat(swapchain.scale);
+    const whole = v.width == w and v.height == h;
+    const quarter = s > 1 and v.width * s == w and v.height * s == h;
+    if (!whole and !quarter) {
+        std.debug.print("the compositor's picture is {d}x{d} and the presented frame {d}x{d}\n", .{ v.width, v.height, w, h });
+        return error.CompositorPictureDiffers;
+    }
+    var worst: u32 = 0;
+    var differ: usize = 0;
+    for (0..v.height) |y| for (0..v.width) |x| {
+        const at_ours = (y * w + x) * 4;
+        const at_theirs = (y * @as(usize, v.width) + x) * 4;
+        var px_worst: u32 = 0;
+        for (0..3) |ch| {
+            const a = ours[at_ours + ch];
+            const b = theirs[at_theirs + ch];
+            px_worst = @max(px_worst, if (a > b) a - b else b - a);
+        }
+        worst = @max(worst, px_worst);
+        if (px_worst > 0) differ += 1;
+    };
+    std.debug.print("the compositor's picture over VNC, {d}x{d}{s}: largest channel difference {d} from the presented frame, {d} pixels differ\n", .{
+        v.width,                                                                                        v.height,
+        if (quarter) ", the top-left of the output (Weston's VNC picture is in surface units)" else "", worst,
+        differ,
+    });
+    if (worst > 0) return error.CompositorPictureDiffers;
+}
+
+/// The pointer brought onto the window, at the window's scale, and the image
+/// the compositor shows for it against the one the window attached: read at
+/// the theme's size times the scale and attached at that buffer scale. A
+/// point near the top left, which Weston's VNC picture covers at any scale.
+fn cursorAtScale(win: *wl.Window, driver: *Driver, v: *rfb.Client) !void {
+    try driver.move(.{ .x = 100, .y = 40 });
+    // The window attaches on `enter`, from the listener, so pumping it is
+    // all it takes; then a moment for the compositor to repaint.
+    for (0..100) |_| {
+        win.pump();
+        if (win.cursor_shown != null) break;
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = std.c.nanosleep(&ts, &ts);
+    }
+    var ts: std.c.timespec = .{ .sec = 0, .nsec = 200 * std.time.ns_per_ms };
+    _ = std.c.nanosleep(&ts, &ts);
+    const img = win.cursor_image;
+    const shown = try v.pollCursor();
+    // `set_cursor` takes the hot spot in surface units -- the image's, in
+    // pixels, divided by the buffer scale -- and Weston's VNC backend passes
+    // it on as it was given, beside an image it sends in pixels. So that is
+    // what it is compared with: at scale 2, a 48-pixel image hot at (3,1).
+    const hx = img.hotspot_x / img.scale;
+    const hy = img.hotspot_y / img.scale;
+    const ok = if (shown) |sh|
+        sh.width == img.width and sh.height == img.height and sh.hotspot_x == hx and sh.hotspot_y == hy
+    else
+        false;
+    std.debug.print("the cursor at scale {d}: \"{s}\" {d}x{d} pixels, attached at buffer scale {d}, hot at ({d},{d}) in surface units; the compositor shows ", .{
+        win.scale, img.name, img.width, img.height, img.scale, hx, hy,
+    });
+    if (shown) |sh|
+        std.debug.print("{d}x{d} hot at ({d},{d})", .{ sh.width, sh.height, sh.hotspot_x, sh.hotspot_y })
+    else
+        std.debug.print("no cursor", .{});
+    std.debug.print(" -- {s}\n", .{if (ok) "ok" else "WRONG"});
+    if (!ok) return error.CursorDiffers;
 }
 
 /// A scripted sequence of keystrokes, for `--type`.
@@ -236,7 +335,10 @@ const Driver = struct {
     vnc: ?*rfb.Client = null,
 
     fn move(self: *Driver, p: ui.Point) !void {
-        if (self.vnc) |v| try v.move(p.x, p.y) else self.win.feedMotion(p.x, p.y);
+        // VNC is in the output's pixels and layout is in surface units; the
+        // compositor divides by the scale on the way back.
+        const s: f32 = @floatFromInt(self.win.scale);
+        if (self.vnc) |v| try v.move(p.x * s, p.y * s) else self.win.feedMotion(p.x, p.y);
     }
 
     /// `ms` is the compositor's clock for the direct path, which has no
@@ -297,9 +399,18 @@ const cursor_steps = [_]CursorStep{
 /// window has to be where layout is: at the origin, filling it, which is
 /// what kiosk-shell does.
 fn fillsTheOutput(win: *const wl.Window, v: *const rfb.Client) !void {
-    if (v.width == win.width and v.height == win.height) return;
-    std.debug.print("the window is {d}x{d} and the output {d}x{d}: run Weston with kiosk-shell\n", .{ win.width, win.height, v.width, v.height });
+    if (v.width == win.pixelWidth() and v.height == win.pixelHeight()) return;
+    std.debug.print("the window is {d}x{d} pixels and the output {d}x{d}: run Weston with kiosk-shell\n", .{ win.pixelWidth(), win.pixelHeight(), v.width, v.height });
     return error.WindowDoesNotFillTheOutput;
+}
+
+/// The swapchain's size in layout units, which is what the tree is laid out
+/// in: the surface's size, whatever the buffer scale.
+fn viewport(sc: *const vk.Swapchain) ui.Size {
+    return .{
+        .w = @as(f32, @floatFromInt(sc.extent.width)) / sc.scale,
+        .h = @as(f32, @floatFromInt(sc.extent.height)) / sc.scale,
+    };
 }
 
 fn nowNs() u64 {
@@ -365,14 +476,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer gpu.deinit();
 
     const surface = try vk.createWaylandSurface(&gpu, win.display, win.surface.?);
-    var swapchain = try vk.Swapchain.init(gpa, &gpu, surface, win.width, win.height);
+    var swapchain = try vk.Swapchain.init(gpa, &gpu, surface, win.pixelWidth(), win.pixelHeight(), @floatFromInt(win.scale));
     defer swapchain.deinit();
 
     var renderer = try vk.Renderer.initDefault(&gpu);
     defer renderer.deinit();
 
-    var fonts = try demo.Fonts.init(gpa);
+    // Shaped and rasterised at the buffer scale, so that a 13-unit label is 26
+    // pixels of glyph at scale two rather than 13 stretched.
+    var fonts = try demo.Fonts.initScaled(gpa, @floatFromInt(win.scale));
     defer fonts.deinit();
+    var fonts_scale = win.scale;
 
     var t = try ui.Tree.init(gpa);
     defer t.deinit();
@@ -393,10 +507,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // in the loop touches the atlas; an application that did would call this
     // again when the shaper reported new glyphs.
     try renderer.setAtlas(fonts.atlas.view());
-    t.layout(.{
-        .w = @floatFromInt(swapchain.extent.width),
-        .h = @floatFromInt(swapchain.extent.height),
-    });
+    t.layout(viewport(&swapchain));
 
     // The field's document, the field's layout buffers and the field's
     // scratch for the spliced preedit all belong to the field now. What used
@@ -473,10 +584,19 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var scene = ui.Scene.init(gpa);
     defer scene.deinit();
+    // Glyphs snap to the device grid, which at scale two is every half unit.
+    scene.setPixelScale(@floatFromInt(win.scale));
+    // Trees thrown away for a new scale. See the resize below.
+    var rebuilds: u32 = 0;
+    // The frame `--capture` checks: the ninth, and nine after each change of
+    // scale, so that the frame drawn at the new scale is checked too.
+    const capture_asked = capture;
+    var capture_at: u64 = 9;
+    var scale_changes_seen: u32 = 0;
 
     std.debug.print(
         \\{s}
-        \\{d}x{d}, {s}{s}
+        \\{d}x{d} pixels at scale {d}, {s}{s}
         \\
         \\keyboard: {s}{s}
         \\input method: {s}
@@ -489,6 +609,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         gpu.name(),
         swapchain.extent.width,
         swapchain.extent.height,
+        win.scale,
         if (swapchain.bgra) "B8G8R8A8_UNORM" else "R8G8B8A8_UNORM",
         if (swapchain.bgra) " (BGRA in memory; only the capture reorders)" else "",
         if (win.keyboard == null) "none on this seat" else win.layoutName(),
@@ -525,7 +646,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // Before the pointer moves, so that the compositor puts the pointer
         // on a plane of its own from the first frame, rather than into the
         // picture this client never asks for.
-        if (cursor_test) try vnc_client.?.watchCursor();
+        // With `--capture` too, so that the pointer is not painted into the
+        // picture that is compared.
+        if (cursor_test or capture) try vnc_client.?.watchCursor();
         std.debug.print("input through VNC: logged in as {s}, the compositor's output is {d}x{d}\n", .{ user, vnc_client.?.width, vnc_client.?.height });
     }
     var driver: Driver = .{ .win = win, .vnc = if (vnc_client) |*v| v else null };
@@ -585,14 +708,45 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
         if (win.resized) {
             win.resized = false;
-            swapchain.recreate(win.width, win.height) catch |e| {
+            swapchain.recreate(win.pixelWidth(), win.pixelHeight(), @floatFromInt(win.scale)) catch |e| {
                 if (e == vk.Error.SurfaceHasNoArea) continue;
                 return e;
             };
-            t.layout(.{
-                .w = @floatFromInt(swapchain.extent.width),
-                .h = @floatFromInt(swapchain.extent.height),
-            });
+            // Checked again at the new scale, whatever was or was not
+            // rebuilt for it.
+            if (capture_asked and win.scale_changes != scale_changes_seen) {
+                capture = true;
+                capture_at = frames + 9;
+            }
+            scale_changes_seen = win.scale_changes;
+            if (win.scale != fonts_scale) {
+                // Onto an output of another scale. The runs in the tree were
+                // shaped for the old one and their bitmaps are the wrong
+                // size, so the fonts, the atlas and the tree all go, as on a
+                // Mac moved to another display. The field keeps its document:
+                // `buildUi` attaches the same field to the new tree.
+                fonts.deinit();
+                fonts = try demo.Fonts.initScaled(gpa, @floatFromInt(win.scale));
+                fonts_scale = win.scale;
+                t.deinit();
+                t = try ui.Tree.init(gpa);
+                // Its boxes name elements of the tree just freed.
+                scene.invalidate();
+                // Rebuilt in place, so the bridge's pointers to both trees
+                // stay good, and registered in the same order, so the node
+                // ids a screen reader holds name the same things.
+                ax.deinit();
+                ax = try ui.access.Tree.init(gpa, "zig-uikit demo");
+                try demo.buildUi(&t, &fonts);
+                if (demo.editable_node != ui.access.no_node) ax.setDocument(demo.editable_node, doc);
+                ax.setFocus(focus.node);
+                focus.paint();
+                try renderer.setAtlas(fonts.atlas.view());
+                atlas_gen = fonts.atlas.generation;
+                scene.setPixelScale(@floatFromInt(win.scale));
+                rebuilds += 1;
+            }
+            t.layout(viewport(&swapchain));
             relayouts += 1;
             rewrap = true;
             // The hover highlight belongs to an element that may no longer be
@@ -1030,7 +1184,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (sweep > 0) {
             // Down the middle of the list panel, one row every few frames.
             inside = true;
-            px = @as(f32, @floatFromInt(swapchain.extent.width)) * 0.6;
+            px = viewport(&swapchain).w * 0.6;
             py = 180 + @as(f32, @floatFromInt(frames % 300));
         }
         // What is on top in the scene on screen: over the popover, the
@@ -1094,7 +1248,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // one after the keyboard has typed into the same field. Both are
         // diffed against the software reference, so each is also a check that
         // the GPU and the reference agree on the frame.
-        if (capture and (frames == 9 or (type_test and frames == 60))) {
+        if (capture and (frames == capture_at or (type_test and frames == 60))) {
             swapchain.capture_request = true;
         }
 
@@ -1103,32 +1257,33 @@ pub fn main(init: std.process.Init.Minimal) !void {
             return e;
         };
         if (!ok) {
-            swapchain.recreate(win.width, win.height) catch |e| {
+            swapchain.recreate(win.pixelWidth(), win.pixelHeight(), @floatFromInt(win.scale)) catch |e| {
                 if (e == vk.Error.SurfaceHasNoArea) continue;
                 return e;
             };
-            t.layout(.{
-                .w = @floatFromInt(swapchain.extent.width),
-                .h = @floatFromInt(swapchain.extent.height),
-            });
+            t.layout(viewport(&swapchain));
             relayouts += 1;
             rewrap = true;
             hovered = 0;
             continue;
         }
 
-        if (capture and (frames == 9 or (type_test and frames == 60))) {
+        if (capture and (frames == capture_at or (type_test and frames == 60))) {
             try checkPresentedFrame(
                 gpa,
                 &swapchain,
                 &scene,
                 fonts.atlas.view(),
                 &t,
-                if (!type_test) null else if (frames == 9)
+                if (!type_test) null else if (frames == capture_at)
                     "docs/demo-preedit.png"
                 else
                     "docs/demo-typing.png",
             );
+            if (driver.vnc) |v| {
+                try compareWithCompositor(gpa, &swapchain, v);
+                try cursorAtScale(win, &driver, v);
+            }
             if (!type_test or frames == 60) {
                 capture = false;
                 if (sweep == 0 and !type_test) break;
@@ -1142,6 +1297,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     if (frames == 0) return;
+    if (win.scale_changes > 0) std.debug.print(
+        "\nthe scale changed {d} times, to {d} last; the tree was rebuilt for it {d} times\n",
+        .{ win.scale_changes, win.scale, rebuilds },
+    );
     std.debug.print(
         \\
         \\{d} frames

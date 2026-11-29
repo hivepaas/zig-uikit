@@ -436,7 +436,7 @@ comptime {
     std.debug.assert(@sizeOf(Quad) == 60);
 }
 
-const Push = extern struct { vw: f32, vh: f32 };
+const Push = extern struct { vw: f32, vh: f32, scale: f32 };
 
 /// The compiled shaders, built into the binary.
 ///
@@ -1025,6 +1025,9 @@ pub const Renderer = struct {
         view: c.VkImageView,
         w: u32,
         h: u32,
+        /// Pixels per layout unit. One offscreen; the buffer scale in a
+        /// window.
+        scale: f32 = 1,
         final_layout: c.VkImageLayout,
         final_stage: c.VkPipelineStageFlags,
         final_access: c.VkAccessFlags,
@@ -1035,17 +1038,25 @@ pub const Renderer = struct {
         target: *Target,
         count: u32,
         clear: Color,
+        scale: f32,
     };
 
     /// Uploads the scene's quads and draws them into the target, then reads the
     /// result back. `target.pixels()` holds the image when this returns.
     pub fn render(self: *Renderer, target: *Target, scene: *const Scene, clear: Color) Error!void {
+        return self.renderScaled(target, scene, clear, 1);
+    }
+
+    /// `render` with every length in the scene multiplied by `scale` on the
+    /// GPU: what a window on an output with a buffer scale of two does.
+    pub fn renderScaled(self: *Renderer, target: *Target, scene: *const Scene, clear: Color, scale: f32) Error!void {
         const count = try self.upload(scene);
         const frame: Frame = .{
             .self = self,
             .target = target,
             .count = count,
             .clear = clear,
+            .scale = scale,
         };
         try self.gpu.oneShot(Frame, frame, recordFrame);
     }
@@ -1122,6 +1133,7 @@ pub const Renderer = struct {
             const push: Push = .{
                 .vw = @floatFromInt(pass.w),
                 .vh = @floatFromInt(pass.h),
+                .scale = pass.scale,
             };
             c.vkCmdPushConstants(cb, self.layout, c.VK_SHADER_STAGE_VERTEX_BIT, 0, @sizeOf(Push), &push);
             c.vkCmdDraw(cb, 6, count, 0, 0);
@@ -1161,6 +1173,7 @@ pub const Renderer = struct {
             .view = t.view,
             .w = t.w,
             .h = t.h,
+            .scale = f.scale,
             .final_layout = c.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             .final_stage = c.VK_PIPELINE_STAGE_TRANSFER_BIT,
             .final_access = c.VK_ACCESS_TRANSFER_READ_BIT,
@@ -1217,6 +1230,7 @@ pub fn clearOnly(gpu: *Gpu, target: *Target, color: Color) Error!void {
         .target = target,
         .count = 0,
         .clear = color,
+        .scale = 1,
     };
     try gpu.oneShot(Renderer.Frame, frame, Renderer.recordFrame);
 }
