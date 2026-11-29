@@ -1698,12 +1698,63 @@ that checks the button has focus), keys reaching the field with the button
 focused, presses not asking whether the field is on top, and a double-click
 interval of 0 or of 1000 ms — those two also fail `Clicks`' own tests.
 
-**What this does not test is the compositor.** A headless Weston has no seat,
-so nothing it could deliver; the steps start at the functions its events would
-reach. Weston's test plugin, which can inject input, is not in the Ubuntu
-package, and its VNC backend could but wants TLS and PAM first. And there is
-no input method on that compositor, so "lets go of the field" is checked as
-the window's own state rather than as an input method seeing it.
+**And through the compositor.** The steps above start at the functions the
+listeners call, so they skip the part where a compositor decides which
+surface a click belongs to and sends it. A headless Weston cannot send
+anything — it has no seat — and its test plugin, which can, is not in
+Ubuntu's package. Its VNC backend can: a VNC viewer's pointer and keys become
+a seat's `wl_pointer` and `wl_keyboard` events. So `--vnc` sends each step's
+input over VNC instead, from inside the demo (`tools/rfb.zig`, the handshake,
+login and input messages of RFB and nothing else), and checks the same
+thirteen things:
+
+```
+input through VNC: logged in as zukvnc, the compositor's output is 900x560
+  ...
+13 steps, 0 wrong; 2 button presses, 0 pointer events dropped
+from the compositor: 18 button events, 10 key events
+```
+
+The last line is how the run shows it went through the compositor: the
+listeners count what they receive, and the same script without `--vnc`
+reports 0 and 0. Nine clicks are eighteen button events; five keystrokes are
+ten key events, because Weston sends Shift as modifier state and not as a key
+of its own — Shift+Tab arrives as Tab with Shift held. The double-click step
+now waits 100 ms for real and is counted on the compositor's timestamps, and
+with the interval set to 0 it fails, as the direct run does.
+
+Getting there:
+
+- **A login.** With TLS off, Weston offers RSA-AES and Apple Diffie-Hellman
+  and no plain-text login, and checks the name and password with PAM against
+  the user it runs as. `rfb.zig` does type 30, Apple Diffie-Hellman: the
+  exchange over the server's 2048-bit prime with `std.crypto.ff`, MD5 of the
+  shared secret as an AES-128 key, the credentials as one encrypted block. A
+  wrong password ends the run at once with `AuthFailed`. On the test VM a
+  user that exists only for this, `zukvnc`, has a random password in a file
+  only it can read, and Weston and the demo run as that user.
+- **Coordinates.** Layout units have to be the output's pixels, so Weston
+  runs kiosk-shell, which puts the window at the origin and makes it the
+  output's size; the demo stops if the two sizes differ.
+- **A fresh compositor each run.** Weston 14.0.2's kiosk-shell crashes
+  (SIGSEGV inside `kiosk-shell.so`, handling a client request) when a VNC
+  client and a new window follow a VNC client that drove a window and
+  disconnected. A plain window after a VNC session does not crash it, nor a
+  VNC login without a window; the third combination does, every time.
+  `tools/vnc_focus.sh` starts a Weston of its own, runs the script against it
+  and stops it.
+
+```
+sudo -u zukvnc env ZUK_VNC_PASSWORD_FILE=/home/zukvnc/.vncpass \
+    VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+    sh tools/vnc_focus.sh ./window_demo
+```
+
+The VNC port is open on every interface for the length of the run; Weston
+has no option to bind it to loopback, which is why the login is not optional.
+Still not tested: an input method. This Weston offers none to any client, so
+"lets go of the field" is the window's own state rather than something an
+input method was seen to notice.
 
 A click during a composition is refused, as a key is: text-input-v3 gives a
 client no request that commits the preedit, so moving the caret out from under

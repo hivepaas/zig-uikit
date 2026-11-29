@@ -27,6 +27,7 @@ const ui = @import("zig-uikit");
 const vk = @import("zig-uikit-vulkan");
 const wl = @import("zig-uikit-wayland");
 const atspi = @import("zig-uikit-atspi");
+const rfb = @import("rfb.zig");
 const demo = @import("demo.zig");
 
 const bg = ui.Color.hex(0x1E1F22);
@@ -227,11 +228,46 @@ fn charPoint(t: *const ui.Tree, s: []const u8, b: usize, frac: f32) ui.Point {
     return .{ .x = r.x + r.w * frac, .y = r.y + r.h / 2 };
 }
 
-fn click(win: *wl.Window, p: ui.Point, ms: u32) void {
-    win.feedMotion(p.x, p.y);
-    win.feedButton(ms, true);
-    win.feedButton(ms + 40, false);
-}
+/// Where `--focus` puts its input: straight into the window's queues, as the
+/// listeners would, or -- with `--vnc` -- into the compositor, which decides
+/// where it goes and sends it back as `wl_pointer` and `wl_keyboard` events.
+const Driver = struct {
+    win: *wl.Window,
+    vnc: ?*rfb.Client = null,
+
+    fn move(self: *Driver, p: ui.Point) !void {
+        if (self.vnc) |v| try v.move(p.x, p.y) else self.win.feedMotion(p.x, p.y);
+    }
+
+    /// `ms` is the compositor's clock for the direct path, which has no
+    /// compositor; through VNC the compositor stamps the event itself.
+    fn button(self: *Driver, down: bool, ms: u32) !void {
+        if (self.vnc) |v| try v.button(down) else self.win.feedButton(ms, down);
+    }
+
+    fn click(self: *Driver, p: ui.Point, ms: u32) !void {
+        try self.move(p);
+        try self.button(true, ms);
+        try self.button(false, ms + 40);
+    }
+
+    /// A key, as the window's event or as the keysym a VNC viewer sends.
+    fn key(self: *Driver, ev: ui.KeyEvent, sym: u32) !void {
+        const v = self.vnc orelse return self.win.keys.push(ev);
+        if (ev.mods.shift) try v.key(rfb.keysym.shift_l, true);
+        try v.tap(sym);
+        if (ev.mods.shift) try v.key(rfb.keysym.shift_l, false);
+    }
+
+    /// Lets `ms` go by -- for real through the compositor, whose clock is
+    /// the one the clicks are counted on. The direct path carries its times
+    /// in the events and has nothing to wait for.
+    fn wait(self: *Driver, ms: u64) void {
+        if (self.vnc == null) return;
+        var ts: std.c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) };
+        _ = std.c.nanosleep(&ts, &ts);
+    }
+};
 
 fn nowNs() u64 {
     var ts: std.os.linux.timespec = undefined;
@@ -257,6 +293,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var scroll_test: u64 = 0;
     var a11y_events = false;
     var focus_test = false;
+    var vnc = false;
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
     while (args.next()) |a| {
@@ -274,6 +311,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (std.mem.eql(u8, a, "--a11y-events")) a11y_events = true;
         // Tab, Space and clicks, a step every few frames, each checked.
         if (std.mem.eql(u8, a, "--focus")) focus_test = true;
+        // With `--focus`: the input goes through the compositor, over VNC.
+        // Needs Weston's VNC backend and its user's password; see README.
+        if (std.mem.eql(u8, a, "--vnc")) vnc = true;
     }
 
     var win = try wl.Window.open(gpa, "zig-uikit", 900, 560);
@@ -428,6 +468,21 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .bridge = bridge,
         .node = if (demo.editable_node != ui.access.no_node) demo.editable_node else ui.access.no_node,
     };
+    // Logged in before the first frame, so a wrong password or a compositor
+    // without VNC is an error at once rather than thirteen wrong steps.
+    var vnc_client: ?rfb.Client = null;
+    defer if (vnc_client) |*v| v.deinit();
+    if (vnc) {
+        var pass_buf: [128]u8 = undefined;
+        const pass_path = rfb.env("ZUK_VNC_PASSWORD_FILE") orelse return error.NoVncPasswordFile;
+        const pass = try rfb.readSmall(pass_path, &pass_buf);
+        const user = rfb.env("ZUK_VNC_USER") orelse rfb.env("USER") orelse return error.NoVncUser;
+        const port = if (rfb.env("ZUK_VNC_PORT")) |p| try std.fmt.parseInt(u16, p, 10) else 5900;
+        vnc_client = try rfb.Client.open(port, user, pass);
+        @memset(&pass_buf, 0);
+        std.debug.print("input through VNC: logged in as {s}, the compositor's output is {d}x{d}\n", .{ user, vnc_client.?.width, vnc_client.?.height });
+    }
+    var driver: Driver = .{ .win = win, .vnc = if (vnc_client) |*v| v else null };
     var focus_at: usize = 0;
     var focus_wrong: u32 = 0;
     // The text before a step that must not change it, and the selection
@@ -596,46 +651,68 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 // that no two steps' clicks run together.
                 const ms: u32 = @intCast(10_000 + focus_at * 1000);
                 const nay = std.mem.indexOf(u8, s, "này").?;
+                // Through the compositor, the pointer's position is the
+                // output's, so the window has to be where layout is: at the
+                // origin, filling it, which is what kiosk-shell does.
+                if (focus_at == 0 and driver.vnc != null) {
+                    const v = driver.vnc.?;
+                    if (v.width != win.width or v.height != win.height) {
+                        std.debug.print("the window is {d}x{d} and the output {d}x{d}: run Weston with kiosk-shell\n", .{ win.width, win.height, v.width, v.height });
+                        return error.WindowDoesNotFillTheOutput;
+                    }
+                }
+                // Clicks of consecutive steps are far enough apart on the
+                // compositor's clock not to count as one run: the direct path
+                // stamps a second a step, and through VNC this waits.
+                if (focus_at >= 5 and focus_at != 11) driver.wait(450);
                 switch (focus_at) {
-                    0 => win.keys.push(ui.KeyEvent.named(.tab)),
-                    1 => win.keys.push(ui.KeyEvent.typed(" ")),
-                    2 => win.keys.push(ui.KeyEvent.typed("x")),
-                    3 => win.keys.push(ui.KeyEvent.named(.tab).withMods(.{ .shift = true })),
-                    4 => win.keys.push(ui.KeyEvent.typed("x")),
-                    5 => click(win, button_mid, ms),
+                    0 => try driver.key(ui.KeyEvent.named(.tab), rfb.keysym.tab),
+                    1 => try driver.key(ui.KeyEvent.typed(" "), ' '),
+                    2 => try driver.key(ui.KeyEvent.typed("x"), 'x'),
+                    3 => try driver.key(ui.KeyEvent.named(.tab).withMods(.{ .shift = true }), rfb.keysym.tab),
+                    4 => try driver.key(ui.KeyEvent.typed("x"), 'x'),
+                    5 => try driver.click(button_mid, ms),
                     6 => {
-                        win.feedMotion(button_mid.x, button_mid.y);
-                        win.feedButton(ms, true);
-                        win.feedMotion(label.x, label.y);
-                        win.feedButton(ms + 40, false);
+                        try driver.move(button_mid);
+                        try driver.button(true, ms);
+                        try driver.move(label);
+                        try driver.button(false, ms + 40);
                     },
-                    7 => click(win, label, ms),
+                    7 => try driver.click(label, ms),
                     // A word the popover does not cover; the next step is
                     // the part it does.
-                    8 => click(win, charPoint(&t, s, std.mem.indexOf(u8, s, "ngang").?, 0.1), ms),
-                    9 => click(win, demo.popoverOverField(&t) orelse return error.PopoverNoLongerCoversTheField, ms),
+                    8 => try driver.click(charPoint(&t, s, std.mem.indexOf(u8, s, "ngang").?, 0.1), ms),
+                    9 => try driver.click(demo.popoverOverField(&t) orelse return error.PopoverNoLongerCoversTheField, ms),
                     10 => {
                         const p = charPoint(&t, s, nay + 1, 0.5);
-                        click(win, p, ms);
-                        click(win, p, ms + 100);
+                        try driver.click(p, ms);
+                        driver.wait(100);
+                        try driver.click(p, ms + 100);
                     },
                     // 600 ms after the last press of the previous step, at
                     // the same place.
-                    11 => click(win, charPoint(&t, s, nay + 1, 0.5), ms - 1000 + 100 + 600),
+                    11 => {
+                        driver.wait(600);
+                        try driver.click(charPoint(&t, s, nay + 1, 0.5), ms - 1000 + 100 + 600);
+                    },
                     12 => {
                         const from = charPoint(&t, s, nay, 0.25);
                         const to = charPoint(&t, s, std.mem.indexOf(u8, s, "dòng.").?, 0.25);
-                        win.feedMotion(from.x, from.y);
-                        win.feedButton(ms, true);
-                        win.feedMotion((from.x + to.x) / 2, to.y);
-                        win.feedMotion(to.x, to.y);
-                        win.feedButton(ms + 300, false);
+                        try driver.move(from);
+                        try driver.button(true, ms);
+                        try driver.move(.{ .x = (from.x + to.x) / 2, .y = to.y });
+                        try driver.move(to);
+                        try driver.button(false, ms + 300);
                     },
                     else => unreachable,
                 }
                 focus_at += 1;
             } else {
-                std.debug.print("{d} steps, {d} wrong; {d} button presses, {d} pointer events dropped\n", .{ focus_steps.len, focus_wrong, focus.activated, win.buttons.dropped });
+                std.debug.print("{d} steps, {d} wrong; {d} button presses, {d} pointer events dropped\n" ++
+                    "from the compositor: {d} button events, {d} key events\n", .{
+                    focus_steps.len,             focus_wrong,              focus.activated, win.buttons.dropped,
+                    win.from_compositor.buttons, win.from_compositor.keys,
+                });
                 if (focus_wrong > 0) return error.FocusScriptDiverged;
                 break;
             }

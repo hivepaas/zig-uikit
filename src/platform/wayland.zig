@@ -174,6 +174,10 @@ pub const Window = struct {
     /// outside it (an implicit grab), so a drag that leaves the window
     /// still ends here.
     button_down: bool = false,
+    /// Left-button and key events the compositor itself sent, as against the
+    /// ones a test fed in: how a test that goes through the compositor shows
+    /// that it did.
+    from_compositor: struct { buttons: u32 = 0, keys: u32 = 0 } = .{},
 
     /// Scroll accumulated since the application last took it, in surface
     /// units -- the same space pointer motion is in, which is what the
@@ -710,6 +714,7 @@ fn ptrButton(
     // of which exists yet; a right-click that placed the caret would be
     // wrong in a way that is hard to take back.
     if (button != btn_left) return;
+    self.from_compositor.buttons += 1;
     self.feedButton(time, state == c.WL_POINTER_BUTTON_STATE_PRESSED);
 }
 
@@ -879,6 +884,7 @@ fn kbKey(
     state: u32,
 ) callconv(.c) void {
     const self: *Window = @ptrCast(@alignCast(data.?));
+    self.from_compositor.keys += 1;
     const st = self.xkb_state orelse return;
     const km = self.xkb_keymap orelse return;
 
