@@ -598,8 +598,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
             px = @as(f32, @floatFromInt(swapchain.extent.width)) * 0.6;
             py = 180 + @as(f32, @floatFromInt(frames % 300));
         }
+        // What is on top in the scene on screen: over the popover, the
+        // popover, and not the card beneath it that the tree's descent finds.
         const want: ui.Index = if (inside)
-            t.hitTest(.{ .x = px, .y = py })
+            scene.hitTest(.{ .x = px, .y = py }) orelse 0
         else
             0;
         if (want != hovered) {

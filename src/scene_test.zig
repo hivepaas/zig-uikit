@@ -353,6 +353,68 @@ test "a click hits the popover over a control, and not what is clipped away" {
     try testing.expectEqual(@as(?Index, null), sc.hitTest(.{ .x = -5, .y = -5 }));
 }
 
+test "a box is hit where it is, painted or not" {
+    // A label has no fill: its ink is its glyphs. Hit by its ink, the point
+    // between two of its letters would be on the row beneath, and hover would
+    // flicker between the two as the pointer crossed a word.
+    var t = try Tree.init(testing.allocator);
+    defer t.deinit();
+    const row = try t.appendChild(t.root(), .{ .width = .{ .fixed = 200 }, .height = .{ .fixed = 30 }, .padding = 5 });
+    t.setPaint(row, .{ .background = blue });
+    const label = try t.appendChild(row, .{ .width = .{ .fixed = 100 }, .height = .{ .fixed = 20 } });
+    t.layout(viewport);
+
+    var sc = Scene.init(testing.allocator);
+    defer sc.deinit();
+    const s = try sc.build(&t);
+    try testing.expectEqual(@as(u32, 1), s.emitted);
+    try testing.expectEqual(@as(?Index, label), sc.hitTest(.{ .x = 10, .y = 10 }));
+    // Past the label, the row; past the row, the root, which paints nothing
+    // either and is still the window.
+    try testing.expectEqual(@as(?Index, row), sc.hitTest(.{ .x = 150, .y = 10 }));
+    try testing.expectEqual(@as(?Index, t.root()), sc.hitTest(.{ .x = 500, .y = 300 }));
+}
+
+test "a popover that paints nothing of its own is still on top" {
+    // Every primitive here is in the bottom layer, so the primitives are never
+    // sorted. The boxes still are: the popover's box is in a layer above the
+    // control it covers, which comes after it in the tree.
+    var t = try Tree.init(testing.allocator);
+    defer t.deinit();
+    const owner = try t.appendChild(t.root(), .{ .width = .{ .fixed = 40 }, .height = .{ .fixed = 20 } });
+    const under = try t.appendChild(t.root(), .{ .width = .{ .fixed = 200 }, .height = .{ .fixed = 200 } });
+    t.setPaint(under, .{ .background = red });
+    const pop = try t.appendChild(owner, .{ .position = .absolute, .left = 50, .top = 30, .width = .{ .fixed = 100 }, .height = .{ .fixed = 50 } });
+    t.setPaint(pop, .{ .layer = ui.layers.popover });
+    t.layout(viewport);
+
+    var sc = Scene.init(testing.allocator);
+    defer sc.deinit();
+    const s = try sc.build(&t);
+    try testing.expectEqual(@as(u32, 1), s.layers_used);
+    const p: ui.Point = .{ .x = t.bounds(pop).x + 5, .y = t.bounds(pop).y + 5 };
+    try testing.expect(t.bounds(under).contains(p));
+    try testing.expectEqual(@as(?Index, pop), sc.hitTest(p));
+}
+
+test "a scene that was invalidated hits nothing until it is built again" {
+    // What a program does when it throws its tree away and builds another:
+    // the boxes name elements of the old tree, and an index that happens to
+    // exist in the new one is a wrong answer rather than no answer.
+    var t = try Tree.init(testing.allocator);
+    defer t.deinit();
+    t.layout(viewport);
+    var sc = Scene.init(testing.allocator);
+    defer sc.deinit();
+    _ = try sc.build(&t);
+    try testing.expectEqual(@as(?Index, t.root()), sc.hitTest(.{ .x = 5, .y = 5 }));
+    sc.invalidate();
+    try testing.expectEqual(@as(?Index, null), sc.hitTest(.{ .x = 5, .y = 5 }));
+    const s = try sc.build(&t);
+    try testing.expect(s.rebuilt);
+    try testing.expectEqual(@as(?Index, t.root()), sc.hitTest(.{ .x = 5, .y = 5 }));
+}
+
 // ----------------------------------------------------- what it actually looks like
 
 fn render(t: *const Tree, w: u32, h: u32) !Framebuffer {

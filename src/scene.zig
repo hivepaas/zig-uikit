@@ -213,6 +213,13 @@ fn insetBy(r: Rect, d: f32) Rect {
     };
 }
 
+/// An element's box as it is on screen: its bounds cut to the clip it was
+/// painted under. What `Scene.hitTest` tests against.
+pub const HitBox = struct {
+    rect: Rect,
+    el: Index,
+};
+
 const Frame = struct {
     /// The next sibling to visit in this frame, or `none` when the frame is
     /// spent. Iterating siblings forwards is why this is a cursor rather than a
@@ -232,12 +239,20 @@ pub const Scene = struct {
     /// it. This is what a scene-driven hit test will read.
     owners: std.ArrayList(Index) = .empty,
 
+    /// Every element with any part on screen, in paint order -- layers last,
+    /// the same order as `quads` -- each cut to its clip. Painted or not: an
+    /// element is hit where its box is, as in the tree's own hit test, and not
+    /// only where it has ink.
+    boxes: std.ArrayList(HitBox) = .empty,
+
     stack: std.ArrayList(Frame) = .empty,
     layer_of: std.ArrayList(Layer) = .empty,
+    box_layer_of: std.ArrayList(Layer) = .empty,
     /// Destination for the bucketing pass, allocated on the first frame that
     /// actually uses more than one layer.
     sorted_quads: std.ArrayList(Quad) = .empty,
     sorted_owners: std.ArrayList(Index) = .empty,
+    sorted_boxes: std.ArrayList(HitBox) = .empty,
 
     built_revision: u64 = 0,
     stats: Stats = .{},
@@ -257,10 +272,13 @@ pub const Scene = struct {
     pub fn deinit(self: *Scene) void {
         self.quads.deinit(self.gpa);
         self.owners.deinit(self.gpa);
+        self.boxes.deinit(self.gpa);
         self.stack.deinit(self.gpa);
         self.layer_of.deinit(self.gpa);
+        self.box_layer_of.deinit(self.gpa);
         self.sorted_quads.deinit(self.gpa);
         self.sorted_owners.deinit(self.gpa);
+        self.sorted_boxes.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -273,6 +291,15 @@ pub const Scene = struct {
         self.built_revision = 0;
     }
 
+    /// Forgets what was built, for a caller that has replaced the tree: the
+    /// next `build` rebuilds whatever the new tree's revision happens to be,
+    /// and until then `hitTest` finds nothing rather than an index into the
+    /// tree that is gone.
+    pub fn invalidate(self: *Scene) void {
+        self.built_revision = 0;
+        self.boxes.clearRetainingCapacity();
+    }
+
     pub fn items(self: *const Scene) []const Quad {
         return self.quads.items;
     }
@@ -281,38 +308,38 @@ pub const Scene = struct {
         return self.owners.items[quad_index];
     }
 
-    /// The element painted frontmost at `p`, or null where nothing is
-    /// painted: the scene-driven hit test `Tree.hitTest` leaves to this file.
+    /// The element on top at `p`, or null outside the window: the
+    /// scene-driven hit test `Tree.hitTest` leaves to this file.
     ///
-    /// It walks the primitives back to front in the order they were drawn,
-    /// layers included, so a popover hanging out of the row that owns it --
-    /// which the tree's descent by containment never enters -- is hit before
-    /// whatever it covers. A primitive counts where the point is inside both
-    /// its rectangle and its clip, so a row scrolled out of its list is not
-    /// clicked through the list's edge. Glyphs count: a click on a letter is a
-    /// click on its label. Rounded corners do not: a click in the corner of a
-    /// rounded button is on the button, which is what a person meant.
+    /// The last box containing the point, in the order things were painted,
+    /// layers included. Paint order is a parent before its children and a
+    /// sibling before the next, so that is the deepest element of the topmost
+    /// subtree -- the tree's answer wherever nothing overlaps -- and a popover
+    /// hanging out of the row that owns it, which the tree's descent by
+    /// containment never enters, is hit before whatever it covers. A box
+    /// counts only where it is inside its clip, so a row scrolled out of its
+    /// list is not hit through the list's edge.
     ///
-    /// What it answers is what is *on screen*, which is the last built scene
-    /// -- the right question for a click, whose target is what the user saw.
-    /// Linear in the primitives, which is fine for a click and is why hover,
-    /// every frame, keeps the tree's binary search.
+    /// Boxes and not ink: the point between two letters of a label is on the
+    /// label, as it is in the tree's hit test, so hover does not flicker
+    /// between a label and its row as the pointer crosses a word. And rounded
+    /// corners do not count -- a press in the corner of a button is on the
+    /// button, which is what a person meant.
+    ///
+    /// What it answers is what is *on screen*, which is the last built scene:
+    /// the target of a click is what the user saw. Linear in the elements
+    /// that are on screen, which culling bounds by the window rather than by
+    /// the tree -- a list of ten thousand rows is a screenful of boxes here.
     pub fn hitTest(self: *const Scene, p: Point) ?Index {
-        var i = self.quads.items.len;
+        var i = self.boxes.items.len;
         while (i > 0) {
             i -= 1;
-            const q = self.quads.items[i];
-            if (q.rect().contains(p) and q.clipRect().contains(p)) return self.owners.items[i];
+            const b = self.boxes.items[i];
+            if (b.rect.contains(p)) return b.el;
         }
         return null;
     }
 
-    /// Rebuilds the primitive list from the tree, unless nothing has changed.
-    ///
-    /// The tree must have been laid out. Returns what the build cost; a frame
-    /// where nothing changed returns `.{ .rebuilt = false }` and leaves the
-    /// previous primitives in place, so the caller may upload them again or
-    /// skip the upload as it prefers.
     pub fn build(self: *Scene, t: *const Tree) Allocator.Error!Stats {
         if (self.built_revision == t.revision) {
             self.stats = .{ .rebuilt = false };
@@ -322,7 +349,9 @@ pub const Scene = struct {
 
         self.quads.clearRetainingCapacity();
         self.owners.clearRetainingCapacity();
+        self.boxes.clearRetainingCapacity();
         self.layer_of.clearRetainingCapacity();
+        self.box_layer_of.clearRetainingCapacity();
         self.stack.clearRetainingCapacity();
 
         const els = t.elements();
@@ -338,9 +367,12 @@ pub const Scene = struct {
         try self.quads.ensureTotalCapacity(self.gpa, cap);
         try self.owners.ensureTotalCapacity(self.gpa, cap);
         try self.layer_of.ensureTotalCapacity(self.gpa, cap);
+        try self.boxes.ensureTotalCapacity(self.gpa, els.len);
+        try self.box_layer_of.ensureTotalCapacity(self.gpa, els.len);
 
         var multi_layer = false;
         var first_layer: Layer = 0;
+        var boxes_multi_layer = false;
 
         try self.stack.append(self.gpa, .{ .next = t.root(), .clip = view, .layer = 0 });
 
@@ -382,6 +414,10 @@ pub const Scene = struct {
                     continue;
                 }
             } else {
+                self.boxes.appendAssumeCapacity(.{ .rect = visible_part, .el = idx });
+                self.box_layer_of.appendAssumeCapacity(layer);
+                if (layer != self.box_layer_of.items[0]) boxes_multi_layer = true;
+
                 if (e.paint.isVisible()) {
                     self.quads.appendAssumeCapacity(.{
                         .x = e.bounds.x,
@@ -497,6 +533,12 @@ pub const Scene = struct {
             try self.bucketByLayer()
         else
             1;
+        // Separately, because a layer can hold boxes and no primitives -- an
+        // unpainted container in a popover -- or the other way round.
+        if (boxes_multi_layer) {
+            const at = layerOffsets(self.box_layer_of.items);
+            try scatter(HitBox, self.gpa, &self.boxes, &self.sorted_boxes, self.box_layer_of.items, at.offsets);
+        }
 
         self.built_revision = t.revision;
         return self.stats;
@@ -509,29 +551,44 @@ pub const Scene = struct {
     /// free from writing in build order -- which matters, because stability is
     /// what preserves tree paint order inside a layer.
     fn bucketByLayer(self: *Scene) Allocator.Error!u32 {
-        var counts: [256]u32 = @splat(0);
-        for (self.layer_of.items) |l| counts[l] += 1;
-
-        var used: u32 = 0;
-        var offsets: [256]u32 = @splat(0);
-        var running: u32 = 0;
-        for (&offsets, counts) |*off, n| {
-            off.* = running;
-            running += n;
-            if (n > 0) used += 1;
-        }
-
-        const n = self.quads.items.len;
-        try self.sorted_quads.resize(self.gpa, n);
-        try self.sorted_owners.resize(self.gpa, n);
-        for (self.quads.items, self.owners.items, self.layer_of.items) |q, o, l| {
-            const at = offsets[l];
-            offsets[l] = at + 1;
-            self.sorted_quads.items[at] = q;
-            self.sorted_owners.items[at] = o;
-        }
-        std.mem.swap(std.ArrayList(Quad), &self.quads, &self.sorted_quads);
-        std.mem.swap(std.ArrayList(Index), &self.owners, &self.sorted_owners);
-        return used;
+        const at = layerOffsets(self.layer_of.items);
+        try scatter(Quad, self.gpa, &self.quads, &self.sorted_quads, self.layer_of.items, at.offsets);
+        try scatter(Index, self.gpa, &self.owners, &self.sorted_owners, self.layer_of.items, at.offsets);
+        return at.used;
     }
 };
+
+/// Where each layer starts in the sorted order, and how many layers are used.
+fn layerOffsets(layers: []const Layer) struct { offsets: [256]u32, used: u32 } {
+    var counts: [256]u32 = @splat(0);
+    for (layers) |l| counts[l] += 1;
+    var used: u32 = 0;
+    var offsets: [256]u32 = @splat(0);
+    var running: u32 = 0;
+    for (&offsets, counts) |*off, n| {
+        off.* = running;
+        running += n;
+        if (n > 0) used += 1;
+    }
+    return .{ .offsets = offsets, .used = used };
+}
+
+/// Moves `list` into layer order through `scratch`, keeping build order within
+/// a layer. `offsets` is taken by value: each list parallel to `layers` is
+/// scattered with its own copy.
+fn scatter(
+    comptime T: type,
+    gpa: Allocator,
+    list: *std.ArrayList(T),
+    scratch: *std.ArrayList(T),
+    layers: []const Layer,
+    offsets: [256]u32,
+) Allocator.Error!void {
+    var next = offsets;
+    try scratch.resize(gpa, list.items.len);
+    for (list.items, layers) |item, l| {
+        scratch.items[next[l]] = item;
+        next[l] += 1;
+    }
+    std.mem.swap(std.ArrayList(T), list, scratch);
+}

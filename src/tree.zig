@@ -600,6 +600,26 @@ pub const Tree = struct {
 
     // ---------------------------------------------------------------- queries
 
+    /// A container's children, in order. Empty until the first `layout`.
+    pub fn childrenOf(self: *const Tree, el: Index) []const Index {
+        if (self.child_off.items.len <= el + 1) return &.{};
+        const a = self.child_off.items[el];
+        const b = self.child_off.items[el + 1];
+        return self.child_list.items[a..b];
+    }
+
+    /// Whether `el` is `ancestor` or inside it. What an application asks of a
+    /// hit test's answer -- is the thing under the pointer part of this
+    /// widget -- when the answer is the deepest element and the widget is a
+    /// box with a caret, a label and a selection inside it.
+    pub fn isWithin(self: *const Tree, el: Index, ancestor: Index) bool {
+        var e = el;
+        while (e != none) : (e = self.parentOf(e)) {
+            if (e == ancestor) return true;
+        }
+        return false;
+    }
+
     /// Deepest element containing the point, or the root. Front-to-back within
     /// a parent: later children are painted later and so hit first.
     ///
@@ -616,19 +636,14 @@ pub const Tree = struct {
     /// over whatever is beneath it but is not hit first here, so a tooltip
     /// drawn over a button does not intercept the click -- and a popover
     /// hanging outside the element that owns it is never reached at all,
-    /// because the descent only enters what contains the point. Getting that
-    /// right means testing in the order things were actually painted, against
-    /// the clip each primitive carries, which is `Scene.hitTest`. Use that for
-    /// a click; this stays for hover, which runs every frame and wants the
-    /// binary search.
-    /// A container's children, in order. Empty until the first `layout`.
-    pub fn childrenOf(self: *const Tree, el: Index) []const Index {
-        if (self.child_off.items.len <= el + 1) return &.{};
-        const a = self.child_off.items[el];
-        const b = self.child_off.items[el + 1];
-        return self.child_list.items[a..b];
-    }
-
+    /// because the descent only enters what contains the point. Nor is a child
+    /// that overflows a parent which does not clip it. Getting both right
+    /// means testing in the order things were actually painted, against the
+    /// clip each box was painted under, which is `Scene.hitTest` -- the one an
+    /// application should use, for a click and for hover alike. Where nothing
+    /// is layered and nothing shows outside its parent the two agree, and a
+    /// randomised test holds them to it. This one needs no scene, so layout
+    /// tests and anything that runs before the first frame can use it.
     pub fn hitTest(self: *const Tree, p: Point) Index {
         var hit: Index = self.root();
         if (!self.els.items[hit].bounds.contains(p)) return hit;

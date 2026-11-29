@@ -119,6 +119,18 @@ const Field = struct {
     /// spliced into and the line breaker's buffers. Four fields of this struct
     /// used to be those three things and the fonts.
     f: *ui.TextField,
+    /// The last scene built, which is what the user is looking at: what a
+    /// press or the pointer is over.
+    scene: *const ui.Scene,
+
+    /// Whether what is on top at `p` is the field -- its box, its text, its
+    /// caret. The field's rectangle is not the question: the popover covers
+    /// part of it, and a press on the popover is not a press in the text
+    /// under it.
+    fn onTop(self: *const Field, p: ui.Point) bool {
+        const el = self.scene.hitTest(p) orelse return false;
+        return self.t.isWithin(el, self.f.box);
+    }
 
     /// Shapes and wraps the field again, and hands the text target the new
     /// line table -- `TextField.lines` is null until the first wrap.
@@ -549,7 +561,27 @@ const focus_steps = [_][]const u8{
     "a click on a label leaves focus where it was",
     "Tab away to the button",
     "a click in the field focuses it and places the caret, in one click",
+    "a click on the popover where it covers the field leaves the caret alone",
 };
+
+/// A point where the popover is painted over the field, in layout units: the
+/// middle of where the two overlap. The demo puts the popover there on
+/// purpose; null if a change to it no longer does, which fails the step that
+/// needs it rather than testing nothing.
+fn popoverOverField(t: *const ui.Tree) ?ui.Point {
+    const r = t.bounds(demo.popover_el).intersect(t.bounds(demo.editable.?.box));
+    if (r.w < 8 or r.h < 8) return null;
+    return .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 };
+}
+
+/// A point on the label above the field, clear of the popover: content that
+/// is not text and not a control, for the steps that click or point off the
+/// field. Clear of the popover because over it the step would be testing the
+/// popover instead.
+fn labelAboveField(t: *const ui.Tree) ui.Point {
+    const pop = t.bounds(demo.popover_el);
+    return .{ .x = pop.x + pop.w + 40, .y = t.bounds(demo.editable.?.box).y - 40 };
+}
 
 const kVK_Tab = 48;
 
@@ -593,6 +625,8 @@ const CursorStep = struct {
     /// Set a cursor behind the window's back.
     foreign: bool = false,
     expect: ?ui.Cursor,
+    /// The element that must be highlighted, or contain the one that is.
+    hover_in: ?ui.Index = null,
 };
 
 fn currentPointer() CGPoint {
@@ -608,14 +642,19 @@ fn layoutToGlobal(win: *mac.Window, p: ui.Point) CGPoint {
     return .{ .x = r.origin.x, .y = win.screenFrame().main_height - r.origin.y };
 }
 
-fn cursorScript(win: *mac.Window, t: *const ui.Tree) [6]CursorStep {
-    const f = t.bounds(demo.editable.?.box);
+fn cursorScript(win: *mac.Window, t: *const ui.Tree) ![7]CursorStep {
+    const box = demo.editable.?.box;
+    const f = t.bounds(box);
+    const on_popover = popoverOverField(t) orelse return error.PopoverNoLongerCoversTheField;
     const in_field: ui.Point = .{ .x = f.x + f.w / 2, .y = f.y + f.h / 2 };
     // Above the field, on the label that names it: content, not text.
-    const off_field: ui.Point = .{ .x = f.x + 10, .y = f.y - 40 };
+    const off_field = labelAboveField(t);
     return .{
-        .{ .what = "the pointer over the field", .warp = layoutToGlobal(win, in_field), .expect = .text },
+        .{ .what = "the pointer over the field", .warp = layoutToGlobal(win, in_field), .expect = .text, .hover_in = box },
         .{ .what = "the pointer off it", .warp = layoutToGlobal(win, off_field), .expect = .arrow },
+        // Inside the field's rectangle, and on the popover painted over it:
+        // the popover's, for the cursor and for the hover highlight both.
+        .{ .what = "the pointer on the popover, over the field", .warp = layoutToGlobal(win, on_popover), .expect = .arrow, .hover_in = demo.popover_el },
         // A press in the field with the pointer where it is: the drag has
         // begun in text, so the I-beam stays while it lasts.
         .{ .what = "a drag that began in the field, off it", .mouse = .{ .p = in_field, .kind = .down }, .expect = .text },
@@ -629,6 +668,10 @@ fn cursorScript(win: *mac.Window, t: *const ui.Tree) [6]CursorStep {
 
 fn hitTest(ctx: ?*anyopaque, _: *const ui.Document, p: ui.Point, clamp: bool) ?ui.editing.Hit {
     const f: *const Field = @ptrCast(@alignCast(ctx.?));
+    // Not clamping is the question "does this press start in the text?", and
+    // the answer is no where something else is painted over it. Clamping is
+    // a drag already in progress, which follows the pointer anywhere.
+    if (!clamp and !f.onTop(p)) return null;
     return demo.editableHit(f.t, p, clamp);
 }
 
@@ -668,75 +711,81 @@ fn clickScript(arena: std.mem.Allocator, t: *const ui.Tree, s: []const u8) ![]Cl
         }
     };
     const q: R = .{ .t = t, .s = s };
-    const vao = q.at("vào");
-    const day_end = q.at("đây") + "đây".len;
+    // Words clear of the popover, which covers the start of both lines: a
+    // press there is the popover's, as `--focus` checks.
+    const nay = q.at("này");
+    const xuong_end = q.at("xuống") + "xuống".len;
     const tieng = q.at("tiếng");
-    const colon_end = q.at(":") + 1;
+    const o = q.at("ô này");
+    const dong = q.at("dòng");
+    const dong_end = dong + "dòng".len;
+    const tu = q.at("tự");
     const field = t.bounds(demo.editable.?.box);
 
     var steps: std.ArrayList(ClickStep) = .empty;
     const dbl = try arena.dupe(MouseEv, &.{
-        .{ .p = q.in(vao + 1, 0.5), .kind = .down },
-        .{ .p = q.in(vao + 1, 0.5), .kind = .up },
-        .{ .p = q.in(vao + 1, 0.5), .kind = .down, .clicks = 2 },
-        .{ .p = q.in(vao + 1, 0.5), .kind = .up, .clicks = 2 },
+        .{ .p = q.in(nay + 1, 0.5), .kind = .down },
+        .{ .p = q.in(nay + 1, 0.5), .kind = .up },
+        .{ .p = q.in(nay + 1, 0.5), .kind = .down, .clicks = 2 },
+        .{ .p = q.in(nay + 1, 0.5), .kind = .up, .clicks = 2 },
     });
-    try steps.append(arena, .{ .what = "a double-click selects the word", .events = dbl, .selected = "vào" });
+    try steps.append(arena, .{ .what = "a double-click selects the word", .events = dbl, .selected = "này" });
     try steps.append(arena, .{ .what = "Shift-click extends it", .events = try arena.dupe(MouseEv, &.{
-        .{ .p = q.endOf(day_end), .kind = .down, .shift = true },
-        .{ .p = q.endOf(day_end), .kind = .up, .shift = true },
-    }), .selected = "vào đây" });
+        .{ .p = q.endOf(xuong_end), .kind = .down, .shift = true },
+        .{ .p = q.endOf(xuong_end), .kind = .up, .shift = true },
+    }), .selected = "này tự xuống" });
     try steps.append(arena, .{ .what = "a click places the caret", .events = try arena.dupe(MouseEv, &.{
         .{ .p = q.in(tieng, 0.25), .kind = .down },
         .{ .p = q.in(tieng, 0.25), .kind = .up },
     }), .selected = "", .caret_before = "tiếng " });
     try steps.append(arena, .{ .what = "a drag selects", .events = try arena.dupe(MouseEv, &.{
-        .{ .p = q.in(0, 0.25), .kind = .down },
-        .{ .p = q.in(vao, 0.5), .kind = .dragged },
-        .{ .p = q.endOf(colon_end), .kind = .dragged },
-        .{ .p = q.endOf(colon_end), .kind = .up },
-    }), .selected = "Gõ vào đây:" });
-    const day = q.at("đây") + 1;
+        .{ .p = q.in(o, 0.25), .kind = .down },
+        .{ .p = q.in(tu, 0.5), .kind = .dragged },
+        .{ .p = q.endOf(dong_end), .kind = .dragged },
+        .{ .p = q.endOf(dong_end), .kind = .up },
+    }), .selected = "ô này tự xuống dòng" });
     try steps.append(arena, .{ .what = "a double-click dragged back extends by words", .events = try arena.dupe(MouseEv, &.{
-        .{ .p = q.in(day, 0.5), .kind = .down },
-        .{ .p = q.in(day, 0.5), .kind = .up },
-        .{ .p = q.in(day, 0.5), .kind = .down, .clicks = 2 },
-        .{ .p = q.in(1, 0.5), .kind = .dragged, .clicks = 2 },
-        .{ .p = q.in(1, 0.5), .kind = .up, .clicks = 2 },
-    }), .selected = "Gõ vào đây" });
+        .{ .p = q.in(dong + 1, 0.5), .kind = .down },
+        .{ .p = q.in(dong + 1, 0.5), .kind = .up },
+        .{ .p = q.in(dong + 1, 0.5), .kind = .down, .clicks = 2 },
+        .{ .p = q.in(nay + 1, 0.5), .kind = .dragged, .clicks = 2 },
+        .{ .p = q.in(nay + 1, 0.5), .kind = .up, .clicks = 2 },
+    }), .selected = "này tự xuống dòng" });
     // The field wraps, so "past the end" is two places: to the right of a
     // line, which is that line's end, and below the field, which is the
     // document's.
     const first_line_end = demo.editableLines().?.lines[0].end;
-    const right_of_first = q.in(vao, 0.25);
+    const right_of_first = q.in(nay, 0.25);
     try steps.append(arena, .{ .what = "a drag off the right of the first line", .events = try arena.dupe(MouseEv, &.{
-        .{ .p = q.in(vao, 0.25), .kind = .down },
+        .{ .p = q.in(nay, 0.25), .kind = .down },
         .{ .p = .{ .x = field.x + field.w + 80, .y = right_of_first.y }, .kind = .dragged },
         .{ .p = .{ .x = field.x + field.w + 80, .y = right_of_first.y }, .kind = .up },
-    }), .selected = s[vao..first_line_end] });
-    const next_line = q.at("các dòng");
+    }), .selected = s[nay..first_line_end] });
+    // "dòng." is the second line's: the first "dòng" is followed by a space.
+    const next_line = q.at("dòng.");
     try steps.append(arena, .{ .what = "a drag onto the next line selects across the break", .events = try arena.dupe(MouseEv, &.{
-        .{ .p = q.in(vao, 0.25), .kind = .down },
+        .{ .p = q.in(nay, 0.25), .kind = .down },
         .{ .p = q.in(next_line, 0.25), .kind = .dragged },
         .{ .p = q.in(next_line, 0.25), .kind = .up },
-    }), .selected = s[vao..next_line], .capture = true });
+    }), .selected = s[nay..next_line], .capture = true });
     std.debug.assert(next_line > first_line_end);
     try steps.append(arena, .{ .what = "a drag out of the bottom of the field", .events = try arena.dupe(MouseEv, &.{
-        .{ .p = q.in(vao, 0.25), .kind = .down },
+        .{ .p = q.in(nay, 0.25), .kind = .down },
         .{ .p = .{ .x = field.x + field.w / 2, .y = field.y + field.h + 40 }, .kind = .dragged },
         .{ .p = .{ .x = field.x + field.w / 2, .y = field.y + field.h + 40 }, .kind = .up },
-    }), .selected = s[vao..] });
+    }), .selected = s[nay..] });
     try steps.append(arena, .{ .what = "a triple-click selects it all", .events = try arena.dupe(MouseEv, &.{
-        .{ .p = q.in(vao, 0.5), .kind = .down },
-        .{ .p = q.in(vao, 0.5), .kind = .up },
-        .{ .p = q.in(vao, 0.5), .kind = .down, .clicks = 2 },
-        .{ .p = q.in(vao, 0.5), .kind = .up, .clicks = 2 },
-        .{ .p = q.in(vao, 0.5), .kind = .down, .clicks = 3 },
-        .{ .p = q.in(vao, 0.5), .kind = .up, .clicks = 3 },
+        .{ .p = q.in(nay, 0.5), .kind = .down },
+        .{ .p = q.in(nay, 0.5), .kind = .up },
+        .{ .p = q.in(nay, 0.5), .kind = .down, .clicks = 2 },
+        .{ .p = q.in(nay, 0.5), .kind = .up, .clicks = 2 },
+        .{ .p = q.in(nay, 0.5), .kind = .down, .clicks = 3 },
+        .{ .p = q.in(nay, 0.5), .kind = .up, .clicks = 3 },
     }), .selected = s });
+    const outside = labelAboveField(t);
     try steps.append(arena, .{ .what = "a click outside the field changes nothing", .events = try arena.dupe(MouseEv, &.{
-        .{ .p = .{ .x = field.x + 10, .y = field.y - 40 }, .kind = .down },
-        .{ .p = .{ .x = field.x + 10, .y = field.y - 40 }, .kind = .up },
+        .{ .p = outside, .kind = .down },
+        .{ .p = outside, .kind = .up },
     }), .selected = s });
     return steps.toOwnedSlice(arena);
 }
@@ -836,7 +885,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const ed = &(demo.editable orelse return error.NoFonts);
     defer ed.deinit();
     const doc = &ed.doc;
-    var field: Field = .{ .win = win, .t = &t, .f = ed };
+    var field: Field = .{ .win = win, .t = &t, .f = ed, .scene = &scene };
     win.setTextTarget(fieldTarget(&field));
     defer win.setTextTarget(null);
     // Wrapped once before anything asks where the text is: `buildUi` set it
@@ -909,7 +958,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var click_at: usize = 0;
     var click_wrong: u32 = 0;
     var click_capture_frame: u64 = std.math.maxInt(u64);
-    var cursor_steps: [6]CursorStep = undefined;
+    var cursor_steps: [7]CursorStep = undefined;
     var focus_at: usize = 0;
     var scroll_at: usize = 0;
     var scroll_wrong: u32 = 0;
@@ -923,6 +972,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var focus_wrong: u32 = 0;
     var focus_before: [512]u8 = undefined;
     var focus_before_len: usize = 0;
+    // The caret and the anchor before the click on the popover.
+    var focus_caret: [2]usize = .{ 0, 0 };
     var cursor_at: usize = 0;
     var cursor_wrong: u32 = 0;
     var cursor_was: CGPoint = .{ .x = 0, .y = 0 };
@@ -988,6 +1039,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 fonts_scale = win.scale;
                 t.deinit();
                 t = try ui.Tree.init(gpa);
+                // Its boxes name elements of the tree just freed. Until the
+                // next build nothing is hit, which is true: nothing of the
+                // new tree has been drawn.
+                scene.invalidate();
                 // The accessibility tree goes with it: its nodes name layout
                 // elements that no longer exist. Every object a client held
                 // is retired, and the client is told.
@@ -1119,13 +1174,19 @@ pub fn main(init: std.process.Init.Minimal) !void {
             scripted_frame = true;
             if (cursor_at == 0) {
                 cursor_was = currentPointer();
-                cursor_steps = cursorScript(win, &t);
+                cursor_steps = try cursorScript(win, &t);
             } else {
                 const st = cursor_steps[cursor_at - 1];
                 const on_screen = win.systemCursor();
-                const ok = on_screen == st.expect;
+                const hover_ok = if (st.hover_in) |a| hovered != 0 and t.isWithin(hovered, a) else true;
+                const ok = on_screen == st.expect and hover_ok;
                 if (!ok) cursor_wrong += 1;
-                std.debug.print("  {s}: {s} -- {s}\n", .{ st.what, if (on_screen) |c| @tagName(c) else "another shape", if (ok) "ok" else "WRONG" });
+                std.debug.print("  {s}: {s}{s} -- {s}\n", .{
+                    st.what,
+                    if (on_screen) |c| @tagName(c) else "another shape",
+                    if (st.hover_in == null) "" else if (hover_ok) ", highlighted" else ", the wrong thing highlighted",
+                    if (ok) "ok" else "WRONG",
+                });
             }
             if (cursor_at < cursor_steps.len) {
                 const st = cursor_steps[cursor_at];
@@ -1167,17 +1228,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     6 => focus.activated == 2,
                     7 => on_field,
                     8 => focus.node == demo.button_node and win.text == null,
-                    9 => on_field and std.mem.startsWith(u8, text_now[doc.focus..], "vào"),
+                    9 => on_field and std.mem.startsWith(u8, text_now[doc.focus..], "ngang"),
+                    10 => on_field and focus.activated == 2 and
+                        doc.focus == focus_caret[0] and doc.anchor == focus_caret[1],
                     else => unreachable,
                 };
                 if (!ok) focus_wrong += 1;
                 std.debug.print("  {s} -- {s}\n", .{ focus_steps[i], if (ok) "ok" else "WRONG" });
             }
             if (focus_at < focus_steps.len) {
-                const fb = t.bounds(demo.editable.?.box);
                 const bb = t.bounds(demo.button_el);
                 const button_mid: ui.Point = .{ .x = bb.x + bb.w / 2, .y = bb.y + bb.h / 2 };
-                const label: ui.Point = .{ .x = fb.x + 10, .y = fb.y - 40 };
+                const label = labelAboveField(&t);
                 switch (focus_at) {
                     0 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
                     1 => {
@@ -1210,10 +1272,21 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     // Its own step: a key is queued for the frame and a
                     // click is handled as it arrives, so a Tab and a click
                     // in one frame happen click first.
+                    // A word the popover does not cover: the next step is
+                    // the part it does.
                     9 => {
-                        const vao = std.mem.indexOf(u8, doc.text(), "vào").?;
-                        const r = demo.editableRangeRect(&t, .{ .start = vao, .end = vao + 1 });
+                        const at_word = std.mem.indexOf(u8, doc.text(), "ngang").?;
+                        const r = demo.editableRangeRect(&t, .{ .start = at_word, .end = at_word + 1 });
                         const p: ui.Point = .{ .x = r.x + 1, .y = r.y + r.h / 2 };
+                        win.sendMouse(p, .down, 1, false);
+                        win.sendMouse(p, .up, 1, false);
+                    },
+                    // Through the popover's own text, onto the field's under
+                    // it: the press is the popover's, so it neither moves the
+                    // caret nor starts a selection.
+                    10 => {
+                        focus_caret = .{ doc.focus, doc.anchor };
+                        const p = popoverOverField(&t) orelse return error.PopoverNoLongerCoversTheField;
                         win.sendMouse(p, .down, 1, false);
                         win.sendMouse(p, .up, 1, false);
                     },
@@ -1364,7 +1437,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
             px = @as(f32, @floatFromInt(win.width)) * 0.6;
             py = 180 + @as(f32, @floatFromInt(frames % 300));
         }
-        const want: ui.Index = if (inside) t.hitTest(.{ .x = px, .y = py }) else 0;
+        // What is on top, from the scene the user is looking at: over the
+        // popover, the popover, and not the card or the field beneath it.
+        const want: ui.Index = if (inside) scene.hitTest(.{ .x = px, .y = py }) orelse 0 else 0;
         if (want != hovered) {
             if (hovered != 0) t.setPaint(hovered, hovered_was);
             hovered = want;
@@ -1377,10 +1452,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
 
         // The I-beam over the field, and for the whole of a drag that began
-        // in it. A hit test against the field's rectangle, which is what
-        // `editableHit` does when it is not clamping.
+        // in it. Over the field means the field is on top: not where the
+        // popover covers it.
         if (sweep == 0) {
-            const over_text = inside and demo.editableHit(&t, .{ .x = px, .y = py }, false) != null;
+            const over_text = inside and field.onTop(.{ .x = px, .y = py });
             const want_cursor = ui.cursor.forPointer(over_text, win.gesture != null);
             if (want_cursor != win.cursor) win.setCursor(want_cursor);
         }
@@ -1403,9 +1478,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 \\  the frame it lands in        {d} ns mean, over {d} frames
                 \\
             , .{
-                scroll_steps.len,                      scroll_wrong,
-                win.scroll_events,                     win.scroll_precise,
-                scroll_ns_total / @max(1, scrolls),    scroll_frame_ns / @max(1, scroll_frames),
+                scroll_steps.len,                   scroll_wrong,
+                win.scroll_events,                  win.scroll_precise,
+                scroll_ns_total / @max(1, scrolls), scroll_frame_ns / @max(1, scroll_frames),
                 scroll_frames,
             });
             _ = CGWarpMouseCursorPosition(scroll_was);

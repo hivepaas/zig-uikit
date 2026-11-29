@@ -227,6 +227,25 @@ pub fn main() !void {
         report("hitTest, 8 columns of 51 rows", dt, iters, "depth 4, widest sibling list 51");
     }
     {
+        // The one an application uses: boxes in paint order, layers on top.
+        // Linear, and in what is on screen rather than in the tree.
+        var hs = ui.Scene.init(gpa);
+        defer hs.deinit();
+        _ = try hs.build(&b.t);
+        const iters = 200_000;
+        var sink: u64 = 0;
+        const t0 = nowNs();
+        for (0..iters) |i| {
+            const fi: f32 = @floatFromInt(i % 977);
+            sink += hs.hitTest(.{ .x = 40 + fi, .y = 20 + fi * 0.7 }) orelse 0;
+        }
+        const dt = nowNs() - t0;
+        std.mem.doNotOptimizeAway(&sink);
+        var note_buf: [64]u8 = undefined;
+        const note = try std.fmt.bufPrint(&note_buf, "{d} boxes on screen", .{hs.boxes.items.len});
+        report("Scene.hitTest, the same tree", dt, iters, note);
+    }
+    {
         // The shape that would actually hurt. `hitTest` scans every child of
         // each element on the path, so its cost is the widest sibling list, not
         // the element count -- and a long list is exactly one parent with
@@ -251,6 +270,33 @@ pub fn main() !void {
         const dt = nowNs() - t0;
         std.mem.doNotOptimizeAway(&sink);
         report("hitTest, 10 000 rows under one parent", dt, iters, "widest sibling list 10 000");
+
+        // The rows below the window are culled, so they are not boxes: a
+        // linear scan of what is on screen, not of the list. Its own list,
+        // because the rows above have no width -- they measure the descent,
+        // which does not care, and a box with no area is never on screen.
+        var rows = try Tree.init(gpa);
+        defer rows.deinit();
+        try rows.setStyle(rows.root(), .{ .axis = .col });
+        for (0..10_000) |_| {
+            _ = try rows.appendChild(rows.root(), .{ .width = .{ .fixed = 300 }, .height = .{ .fixed = 20 }, .flex_shrink = 0 });
+        }
+        rows.layout(viewport);
+        _ = rows.flush();
+        var hs = ui.Scene.init(gpa);
+        defer hs.deinit();
+        _ = try hs.build(&rows);
+        var sink2: u64 = 0;
+        const t1 = nowNs();
+        for (0..iters) |i| {
+            const fi: f32 = @floatFromInt(i % 500);
+            sink2 += hs.hitTest(.{ .x = 10, .y = fi }) orelse 0;
+        }
+        const dt2 = nowNs() - t1;
+        std.mem.doNotOptimizeAway(&sink2);
+        var note_buf: [64]u8 = undefined;
+        const note = try std.fmt.bufPrint(&note_buf, "{d} boxes on screen of 10 001", .{hs.boxes.items.len});
+        report("Scene.hitTest, 10 000 rows of width", dt2, iters, note);
     }
 
     // --- scene ---

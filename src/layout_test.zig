@@ -555,6 +555,39 @@ test "randomised: binary-search hit testing matches scanning every child" {
                 return error.HitTestDiverged;
             }
         }
+
+        // And the scene's hit test, which walks boxes in paint order instead
+        // of descending, gives the same answer wherever the two questions are
+        // the same one: no layers, and nothing showing outside its parent --
+        // which every element clipping its children guarantees. Clipping is
+        // paint, so the layout above is untouched.
+        e = 0;
+        while (e < t.count()) : (e += 1) {
+            var pt = t.paint(e);
+            pt.clip_children = true;
+            t.setPaint(e, pt);
+        }
+        var sc = ui.Scene.init(testing.allocator);
+        defer sc.deinit();
+        _ = try sc.build(&t);
+        probe = 0;
+        while (probe < 400) : (probe += 1) {
+            // Inside the window: outside it the tree answers with its root
+            // and the scene, which has nothing there, with null.
+            const p: ui.Point = .{
+                .x = @as(f32, @floatFromInt(rnd.intRangeAtMost(i32, 0, 999))) + 0.5,
+                .y = @as(f32, @floatFromInt(rnd.intRangeAtMost(i32, 0, 599))) + 0.5,
+            };
+            const by_tree = t.hitTest(p);
+            const by_scene = sc.hitTest(p);
+            if (by_scene != by_tree) {
+                std.debug.print(
+                    "  seed {d}: point {d},{d} -> tree {d}, scene {?d}\n",
+                    .{ seed, p.x, p.y, by_tree, by_scene },
+                );
+                return error.SceneHitTestDiverged;
+            }
+        }
     }
 }
 

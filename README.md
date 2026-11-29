@@ -1947,20 +1947,23 @@ character under the pointer, unrounded, and the word gestures use that.
 substring, so the script follows the text rather than pixels:
 
 ```
-  a double-click selects the word: "vào" -- ok
-  Shift-click extends it: "vào đây" -- ok
+  a double-click selects the word: "này" -- ok
+  Shift-click extends it: "này tự xuống" -- ok
   a click places the caret: "" -- ok
-  a drag selects: "Gõ vào đây:" -- ok
-  a double-click dragged back extends by words: "Gõ vào đây" -- ok
-  a drag off the right of the first line: "vào đây: … đi được" -- ok
-  a drag onto the next line selects across the break: "vào đây: … đi được giữa " -- ok
-  a drag out of the bottom of the field: "vào đây: … Gõ thử: tiếng " -- ok
+  a drag selects: "ô này tự xuống dòng" -- ok
+  a double-click dragged back extends by words: "này tự xuống dòng" -- ok
+  a drag off the right of the first line: "này tự xuống dòng … đi được" -- ok
+  a drag onto the next line selects across the break: "này tự xuống dòng … đi được giữa các " -- ok
+  a drag out of the bottom of the field: "này tự xuống dòng … Gõ thử: tiếng " -- ok
   a triple-click selects it all: "Gõ vào đây: … Gõ thử: tiếng " -- ok
   a click outside the field changes nothing: "Gõ vào đây: … Gõ thử: tiếng " -- ok
 10 gestures, 0 wrong; 13 presses reached the field, 0 the input method
 ```
 
-(Elided here; the run prints the whole selection.)
+(Elided here; the run prints the whole selection.) The words are past the
+popover, which covers the start of both lines: the script used `vào` until the
+popover grew a paragraph, and a press there is now the popover's — see
+[What is on top](#what-is-on-top).
 
 The same hit test answers `characterIndexForPoint:`, which an input method
 asks when the user clicks into its marked text, and VoiceOver can now move the
@@ -2081,13 +2084,14 @@ and puts it back. Each step is checked against `NSCursor.currentSystemCursor`,
 which is what the screen shows, not what this program last asked for:
 
 ```
-  the pointer over the field: text -- ok
+  the pointer over the field: text, highlighted -- ok
   the pointer off it: arrow -- ok
+  the pointer on the popover, over the field: arrow, highlighted -- ok
   a drag that began in the field, off it: text -- ok
   the drag released: arrow -- ok
   back over the field: text -- ok
   a crosshair set behind the window's back: text -- ok
-6 steps, 0 wrong; the cursor was set 6 times
+7 steps, 0 wrong; the cursor was set 6 times
 ```
 
 Both rules were run with themselves switched off, and each test fails then:
@@ -2149,9 +2153,9 @@ The button is in the popover, which hangs out of the sidebar row that owns it.
 ignores layers anyway, so the first run's clicks on the button landed on what
 was underneath. `Scene.hitTest` walks the primitives back to front in drawing
 order, inside each one's clip, and answers with the element painted frontmost —
-the hit test the tree's own comment had said belonged to the scene. It is
-linear in the primitives, which is fine once per click; hover, every frame,
-keeps the tree's binary search, and is still wrong over the popover.
+the hit test the tree's own comment had said belonged to the scene. (It walks
+boxes now rather than primitives, and hover uses it too: see
+[What is on top](#what-is-on-top).)
 
 `--focus` runs with Telex as the input source, so that a letter typed with the
 button focused would compose if the input method were still attached, and so
@@ -2168,7 +2172,8 @@ that composing again after Shift+Tab shows it came back:
   a click on a label leaves focus where it was -- ok
   Tab away to the button -- ok
   a click in the field focuses it and places the caret, in one click -- ok
-10 steps, 0 wrong; 2 button presses, 0 mouse presses taken by the input method
+  a click on the popover where it covers the field leaves the caret alone -- ok
+11 steps, 0 wrong; 2 button presses, 0 mouse presses taken by the input method
 ```
 
 It forces Tab to stop at buttons whatever the setting, because it tests the
@@ -2226,6 +2231,73 @@ event to the finished scene, on this M1 Pro and varying run to run; one run
 broken down was 4 us of hover and cursor, 7 us of layout flush and 26 us of
 scene build for 680 quads. The Wayland figure above is a different machine
 and is not comparable.
+
+### What is on top
+
+The popover grew a right-to-left paragraph, grew taller, and now covers the
+start of the multi-line field. Nothing in the field knew. A press on the
+popover's text, with the field focused, moved the field's caret to the letter
+underneath, and the pointer over the popover was an I-beam: both asked whether
+the point was inside the field's rectangle, and it was. Hover was wrong there
+too, as this README already said — it highlighted the field under the popover
+— and `--focus` found the rest, when its click on `vào` landed on the popover
+and focus stayed on the button.
+
+The question all three should ask is what is on top at the point, which is the
+scene's to answer: it knows what was painted, in what order, under which clip.
+`Scene.hitTest` answered it for clicks already, by walking primitives back to
+front. It walks **boxes** now. While building, the scene records every element
+with any part on screen, cut to its clip and sorted by layer like the
+primitives; the hit is the last box containing the point. Paint order is a
+parent before its children and a sibling before the next, so that is the
+deepest element of the topmost subtree — the tree's own answer wherever
+nothing overlaps.
+
+Boxes rather than ink, because a label has no ink between its letters. Hit by
+its glyphs, a point between two letters was on the row under the label, and
+hover would have flickered between the two as the pointer crossed a word. And
+because boxes are counted whether or not they paint, a popover whose container
+paints nothing is still on top: the boxes are sorted by layer even on a frame
+where every primitive is in one layer, and a test holds that.
+
+`Tree.hitTest` stays — it needs no scene, so layout tests and anything before
+the first frame can use it — and a randomised test holds the two to the same
+answer at 400 points on each of 40 trees in which every element clips, which
+is the condition for there being one answer: no layers, nothing showing
+outside its parent. Without the clipping, seed 1 already disagrees, at a child
+overflowing a parent the tree's descent never leaves.
+
+Linear, but in what is on screen, because culled elements are never boxes.
+`zig build bench -Doptimize=ReleaseFast`, M1 Pro:
+
+```
+  hitTest, 8 columns of 51 rows          42.05 ns   depth 4, widest sibling list 51
+  Scene.hitTest, the same tree          526.86 ns   1641 boxes on screen
+  hitTest, 10 000 rows under one parent     36.56 ns   widest sibling list 10 000
+  Scene.hitTest, 10 000 rows of width     50.11 ns   51 boxes on screen of 10 001
+```
+
+Ten times the tree's descent on a screen that is all boxes, half a
+microsecond, once a frame. The recording costs the scene build about a
+nanosecond a box: the full rebuild of that grid went from 12.1 to 13.2 us, and
+the one with 7 344 glyphs from 38.9 to 39.1–39.5 us, run to run.
+
+The answer is the last scene built, which is what the user is looking at. A
+program that throws its tree away calls `Scene.invalidate`, and until the next
+build nothing is hit rather than an index into a tree that no longer exists.
+`Tree.isWithin(el, box)` is what the application asks of the answer: whether
+the deepest element is part of a widget.
+
+In the Mac window, hover, the I-beam and the press that would start a
+selection all ask the scene; a drag already under way still follows the
+pointer anywhere, over the popover included. The Wayland window's hover asks
+it too, and under `--sweep` highlights the same eleven elements in the same
+frames as before, but the first, which comes a frame later: before the first
+frame there is no scene to ask. `--cursor` and `--focus` each gained a step on the popover where it
+covers the field, and each of the three changes was switched off and run: with
+hover back on the tree, the cursor step says "the wrong thing highlighted";
+with presses back on the rectangle, the focus step fails; with the I-beam back
+on the rectangle, the cursor step shows `text`.
 
 ### Accessibility on macOS
 
@@ -2370,9 +2442,6 @@ clients.
   path is covered by `zig build test` and not by a live input method. Japanese
   or Chinese input would exercise it, and the candidate window would then be
   the first real test of `firstRectForCharacterRange:`.
-- Hover over the popover: hover uses the tree's hit test, which does not know
-  about layers (see Focus), so there it finds what is under the popover.
-  Clicks use the scene's.
 - Focus on Linux. `src/focus.zig` is in core and the Wayland window does not
   use it yet; its keyboard goes to the field whatever is clicked.
 - Cursor shapes beyond the two the toolkit asks for, and the cursor on Linux:

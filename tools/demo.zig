@@ -86,6 +86,9 @@ pub var editable_node: ui.access.NodeId = ui.access.no_node;
 pub var button_el: Index = std.math.maxInt(Index);
 pub var button_node: ui.access.NodeId = ui.access.no_node;
 pub var button_paint: ui.Paint = .{};
+/// The popover itself, for a window that tests what is hit where it covers
+/// other things.
+pub var popover_el: Index = std.math.maxInt(Index);
 /// Set while building something whose own node already says what its label
 /// would: the button, the text field.
 var access_mute = false;
@@ -479,6 +482,7 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
             .corner_radius = 10,
             .layer = ui.layers.popover,
         });
+        popover_el = pop;
         _ = try label(t, pop, strong_font, atlas, "Tài liệu", Color.white);
         // One paragraph, broken by the line breaker. It used to be two labels
         // with the break typed in by hand, which is what a toolkit with no
