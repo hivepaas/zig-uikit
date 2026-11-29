@@ -16,9 +16,9 @@ zig build test                           # 274 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png in software
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 28 tests, needs a font installed
-zig build test-input                     # 15 tests, needs xkbcommon and a layout
+zig build test-input                     # 17 tests, needs xkbcommon and a layout
 zig build check-macos                    # type-checks the macOS sources, from Linux
-zig build test-gpu                       # Vulkan: 8 tests; Metal: 11 tests
+zig build test-gpu                       # Vulkan: 10 tests; Metal: 11 tests
 zig build gpu-demo                       # renders on the GPU, diffs against the reference
 zig build window                         # opens a window and renders into it
 ```
