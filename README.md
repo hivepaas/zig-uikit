@@ -1985,6 +1985,21 @@ toolkit sees this only as an input method rewriting text it already
 committed — which it is — so nothing in it needs to know the rule exists, but
 a test that types two spaces has to.
 
+**The line the input method logs once per key is macOS's, not the
+window's.** Every key through Simple Telex prints `ERROR:
+getApplicationProperty: called with invalid property` to stderr, and the
+first also prints `error messaging the mach port for
+IMKCFRunLoopWakeUpReliable`. It had been put down to the demo not being an
+application bundle; it is not that. The line comes from AppKit's
+`-[NSTextInputContext _valueForTIProperty:]`, called when the input method's
+process asks the application for a property over XPC. That method handles
+properties 1 to 17, and Simple Telex asks for 18 on every key, so AppKit logs
+and answers nil before it looks at the client or the bundle. The demo run from
+inside an `.app` with an `Info.plist` logs the same 15 lines, and so does an
+`NSTextView` of Apple's own, in a bundled Swift application typing `tiếng `
+the same way: 8 keys, 8 lines. Nothing a client does changes it, and nothing
+is lost by it -- the 18 is answered nil to every application.
+
 Cmd+A is not a key binding on a Mac but the Select All menu item's key
 equivalent, so the application menu gained an Edit menu with that one item.
 Cut, Copy and Paste need the pasteboard and are left out rather than added
@@ -2560,9 +2575,6 @@ clients.
   the first real test of `firstRectForCharacterRange:`.
 - Cursor shapes beyond the two the toolkit asks for, and the cursor on Linux:
   `src/cursor.zig` names the Wayland shapes, and nothing sends them yet.
-- The process is not an application bundle, and the input method logs
-  `getApplicationProperty: called with invalid property` once per key because
-  of it. Harmless, and gone once there is an `Info.plist`.
 - Intel Macs. The `objc_msgSend_stret` path for large struct returns compiles
   and has never run.
 - `tools/window_demo_macos.zig` duplicates the loop in `window_demo.zig`. They
