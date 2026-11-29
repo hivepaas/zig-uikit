@@ -7,15 +7,16 @@ A declarative GPU UI toolkit for Zig.
 > stack, a keyboard and input methods on both platforms that type into one
 > document, and an AT-SPI accessibility tree, exist and are tested. Both
 > backends draw text; accessibility is Linux-only so far.
-> There is **one** widget, a text field, and nothing else — no button, no
-> checkbox, no list. Expect the API to change without notice.
+> There are **two** widgets, a text field and a push button, and nothing
+> else — no checkbox, no list, no scroll bar. Expect the API to change
+> without notice.
 
 ```sh
-zig build test                           # 258 tests, no platform dependencies
+zig build test                           # 274 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png in software
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 28 tests, needs a font installed
-zig build test-input                     # 14 tests, needs xkbcommon and a layout
+zig build test-input                     # 15 tests, needs xkbcommon and a layout
 zig build check-macos                    # type-checks the macOS sources, from Linux
 zig build test-gpu                       # Vulkan: 8 tests; Metal: 11 tests
 zig build gpu-demo                       # renders on the GPU, diffs against the reference
@@ -1532,9 +1533,9 @@ path cannot be run on the machine the work was done on.
 
 ### What one widget is not
 
-A widget set. There is no button, no checkbox, no list, no scroll view with a
-bar you can drag — the demo's button is still a box with a label and a focus
-ring painted by hand, and its scrolling list is a clipped column.
+A widget set. There is a button now, below; there is still no checkbox, no
+list, and no scroll view with a bar you can drag — the demo's scrolling list
+is a clipped column.
 
 And one road into the field does not go through it yet. On macOS the text
 system does not say "Option and Left were pressed"; it runs the key through
@@ -1544,6 +1545,132 @@ its own goal column. `TextField.command` exists and is tested, and that path
 does not call it — so on a Mac the field's own goal column is unused. Closing
 that seam means `TextTarget` holding a field instead of a document, which is a
 change to the platform layer rather than to this one.
+
+## The second widget, and two owners of one `Paint`
+
+A text field does not own its box. The application builds the bordered,
+padded rectangle around the text and hands it over, because a toolkit that
+insists on drawing that rectangle is one you spend your time fighting. A
+button *is* its box — the fill, the rounding, the focus ring and the label
+inside are the whole widget — so `ui.Button` builds its own, and that turns
+out to be the point rather than a detail.
+
+```zig
+demo.ok_button = try ui.Button.init(
+    t,                      // the tree
+    access_tree,            // optional: a still renderer has no screen reader
+    popover,                // the parent
+    ui_shaper.shaper(),     // the same injection the field takes
+    "Đồng ý",
+    .{ .background = accent, .hovered = hover_tint, .armed = ... },
+    .{ .flex_shrink = 0 },  // the caller's layout, kept
+);
+```
+
+It replaced fourteen lines in `buildUi`, three module-level globals, a
+`paintFocus` that recomputed a `Paint` from a captured original, and an
+`access_mute` flag that existed to stop the caption registering a second
+accessibility node under the button that already named it.
+
+`tools/demo.zig` did not get shorter — it gained 33 lines net, because
+routing the window's hover highlight around the widget and saying why is more
+code than poking a colour into an element. The file that got shorter is the
+one that would have had to grow next.
+
+### What having two owners of a `Paint` actually looked like
+
+The demo's button had two. The window's generic hover highlight saved
+whatever `Paint` it found on the element under the pointer and wrote a tinted
+copy back. `paintFocus` recomputed the fill and the focus ring from a
+captured original whenever focus or the press changed. Neither knew about the
+other, and both were right in isolation.
+
+That is the sort of claim worth driving rather than reasoning about, so a
+temporary probe in `demo`'s `main` ran one press through both pieces of code
+and printed the element's paint at each step:
+
+```
+probe start            bg 4c7ef3  ring 000000 w 0
+probe hovered          bg 3d4450  ring 000000 w 0
+probe armed            bg 3a62c0  ring bfd3ff w 2
+probe released         bg 4c7ef3  ring bfd3ff w 2
+probe left (focused)   bg 4c7ef3  ring 000000 w 0
+```
+
+Line four: the press is over, the pointer has **not** moved, and the hover
+tint is gone — `paintFocus` wrote the plain fill over it, and the hover code
+only re-tints when the element under the pointer *changes*. So after one
+click the button stops lighting up until you move away and come back.
+
+Line five: the pointer leaves, hover restores the paint it saved back on line
+one, and the focus ring goes with it. The button still has the keyboard.
+Nothing repairs it, because `paintFocus` runs on a focus or a press change
+and a pointer leaving is neither.
+
+Neither of those is a mistake in either piece of code. They are what two
+owners of one value produce. The fix is not a careful ordering — it is that
+`State` is four bits in one place and `paintFor` is the only function that
+turns them into a colour:
+
+```zig
+pub fn paintFor(look: Look, st: State) Paint   // disabled > armed > hovered > resting
+```
+
+A hover highlight that wants to light this button now asks it to, and the
+window leaves the button out of its generic save-and-tint:
+
+```zig
+const tint: ui.Index = if (demo.hoverButton(&t, want)) 0 else want;
+```
+
+Both bad lines are tests in `src/button.zig` now, driven as the probe drove
+them and checked rather than printed.
+
+### The same shaper, and one place that still has none
+
+The caption arrives shaped by somebody else, through the same `Shaper` the
+field takes: the core links no font engine, and two widgets wanting the same
+four bytes of indirection is the argument for it being one type rather than
+two. The button's shaper is optional where the field's is not, because
+`tools/gpu_demo.zig` builds the whole interface with no fonts at all on a
+backend with no glyph atlas — `docs/demo-gpu-metal.png` is that picture. With
+no shaper the widget leaves its label element empty and the caller fills it,
+which is what keeps `buildUi(t, null)` a picture of a button.
+
+That matters because the Metal reference is rendered on a Mac and could not
+be regenerated here. So the fontless interface was dumped element by element
+— bounds, fill, text colour, corner radius, border width — before and after
+the change, and the two files are identical across all 168 elements.
+
+### Where it is verified, and where it is not
+
+`docs/demo.png` is **byte-identical** to the hand-painted version, from the
+same 183 elements and 742 quads. That is the evidence that the widget paints
+what the fourteen lines painted: a widget that was merely close would move a
+glyph.
+
+What is not verified is the thing the probe was about. Both bugs are in the
+resting, hovered, armed and focused paint of a button in a running window,
+and `zig build window` does not run on this machine — no frame callbacks,
+`--capture` times out, and a worktree at an older commit times out
+identically. The rule is unit-tested, the wiring compiles for both platforms
+(`zig build` and `zig build check-macos`), and the sequence that was wrong is
+checked in core. Nobody has watched the fixed button with a mouse.
+
+### What the button refuses to do
+
+It does not decide that it was pressed. Arming on the press and firing on a
+release over the same button is `focus.Press`, over the accessibility tree,
+shared with the keyboard path and with every other button a window has; a
+widget that re-implemented it would be a second answer to the question of
+what a click means.
+
+And it cannot be disabled after it is built. `State.disabled` is an `init`
+argument: the paint is right, `Tab` skips it and a screen reader is told,
+but `access.Tree` has no setter for a node's state, and adding one means
+emitting `object:state-changed:enabled` on the AT-SPI side and the matching
+notification on the macOS one. That is a change to two platform adapters,
+one of which cannot be run from here. Named rather than half-done.
 
 ## The Vulkan backend
 

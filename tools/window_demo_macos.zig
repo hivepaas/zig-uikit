@@ -50,7 +50,7 @@ const mac = @import("zig-uikit-macos");
 const demo = @import("demo.zig");
 
 const bg = ui.Color.hex(0x1E1F22);
-const hover_tint = ui.Color.hex(0x3D4450);
+const hover_tint = demo.hover_tint;
 
 /// Compares the frame the window server was actually handed against the
 /// software reference, and writes it out.
@@ -1184,7 +1184,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 const text_now = doc.text();
                 const on_field = focus.node == demo.editable_node and win.text != null and at.focus == demo.editable_node;
                 const ok = switch (i) {
-                    0 => focus.node == demo.button_node and win.text == null and at.focus == demo.button_node,
+                    0 => focus.node == demo.ok_button.?.node and win.text == null and at.focus == demo.ok_button.?.node,
                     1 => focus.activated == 1 and std.mem.eql(u8, text_now, before),
                     2 => std.mem.eql(u8, text_now, before),
                     3 => on_field,
@@ -1192,7 +1192,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     5 => focus.activated == 2 and on_field,
                     6 => focus.activated == 2,
                     7 => on_field,
-                    8 => focus.node == demo.button_node and win.text == null,
+                    8 => focus.node == demo.ok_button.?.node and win.text == null,
                     9 => on_field and std.mem.startsWith(u8, text_now[doc.focus..], "ngang"),
                     10 => on_field and focus.activated == 2 and
                         doc.focus == focus_caret[0] and doc.anchor == focus_caret[1],
@@ -1202,7 +1202,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 std.debug.print("  {s} -- {s}\n", .{ focus_steps[i], if (ok) "ok" else "WRONG" });
             }
             if (focus_at < focus_steps.len) {
-                const bb = t.bounds(demo.button_el);
+                const bb = t.bounds(demo.ok_button.?.box);
                 const button_mid: ui.Point = .{ .x = bb.x + bb.w / 2, .y = bb.y + bb.h / 2 };
                 const label = demo.labelAboveField(&t);
                 switch (focus_at) {
@@ -1405,9 +1405,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // What is on top, from the scene the user is looking at: over the
         // popover, the popover, and not the card or the field beneath it.
         const want: ui.Index = if (inside) scene.hitTest(.{ .x = px, .y = py }) orelse 0 else 0;
-        if (want != hovered) {
+        // The button's paint has one owner, which is the button. Asking it
+        // first and then leaving it out of the generic save-and-tint below is
+        // the whole fix for a highlight that stopped working after the first
+        // click and a focus ring that vanished when the pointer left; both
+        // were measured, and `src/button.zig` has the probe's output.
+        const tint: ui.Index = if (demo.hoverButton(&t, want)) 0 else want;
+        if (tint != hovered) {
             if (hovered != 0) t.setPaint(hovered, hovered_was);
-            hovered = want;
+            hovered = tint;
             if (hovered != 0) {
                 hovered_was = t.paint(hovered);
                 var p = hovered_was;

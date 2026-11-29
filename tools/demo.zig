@@ -30,6 +30,10 @@ const panel = Color.hex(0x26282C);
 const card = Color.hex(0x2F3135);
 const line = Color.hex(0x3C3F44);
 const accent = Color.hex(0x4C7EF3);
+/// The highlight a window writes over whatever is under the pointer, and the
+/// colour the button's own hovered state uses, so that the one thing with a
+/// widget behind it lights up the same as the things without.
+pub const hover_tint = Color.hex(0x3D4450);
 const dim = Color.hex(0x6E7177);
 const bright = Color.hex(0x9AA0A6);
 const row_alt = Color.hex(0x33363B);
@@ -59,11 +63,12 @@ pub var composition_text_w: f32 = 0;
 /// there is no shaper. See `label`.
 pub var editable: ?ui.TextField = null;
 
-/// The font and atlas the field shapes through, in a place that does not move:
-/// `ui.text_field.Shaper` holds a pointer to this. Module-level because the
-/// field outlives `buildUi`, and a widget whose shaper pointed at a dead
-/// stack frame is a bug this file is not going to reintroduce.
-pub var field_shaper: text.FontShaper = undefined;
+/// The font and atlas the widgets shape through, in a place that does not
+/// move: a `Shaper` holds a pointer to this. Module-level because the widgets
+/// outlive `buildUi`, and a widget whose shaper pointed at a dead stack frame
+/// is a bug this file is not going to reintroduce. One for both of them,
+/// because both set their text in the interface font.
+pub var ui_shaper: text.FontShaper = undefined;
 
 /// The clipped list, for the demo tools that scroll it without a pointer.
 pub var list_panel: Index = std.math.maxInt(Index);
@@ -81,18 +86,13 @@ pub var list_panel: Index = std.math.maxInt(Index);
 pub var access_tree: ?*ui.access.Tree = null;
 /// The typeable field's node, for the window to attach the document to.
 pub var editable_node: ui.access.NodeId = ui.access.no_node;
-/// The popover's button, its node and its paint as built, for a window that
-/// gives it focus and lets it be pressed.
-pub var button_el: Index = std.math.maxInt(Index);
-pub var button_node: ui.access.NodeId = ui.access.no_node;
-pub var button_paint: ui.Paint = .{};
+/// The popover's button, for a window that gives it focus and lets it be
+/// pressed. The widget owns its paint: see `src/button.zig` for what having
+/// two owners of it did.
+pub var ok_button: ?ui.Button = null;
 /// The popover itself, for a window that tests what is hit where it covers
 /// other things.
 pub var popover_el: Index = std.math.maxInt(Index);
-/// Set while building something whose own node already says what its label
-/// would: the button, the text field.
-var access_mute = false;
-
 fn register(t: *Tree, el: Index, info: ui.access.Info) !ui.access.NodeId {
     const at = access_tree orelse return ui.access.no_node;
     return at.add(t, el, info);
@@ -164,25 +164,39 @@ pub fn editableHit(t: *const Tree, p: ui.Point, clamp: bool) ?ui.editing.Hit {
     return null;
 }
 
-/// Paints what focus changes, for both windows: the button's ring when it has
-/// focus and its darker fill while a press on it would fire, and the field's
-/// selection grey when the field does not have focus, as an inactive
-/// selection is drawn. The caret is the window's, because it also depends on
-/// the window having the keyboard.
+/// Paints what focus changes, for both windows: the button's two focus bits,
+/// and the field's selection grey when the field does not have focus, as an
+/// inactive selection is drawn. The caret is the window's, because it also
+/// depends on the window having the keyboard.
+///
+/// Called when focus or the press changes, which is why the button's hover
+/// bit is set elsewhere and *not* reset here: this function used to recompute
+/// the whole paint, and so wiped a hover highlight that was still true.
 pub fn paintFocus(t: *Tree, focused: ui.access.NodeId, press: ui.focus.Press) void {
-    if (button_el != std.math.maxInt(Index)) {
-        var p = button_paint;
-        if (focused == button_node) {
-            p.border_color = Color.hex(0xBFD3FF);
-            p.border_width = 2;
-        }
-        if (press.armed == button_node and press.over) p.background = Color.hex(0x3A62C0);
-        t.setPaint(button_el, p);
+    if (ok_button) |*b| {
+        b.setFocus(focused, press);
+        _ = b.refresh(t);
     }
     if (editable) |*ed| ed.setSelectionColor(
         t,
         if (focused == editable_node) selection_color else Color.hex(0x464A52),
     );
+}
+
+/// Tells the button whether the pointer is on it, and says whether it was.
+///
+/// A window's generic hover highlight saves the `Paint` it finds under the
+/// pointer and writes a tint over it. On the button that is a second owner of
+/// a value the widget owns, which produced a highlight that stopped working
+/// after the first click and a focus ring that vanished when the pointer left
+/// -- both measured; see `src/button.zig`. So the window asks here first, and
+/// where the answer is yes it leaves the paint alone.
+pub fn hoverButton(t: *Tree, el: Index) bool {
+    const b = if (ok_button) |*b| b else return false;
+    const on = b.contains(t, el);
+    b.setHovered(on);
+    _ = b.refresh(t);
+    return on;
 }
 
 /// A point where the popover is painted over the field, in layout units: the
@@ -262,21 +276,29 @@ pub const Fonts = struct {
 /// Both backends draw text now, so nothing in the repository asks for that;
 /// it stays because `buildUi(t, null)` is the interface with no font
 /// dependency at all, which is a useful thing to be able to lay out.
+/// The grey bar a design tool draws where text will go, on an element that
+/// already exists. Six units a codepoint and seven tall are a stand-in for
+/// metrics, not metrics: with no font there are none to have.
+fn placeholder(t: *Tree, el: Index, s: []const u8, c: Color) !void {
+    const w = @as(f32, @floatFromInt(std.unicode.utf8CountCodepoints(s) catch s.len)) * 6;
+    try t.setStyle(el, .{
+        .width = .{ .fixed = w },
+        .height = .{ .fixed = 7 },
+        .flex_shrink = 0,
+    });
+    t.setPaint(el, .{ .background = c, .corner_radius = 3.5 });
+}
+
 fn label(t: *Tree, parent: Index, f: ?*text.Font, atlas: ?*text.Atlas, s: []const u8, c: Color) !Index {
     if (f == null or atlas == null) {
-        const w = @as(f32, @floatFromInt(std.unicode.utf8CountCodepoints(s) catch s.len)) * 6;
-        const e = try t.appendChild(parent, .{
-            .width = .{ .fixed = w },
-            .height = .{ .fixed = 7 },
-            .flex_shrink = 0,
-        });
-        t.setPaint(e, .{ .background = c, .corner_radius = 3.5 });
+        const e = try t.appendChild(parent, .{});
+        try placeholder(t, e, s, c);
         return e;
     }
     const e = try t.appendChild(parent, .{ .flex_shrink = 0 });
     t.setPaint(e, .{ .text_color = c });
     try text.setText(t, e, f.?, atlas.?, s);
-    if (!access_mute) _ = try register(t, e, .{ .role = .static_text, .name = s });
+    _ = try register(t, e, .{ .role = .static_text, .name = s });
     return e;
 }
 
@@ -321,7 +343,7 @@ fn paragraph(
     _ = try text.setWrappedText(t, e, f.?, atlas.?, s, &wbuf, .{ .width = max_width, .alignment = alignment });
     // One accessible node for the paragraph, not one per line: the lines are
     // a typesetting decision and a screen reader should not hear them.
-    if (!access_mute) _ = try register(t, e, .{ .role = .static_text, .name = s });
+    _ = try register(t, e, .{ .role = .static_text, .name = s });
     return e;
 }
 
@@ -425,6 +447,9 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
     const ui_font: ?*text.Font = if (fonts) |f| &f.ui else null;
     const strong_font: ?*text.Font = if (fonts) |f| &f.strong else null;
     const big_font: ?*text.Font = if (fonts) |f| &f.big else null;
+    // Set before anything is built, because both widgets take a `Shaper`
+    // pointing at it and the button is built before the field.
+    if (ui_font) |f| ui_shaper = .{ .font = f, .atlas = atlas.? };
     t.setPaint(t.root(), .{ .background = bg });
     // `align_items` defaults to `.start` here, where CSS defaults it to
     // `stretch`. Every container that should fill its parent across its axis
@@ -586,20 +611,29 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
             bright,
             .start,
         );
-        const ok = try t.appendChild(pop, .{
-            .height = .{ .fixed = 24 },
-            .flex_shrink = 0,
-            .padding = 6,
-            .justify = .center,
-            .align_items = .center,
-        });
-        t.setPaint(ok, .{ .background = accent, .corner_radius = 6 });
-        button_el = ok;
-        button_paint = t.paint(ok);
-        button_node = try register(t, ok, .{ .role = .button, .name = "Đồng ý", .state = .{ .focusable = true } });
-        access_mute = true;
-        _ = try label(t, ok, ui_font, atlas, "Đồng ý", Color.white);
-        access_mute = false;
+        // A widget, not a box with a label and a ring painted by hand. The
+        // look is the demo's; the rule for which state wins is the widget's.
+        // Rebuilt rather than kept on a second `buildUi`, unlike the field:
+        // a button has no document, so there is nothing in it to lose.
+        ok_button = try ui.Button.init(
+            t,
+            access_tree,
+            pop,
+            if (ui_font != null) ui_shaper.shaper() else null,
+            "Đồng ý",
+            .{
+                .background = accent,
+                .hovered = hover_tint,
+                .armed = Color.hex(0x3A62C0),
+                .ring = Color.hex(0xBFD3FF),
+                .text = Color.white,
+            },
+            .{ .flex_shrink = 0 },
+        );
+        // With no font the widget leaves its label empty, so the grey bar a
+        // design tool draws where text will go is put there by hand, which is
+        // what keeps `buildUi(t, null)` a picture of a button.
+        if (ui_font == null) try placeholder(t, ok_button.?.label, "Đồng ý", Color.white);
     }
 
     // --- content ---
@@ -739,7 +773,7 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         _ = try label(t, content, ui_font, atlas, "Gõ được thật — bàn phím, bộ gõ, và Document:", dim);
 
         const field = try textField(t, content);
-        if (ui_font) |f| {
+        if (ui_font != null) {
             // Named by the label above it, as a form would be; its value is
             // the document, which the widget owns and the window attaches.
             // Registered before the field is built so that the node names the
@@ -749,15 +783,14 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
                 .name = "Gõ được thật",
                 .state = .{ .focusable = true, .editable = true },
             });
-            field_shaper = .{ .font = f, .atlas = atlas.? };
             // Called a second time when a display change throws the whole
             // tree away: the elements are rebuilt and the document -- the
             // text somebody typed -- is kept, which is what `attach` is for.
             // Rebuilding the field instead would lose it.
             if (editable) |*e| {
-                try e.attach(t, field, field_shaper.shaper());
+                try e.attach(t, field, ui_shaper.shaper());
             } else {
-                editable = try ui.TextField.init(t.gpa, t, field, field_shaper.shaper(), editable_initial, .{
+                editable = try ui.TextField.init(t.gpa, t, field, ui_shaper.shaper(), editable_initial, .{
                     // The arrow keys have more than one line to move between,
                     // which is why the initial text is long enough to wrap.
                     .multiline = true,

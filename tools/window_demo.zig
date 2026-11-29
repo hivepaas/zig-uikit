@@ -31,7 +31,7 @@ const rfb = @import("rfb.zig");
 const demo = @import("demo.zig");
 
 const bg = ui.Color.hex(0x1E1F22);
-const hover_tint = ui.Color.hex(0x3D4450);
+const hover_tint = demo.hover_tint;
 
 /// Compares the frame the compositor was actually given against the software
 /// reference, and writes it out.
@@ -821,7 +821,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             if (focus_at > 0) {
                 const i = focus_at - 1;
                 const on_field = focus.node == demo.editable_node and win.ime_doc == doc and ax.focus == demo.editable_node;
-                const on_button = focus.node == demo.button_node and win.ime_doc == null and ax.focus == demo.button_node;
+                const on_button = focus.node == demo.ok_button.?.node and win.ime_doc == null and ax.focus == demo.ok_button.?.node;
                 const same_text = std.mem.eql(u8, s, focus_before.items);
                 const same_sel = doc.focus == focus_sel[0] and doc.anchor == focus_sel[1];
                 const nay = std.mem.indexOf(u8, s, "này").?;
@@ -849,7 +849,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 focus_before.clearRetainingCapacity();
                 try focus_before.appendSlice(gpa, s);
                 focus_sel = .{ doc.focus, doc.anchor };
-                const bb = t.bounds(demo.button_el);
+                const bb = t.bounds(demo.ok_button.?.box);
                 const button_mid: ui.Point = .{ .x = bb.x + bb.w / 2, .y = bb.y + bb.h / 2 };
                 const label = demo.labelAboveField(&t);
                 // The compositor's clock, a second a step: far enough apart
@@ -1193,9 +1193,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
             scene.hitTest(.{ .x = px, .y = py }) orelse 0
         else
             0;
-        if (want != hovered) {
+        // The button's paint has one owner, which is the button. Asking it
+        // first and then leaving it out of the generic save-and-tint below is
+        // the whole fix for a highlight that stopped working after the first
+        // click and a focus ring that vanished when the pointer left; both
+        // were measured, and `src/button.zig` has the probe's output.
+        const tint: ui.Index = if (demo.hoverButton(&t, want)) 0 else want;
+        if (tint != hovered) {
             if (hovered != 0) t.setPaint(hovered, hovered_was);
-            hovered = want;
+            hovered = tint;
             if (hovered != 0) {
                 hovered_was = t.paint(hovered);
                 var p = hovered_was;
