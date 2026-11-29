@@ -1741,13 +1741,13 @@ Getting there:
   client and a new window follow a VNC client that drove a window and
   disconnected. A plain window after a VNC session does not crash it, nor a
   VNC login without a window; the third combination does, every time.
-  `tools/vnc_focus.sh` starts a Weston of its own, runs the script against it
+  `tools/vnc_demo.sh` starts a Weston of its own, runs the script against it
   and stops it.
 
 ```
 sudo -u zukvnc env ZUK_VNC_PASSWORD_FILE=/home/zukvnc/.vncpass \
     VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
-    sh tools/vnc_focus.sh ./window_demo
+    sh tools/vnc_demo.sh ./window_demo --focus
 ```
 
 The VNC port is open on every interface for the length of the run; Weston
@@ -1761,6 +1761,69 @@ client no request that commits the preedit, so moving the caret out from under
 it would split the composition, and the honest options are to refuse or to
 disable and re-enable the input method and see what it does. Nothing here has
 an input method to try the second against.
+
+### The cursor, on Wayland
+
+A Wayland client draws its own pointer. There is no "I-beam, please": the
+client puts an image in a buffer, on a surface of its own, and hands that to
+the compositor with `wl_pointer.set_cursor` and a hot spot.
+`wp_cursor_shape_v1` names a shape instead and lets the compositor draw it,
+but Weston 14 does not have it. So the window reads the user's Xcursor theme
+with libwayland-cursor (`XCURSOR_THEME` and `XCURSOR_SIZE`, which a
+compositor sets for the clients it starts, or the "default" theme at 24
+pixels) and attaches the theme's image: `default` or `left_ptr` for the
+arrow, `text` or `xterm` for the I-beam. The demo decides with the Mac's
+rule, from the same function in `src/cursor.zig`, against the scene on
+screen, so over the popover the cursor is the popover's.
+
+**An edge, kept as a level for the next `enter`.** On a Mac other things
+change the cursor behind a view's back, which is why the Mac compares every
+frame. Here nothing can: while the pointer is over the window, the image is
+the window's. What a Wayland client has to remember is the other end. Each
+`enter` starts with no image at all — the compositor shows whatever the
+surface the pointer came from left — and `set_cursor` has to carry that
+`enter`'s serial. So the window keeps the application's answer, attaches it
+whenever the answer changes, and attaches it again on every `enter`, from
+the listener, before the application has seen the pointer arrive.
+
+`--cursor` runs through the compositor, since without a seat there is no
+pointer to have an image. The VNC client asks for the cursor pseudo-encoding,
+with which Weston sends the pointer's image to the viewer, not into the
+picture. So each step is checked three ways: what the window decided, what it
+attached, and what the compositor shows, read back over VNC:
+
+```
+sudo -u zukvnc env ZUK_VNC_PASSWORD_FILE=/home/zukvnc/.vncpass \
+    VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+    sh tools/vnc_demo.sh ./window_demo --cursor
+
+  the pointer over the field: text, "text" 24x24 hot at (11,12), highlighted; the compositor shows 24x24 hot at (11,12), 95 pixels drawn -- ok
+  the pointer off it: arrow, "default" 24x24 hot at (3,1); the compositor shows 24x24 hot at (3,1), 130 pixels drawn -- ok
+  the pointer on the popover, over the field: arrow, "default" 24x24 hot at (3,1), highlighted; the compositor shows 24x24 hot at (3,1), 130 pixels drawn -- ok
+  a drag that began in the field, off it: text, "text" 24x24 hot at (11,12); the compositor shows 24x24 hot at (11,12), 95 pixels drawn -- ok
+  the drag released: arrow, "default" 24x24 hot at (3,1); the compositor shows 24x24 hot at (3,1), 130 pixels drawn -- ok
+  back over the field: text, "text" 24x24 hot at (11,12), highlighted; the compositor shows 24x24 hot at (11,12), 95 pixels drawn -- ok
+6 steps, 0 wrong; the cursor was attached 6 times, the compositor sent 5 images, one for each shape
+```
+
+Each image the compositor sends is hashed, pixels and mask, so a step passes
+only if the compositor's image has the hot spot and size the window attached
+and is the same image as the last time that shape came round. The two shapes
+must come out as two different images. Six attachments and five images: on
+the way in the window attaches the arrow it had been asked for, then the
+I-beam a frame later, before the first check asks. With `XCURSOR_SIZE=48`
+the same run passes with 48-pixel images, hot at (22,24) and (6,2), as the
+compositor reports them too. With `XCURSOR_THEME=nope` libwayland-cursor
+falls back to the default theme and the images do not change.
+
+The script has the Mac's steps, less one: a cursor set behind the window's
+back. On Wayland nothing can do that. Three things were broken on purpose,
+and each makes the run fail:
+- A hot spot of (0,0) passed to `set_cursor` comes back from the compositor
+  as (0,0), six wrong. This is what shows the last column is the
+  compositor's and not the window's own record.
+- The cursor's surface never committed: "no cursor", every step.
+- The drag rule switched off: the drag step shows an arrow.
 
 ## A check that was not checking
 
@@ -2573,8 +2636,13 @@ clients.
   path is covered by `zig build test` and not by a live input method. Japanese
   or Chinese input would exercise it, and the candidate window would then be
   the first real test of `firstRectForCharacterRange:`.
-- Cursor shapes beyond the two the toolkit asks for, and the cursor on Linux:
-  `src/cursor.zig` names the Wayland shapes, and nothing sends them yet.
+- Cursor shapes beyond the two the toolkit asks for. On Wayland,
+  `wp_cursor_shape_v1`, which lets the compositor draw a named shape at the
+  user's size and scale: Weston 14 does not offer it, so it would be a path
+  this VM cannot run. The theme image is attached at scale 1, as the window
+  itself is. Attaching again on a second `enter` is written and not
+  exercised: kiosk-shell's window fills the output, so the pointer never
+  leaves it.
 - Intel Macs. The `objc_msgSend_stret` path for large struct returns compiles
   and has never run.
 - `tools/window_demo_macos.zig` duplicates the loop in `window_demo.zig`. They

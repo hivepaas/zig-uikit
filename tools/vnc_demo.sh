@@ -1,8 +1,9 @@
 #!/bin/sh
-# Runs `window_demo --focus --vnc` against a Weston of its own, so that the
-# script's clicks and keys go through a compositor: Weston turns VNC input
-# into `wl_pointer` and `wl_keyboard` events for whichever surface it decides
-# they belong to, exactly as it would a mouse and a keyboard.
+# Runs `window_demo --focus --vnc` or `--cursor --vnc` against a Weston of
+# its own, so that the script's clicks and keys go through a compositor:
+# Weston turns VNC input into `wl_pointer` and `wl_keyboard` events for
+# whichever surface it decides they belong to, exactly as it would a mouse
+# and a keyboard. With `--cursor` it also sends back the pointer's image.
 #
 # A fresh Weston every run. Weston 14.0.2's kiosk-shell crashes (SIGSEGV in
 # kiosk-shell.so, from a client request) when a second VNC client and a new
@@ -17,15 +18,23 @@
 #
 #   ZUK_VNC_PASSWORD_FILE=~/.vncpass \
 #   VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
-#   sh tools/vnc_focus.sh ./zig-out/bin/window_demo
+#   sh tools/vnc_demo.sh ./zig-out/bin/window_demo --focus
 #
 # The VNC port (5900, or $ZUK_VNC_PORT) is open on every interface while it
 # runs; Weston has no option to bind it to loopback.
 
 set -eu
 
-demo=${1:?usage: vnc_focus.sh path/to/window_demo}
-: "${ZUK_VNC_PASSWORD_FILE:?set ZUK_VNC_PASSWORD_FILE to a file holding this user's password}"
+demo=${1:?"usage: vnc_demo.sh path/to/window_demo --focus|--cursor"}
+mode=${2:---focus}
+case "$mode" in
+--focus | --cursor) ;;
+*)
+    echo "vnc_demo.sh: $mode is not --focus or --cursor" >&2
+    exit 2
+    ;;
+esac
+: "${ZUK_VNC_PASSWORD_FILE:?set ZUK_VNC_PASSWORD_FILE to a file holding the password of this user}"
 port=${ZUK_VNC_PORT:-5900}
 
 run=$(mktemp -d)
@@ -51,4 +60,4 @@ while [ ! -S "$run/wayland-zuk" ]; do
     sleep 0.1
 done
 
-WAYLAND_DISPLAY=wayland-zuk ZUK_VNC_PORT="$port" "$demo" --focus --vnc
+WAYLAND_DISPLAY=wayland-zuk ZUK_VNC_PORT="$port" "$demo" "$mode" --vnc

@@ -269,6 +269,39 @@ const Driver = struct {
     }
 };
 
+/// `--cursor`, through the compositor: the Mac's script, less the step that
+/// sets a cursor behind the window's back -- on Wayland nothing can, the image
+/// is the client's while it has the pointer. Each step is checked three ways:
+/// what the window decided, what it attached, and what the compositor shows,
+/// read back over VNC with the cursor pseudo-encoding.
+const CursorStep = struct {
+    what: []const u8,
+    expect: ui.Cursor,
+    /// The element that must be highlighted, or contain the one that is.
+    hover_in: ?enum { field, popover } = null,
+};
+
+const cursor_steps = [_]CursorStep{
+    .{ .what = "the pointer over the field", .expect = .text, .hover_in = .field },
+    .{ .what = "the pointer off it", .expect = .arrow },
+    // Inside the field's rectangle, and on the popover painted over it.
+    .{ .what = "the pointer on the popover, over the field", .expect = .arrow, .hover_in = .popover },
+    // Pressed in the field and dragged onto the label above it: still
+    // selecting, so still an I-beam.
+    .{ .what = "a drag that began in the field, off it", .expect = .text },
+    .{ .what = "the drag released", .expect = .arrow },
+    .{ .what = "back over the field", .expect = .text, .hover_in = .field },
+};
+
+/// Through the compositor, the pointer's position is the output's, so the
+/// window has to be where layout is: at the origin, filling it, which is
+/// what kiosk-shell does.
+fn fillsTheOutput(win: *const wl.Window, v: *const rfb.Client) !void {
+    if (v.width == win.width and v.height == win.height) return;
+    std.debug.print("the window is {d}x{d} and the output {d}x{d}: run Weston with kiosk-shell\n", .{ win.width, win.height, v.width, v.height });
+    return error.WindowDoesNotFillTheOutput;
+}
+
 fn nowNs() u64 {
     var ts: std.os.linux.timespec = undefined;
     _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
@@ -293,6 +326,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var scroll_test: u64 = 0;
     var a11y_events = false;
     var focus_test = false;
+    var cursor_test = false;
     var vnc = false;
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
@@ -311,9 +345,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (std.mem.eql(u8, a, "--a11y-events")) a11y_events = true;
         // Tab, Space and clicks, a step every few frames, each checked.
         if (std.mem.eql(u8, a, "--focus")) focus_test = true;
-        // With `--focus`: the input goes through the compositor, over VNC.
-        // Needs Weston's VNC backend and its user's password; see README.
+        // The pointer over the field and off it, and what the compositor
+        // shows for each. Through VNC only: see `cursor_steps`.
+        if (std.mem.eql(u8, a, "--cursor")) cursor_test = true;
+        // With `--focus` or `--cursor`: the input goes through the
+        // compositor, over VNC. Needs Weston's VNC backend and its user's
+        // password; see README.
         if (std.mem.eql(u8, a, "--vnc")) vnc = true;
+    }
+    if (cursor_test and !vnc) {
+        std.debug.print("--cursor needs --vnc: without a compositor's seat there is no pointer to have an image\n", .{});
+        return error.CursorNeedsVnc;
     }
 
     var win = try wl.Window.open(gpa, "zig-uikit", 900, 560);
@@ -480,6 +522,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
         const port = if (rfb.env("ZUK_VNC_PORT")) |p| try std.fmt.parseInt(u16, p, 10) else 5900;
         vnc_client = try rfb.Client.open(port, user, pass);
         @memset(&pass_buf, 0);
+        // Before the pointer moves, so that the compositor puts the pointer
+        // on a plane of its own from the first frame, rather than into the
+        // picture this client never asks for.
+        if (cursor_test) try vnc_client.?.watchCursor();
         std.debug.print("input through VNC: logged in as {s}, the compositor's output is {d}x{d}\n", .{ user, vnc_client.?.width, vnc_client.?.height });
     }
     var driver: Driver = .{ .win = win, .vnc = if (vnc_client) |*v| v else null };
@@ -490,6 +536,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var focus_before: std.ArrayList(u8) = .empty;
     defer focus_before.deinit(gpa);
     var focus_sel: [2]usize = .{ 0, 0 };
+    var cursor_at: usize = 0;
+    var cursor_wrong: u32 = 0;
+    // The image the compositor showed for each shape the first time, which
+    // every later time has to match.
+    var cursor_seen = std.EnumArray(ui.Cursor, ?u64).initFill(null);
 
     var frames: u64 = 0;
     var frames_with_layout: u64 = 0;
@@ -651,16 +702,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 // that no two steps' clicks run together.
                 const ms: u32 = @intCast(10_000 + focus_at * 1000);
                 const nay = std.mem.indexOf(u8, s, "này").?;
-                // Through the compositor, the pointer's position is the
-                // output's, so the window has to be where layout is: at the
-                // origin, filling it, which is what kiosk-shell does.
-                if (focus_at == 0 and driver.vnc != null) {
-                    const v = driver.vnc.?;
-                    if (v.width != win.width or v.height != win.height) {
-                        std.debug.print("the window is {d}x{d} and the output {d}x{d}: run Weston with kiosk-shell\n", .{ win.width, win.height, v.width, v.height });
-                        return error.WindowDoesNotFillTheOutput;
-                    }
-                }
+                if (focus_at == 0) if (driver.vnc) |v| try fillsTheOutput(win, v);
                 // Clicks of consecutive steps are far enough apart on the
                 // compositor's clock not to count as one run: the direct path
                 // stamps a second a step, and through VNC this waits.
@@ -714,6 +756,77 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     win.from_compositor.buttons, win.from_compositor.keys,
                 });
                 if (focus_wrong > 0) return error.FocusScriptDiverged;
+                break;
+            }
+        }
+
+        // `--cursor`: one step every eight frames from the twentieth, each
+        // checked when the next is due -- by then the compositor has sent the
+        // motion, the frame below has decided, and the window has attached.
+        if (cursor_test and frames >= 20 and frames % 8 == 4) {
+            const v = driver.vnc.?;
+            if (cursor_at > 0) {
+                const st = cursor_steps[cursor_at - 1];
+                const shown = try v.pollCursor();
+                const img = win.cursor_image;
+                const hover_ok = if (st.hover_in) |in| switch (in) {
+                    .field => hovered != 0 and t.isWithin(hovered, field.box),
+                    .popover => hovered != 0 and t.isWithin(hovered, demo.popover_el),
+                } else true;
+                const attached = if (win.cursor_shown) |c| c == st.expect else false;
+                // What the compositor shows is the image the window attached,
+                // and the same image each time the shape comes round again.
+                const seen = cursor_seen.getPtr(st.expect);
+                const same_image = if (shown) |sh|
+                    sh.hotspot_x == img.hotspot_x and sh.hotspot_y == img.hotspot_y and
+                        sh.width == img.width and sh.height == img.height and
+                        (seen.* == null or seen.*.? == sh.hash)
+                else
+                    false;
+                if (shown) |sh| if (seen.* == null) {
+                    seen.* = sh.hash;
+                };
+                const ok = win.cursor == st.expect and attached and hover_ok and same_image;
+                if (!ok) cursor_wrong += 1;
+                std.debug.print("  {s}: {s}, \"{s}\" {d}x{d} hot at ({d},{d}){s}; the compositor shows ", .{
+                    st.what,       @tagName(win.cursor),
+                    img.name,      img.width,
+                    img.height,    img.hotspot_x,
+                    img.hotspot_y, if (st.hover_in == null) "" else if (hover_ok) ", highlighted" else ", the wrong thing highlighted",
+                });
+                if (shown) |sh|
+                    std.debug.print("{d}x{d} hot at ({d},{d}), {d} pixels drawn", .{ sh.width, sh.height, sh.hotspot_x, sh.hotspot_y, sh.drawn })
+                else
+                    std.debug.print("no cursor", .{});
+                std.debug.print(" -- {s}\n", .{if (ok) "ok" else "WRONG"});
+            } else try fillsTheOutput(win, v);
+            if (cursor_at < cursor_steps.len) {
+                const f = t.bounds(field.box);
+                const in_field: ui.Point = .{ .x = f.x + f.w / 2, .y = f.y + f.h / 2 };
+                const label = demo.labelAboveField(&t);
+                switch (cursor_at) {
+                    0, 5 => try driver.move(in_field),
+                    1 => try driver.move(label),
+                    2 => try driver.move(demo.popoverOverField(&t) orelse return error.PopoverNoLongerCoversTheField),
+                    3 => {
+                        try driver.move(in_field);
+                        try driver.button(true, 0);
+                        try driver.move(label);
+                    },
+                    4 => try driver.button(false, 0),
+                    else => unreachable,
+                }
+                cursor_at += 1;
+            } else {
+                const arrow = cursor_seen.get(.arrow);
+                const text = cursor_seen.get(.text);
+                const two = arrow != null and text != null and arrow.? != text.?;
+                if (!two) cursor_wrong += 1;
+                std.debug.print("{d} steps, {d} wrong; the cursor was attached {d} times, the compositor sent {d} images, {s}\n", .{
+                    cursor_steps.len,                                            cursor_wrong, win.cursor_sets, v.cursors,
+                    if (two) "one for each shape" else "NOT one for each shape",
+                });
+                if (cursor_wrong > 0) return error.CursorScriptDiverged;
                 break;
             }
         }
@@ -940,6 +1053,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
         const layout = t.flush();
         const built = try scene.build(&t);
         const cpu = nowNs() - t0;
+
+        // The I-beam over the field where it is on top, and for the whole of
+        // a drag that began in it -- the Mac's rule, from the same function.
+        // After the timed region, because a change of shape is a write to
+        // the socket.
+        if (sweep == 0) {
+            const over_text = inside and want != 0 and t.isWithin(want, field.box);
+            win.setCursor(ui.cursor.forPointer(over_text, field.gesture != null));
+        }
 
         // Outside the timed region on purpose: this writes to the Wayland
         // socket, and the CPU figure is about layout and scene building.

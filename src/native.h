@@ -11,6 +11,11 @@
 // Zig emits relocations only for symbols actually referenced, and it is simpler
 // than keeping two parallel surface types in step.
 #include <wayland-client.h>
+// The pointer's image is the client's to supply, as a buffer on a surface of
+// its own, and this library reads an Xcursor theme into such buffers. Every
+// compositor accepts the result; `wp_cursor_shape_v1`, which names a shape
+// instead, is not in Weston 14.
+#include <wayland-cursor.h>
 #include "xdg-shell-client-protocol.h"
 #include "text-input-unstable-v3-client-protocol.h"
 

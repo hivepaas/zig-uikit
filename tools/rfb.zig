@@ -1,6 +1,8 @@
-//! Just enough of an RFB (VNC) client to send a compositor input: the
-//! handshake, Apple Diffie-Hellman authentication, and pointer and key
-//! events. No framebuffer: nothing here ever asks for a picture.
+//! Just enough of an RFB (VNC) client to send a compositor input and see its
+//! pointer: the handshake, Apple Diffie-Hellman authentication, pointer and
+//! key events, and the cursor pseudo-encoding. No framebuffer: the one
+//! picture asked for is a single pixel, as the price of hearing about the
+//! cursor.
 //!
 //! It exists so that a test can put input into a Wayland window the way a
 //! person does -- through the compositor, which decides which surface it
@@ -31,9 +33,12 @@ extern "c" fn close(fd: c_int) c_int;
 extern "c" fn getrandom(buf: [*]u8, n: usize, flags: c_uint) isize;
 extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+extern "c" fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const anyopaque, len: u32) c_int;
 
 const AF_INET = 2;
 const SOCK_STREAM = 1;
+const SOL_SOCKET = 1;
+const SO_RCVTIMEO = 20;
 
 const SockaddrIn = extern struct {
     family: u16 = AF_INET,
@@ -44,12 +49,16 @@ const SockaddrIn = extern struct {
 
 pub const Error = error{
     Connect,
+    /// The server closed the connection, or said nothing for five seconds.
     Closed,
     NotRfb,
     NoAppleDh,
     BadKey,
     AuthFailed,
     Random,
+    /// A server message this client does not read, which leaves the rest of
+    /// the stream unreadable.
+    Unexpected,
 };
 
 /// X keysyms for the keys a test presses.
@@ -57,6 +66,21 @@ pub const keysym = struct {
     pub const tab: u32 = 0xff09;
     pub const shift_l: u32 = 0xffe1;
     pub const escape: u32 = 0xff1b;
+};
+
+const encoding_raw: i32 = 0;
+const encoding_cursor: i32 = -239;
+
+/// A pointer image as the server sent it.
+pub const Cursor = struct {
+    hotspot_x: u16,
+    hotspot_y: u16,
+    width: u16,
+    height: u16,
+    /// Pixels the mask draws: a shape's outline, roughly, in one number.
+    drawn: u32,
+    /// Of the pixels and the mask, to tell one image from another.
+    hash: u64,
 };
 
 pub const Client = struct {
@@ -67,6 +91,13 @@ pub const Client = struct {
     mask: u8 = 0,
     x: u16 = 0,
     y: u16 = 0,
+    /// Bits per pixel of the server's pixel format, which cursor images
+    /// arrive in.
+    bpp: u8 = 32,
+    /// The cursor as the server last sent it, once `watchCursor` has asked.
+    cursor: ?Cursor = null,
+    /// Cursor images received.
+    cursors: u32 = 0,
 
     /// Connects to `127.0.0.1:port` and logs in.
     pub fn open(port: u16, user: []const u8, password: []const u8) !Client {
@@ -78,6 +109,10 @@ pub const Client = struct {
             .addr_be = std.mem.nativeToBig(u32, 0x7f000001),
         };
         if (connect(fd, &sa, @sizeOf(SockaddrIn)) != 0) return error.Connect;
+        // A server that never answers is a test that hangs; five seconds is
+        // a server that is not going to.
+        const timeout: extern struct { sec: i64, usec: i64 } = .{ .sec = 5, .usec = 0 };
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, @sizeOf(@TypeOf(timeout)));
 
         var c: Client = .{ .fd = fd };
         var version: [12]u8 = undefined;
@@ -103,6 +138,7 @@ pub const Client = struct {
         try c.recv(&init);
         c.width = std.mem.readInt(u16, init[0..2], .big);
         c.height = std.mem.readInt(u16, init[2..4], .big);
+        c.bpp = init[4];
         var name_left = std.mem.readInt(u32, init[20..24], .big);
         var skip: [64]u8 = undefined;
         while (name_left > 0) {
@@ -193,6 +229,88 @@ pub const Client = struct {
         var msg: [8]u8 = .{ 4, @intFromBool(down), 0, 0, 0, 0, 0, 0 };
         std.mem.writeInt(u32, msg[4..8], sym, .big);
         try self.send(&msg);
+    }
+
+    /// Asks the server to send the pointer's image whenever it changes,
+    /// instead of drawing it into a framebuffer: the cursor pseudo-encoding,
+    /// with raw as the one real encoding there has to be.
+    pub fn watchCursor(self: *Client) !void {
+        var msg: [12]u8 = .{ 2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0 };
+        std.mem.writeInt(i32, msg[4..8], encoding_raw, .big);
+        std.mem.writeInt(i32, msg[8..12], encoding_cursor, .big);
+        try self.send(&msg);
+    }
+
+    /// The cursor the server shows now.
+    ///
+    /// The server sends a cursor only in a framebuffer update, and only when
+    /// it changed since the last one it sent this client, so this asks for
+    /// an update of one pixel and reads it; `cursor` keeps the last image
+    /// received, which is the one showing if none came.
+    pub fn pollCursor(self: *Client) !?Cursor {
+        const req: [10]u8 = .{ 3, 0, 0, 0, 0, 0, 0, 1, 0, 1 };
+        try self.send(&req);
+        while (true) {
+            var kind: [1]u8 = undefined;
+            try self.recv(&kind);
+            switch (kind[0]) {
+                0 => {
+                    var head: [3]u8 = undefined;
+                    try self.recv(&head);
+                    const rects = std.mem.readInt(u16, head[1..3], .big);
+                    for (0..rects) |_| try self.rect();
+                    return self.cursor;
+                },
+                2 => {}, // a bell
+                3 => {
+                    var head: [7]u8 = undefined;
+                    try self.recv(&head);
+                    try self.drain(std.mem.readInt(u32, head[3..7], .big), null, null);
+                },
+                else => return error.Unexpected,
+            }
+        }
+    }
+
+    fn rect(self: *Client) !void {
+        var head: [12]u8 = undefined;
+        try self.recv(&head);
+        const x = std.mem.readInt(u16, head[0..2], .big);
+        const y = std.mem.readInt(u16, head[2..4], .big);
+        const w = std.mem.readInt(u16, head[4..6], .big);
+        const h = std.mem.readInt(u16, head[6..8], .big);
+        const enc = std.mem.readInt(i32, head[8..12], .big);
+        const pixels = @as(u32, w) * h * (self.bpp / 8);
+        switch (enc) {
+            encoding_raw => try self.drain(pixels, null, null),
+            encoding_cursor => {
+                // The hot spot travels as the rectangle's position; then the
+                // pixels, then a bit mask of which of them are drawn.
+                var hash = std.hash.Wyhash.init(0);
+                var drawn: u32 = 0;
+                try self.drain(pixels, &hash, null);
+                try self.drain((@as(u32, w) + 7) / 8 * h, &hash, &drawn);
+                self.cursor = .{ .hotspot_x = x, .hotspot_y = y, .width = w, .height = h, .drawn = drawn, .hash = hash.final() };
+                self.cursors += 1;
+            },
+            else => return error.Unexpected,
+        }
+    }
+
+    /// Reads `n` bytes and keeps nothing of them but, if asked, a hash and a
+    /// count of the bits set.
+    fn drain(self: *Client, n: u32, hash: ?*std.hash.Wyhash, bits: ?*u32) !void {
+        var buf: [4096]u8 = undefined;
+        var left = n;
+        while (left > 0) {
+            const k = @min(left, buf.len);
+            try self.recv(buf[0..k]);
+            if (hash) |hh| hh.update(buf[0..k]);
+            if (bits) |b| for (buf[0..k]) |byte| {
+                b.* += @popCount(byte);
+            };
+            left -= k;
+        }
     }
 
     /// A key pressed and let go.

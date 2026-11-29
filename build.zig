@@ -181,6 +181,7 @@ fn addLinux(
         },
     });
     wl_mod.linkSystemLibrary("wayland-client", .{});
+    wl_mod.linkSystemLibrary("wayland-cursor", .{});
     // Only this module. The keymap compiler is what turns an evdev scancode
     // into a character; the renderer never asks, so it never links it.
     wl_mod.linkSystemLibrary("xkbcommon", .{});

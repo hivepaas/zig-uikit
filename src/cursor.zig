@@ -16,6 +16,10 @@
 /// | ------- | ----------------------- | ------------------------------ | ----------- |
 /// | `arrow` | `arrowCursor`           | `default`                      | `IDC_ARROW` |
 /// | `text`  | `IBeamCursor`           | `text`                         | `IDC_IBEAM` |
+///
+/// The Wayland names are also what a freedesktop Xcursor theme calls the
+/// images, which is how the Wayland window finds them on a compositor
+/// without that protocol; older themes have `left_ptr` and `xterm` instead.
 pub const Cursor = enum {
     arrow,
     /// Over text that can be selected or edited: where a click places a caret.

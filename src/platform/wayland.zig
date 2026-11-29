@@ -26,6 +26,37 @@ pub const Error = error{
     NoKeymapSupport,
 } || Allocator.Error;
 
+/// A cursor image, as `set_cursor` described it to the compositor.
+pub const CursorImage = struct {
+    /// The theme's name for it: the first of `cursorNames` the theme has.
+    name: []const u8 = "",
+    width: u32 = 0,
+    height: u32 = 0,
+    hotspot_x: u32 = 0,
+    hotspot_y: u32 = 0,
+};
+
+pub const CursorError = enum {
+    /// The compositor offers no `wl_shm`, so there is nowhere to put an image.
+    no_shm,
+    no_surface,
+    no_theme,
+    /// The theme has none of the names for this shape.
+    not_in_theme,
+};
+
+/// The names a theme may know a shape by, most current first: the CSS name
+/// that `wp_cursor_shape_v1` and freedesktop themes use, then the X11 core
+/// font name that older themes have instead.
+pub fn cursorNames(shape: ui.Cursor) []const [*:0]const u8 {
+    return switch (shape) {
+        .arrow => &.{ "default", "left_ptr" },
+        .text => &.{ "text", "xterm" },
+    };
+}
+
+extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+
 pub const Window = struct {
     gpa: Allocator,
 
@@ -179,6 +210,33 @@ pub const Window = struct {
     /// that it did.
     from_compositor: struct { buttons: u32 = 0, keys: u32 = 0 } = .{},
 
+    // --- the cursor ---
+    //
+    // On Wayland the client draws its own pointer: an image in a buffer, on
+    // a surface of its own, handed to the compositor with `set_cursor`. The
+    // images come from the user's Xcursor theme, through libwayland-cursor,
+    // which needs shared memory to put them in.
+    shm: ?*c.struct_wl_shm = null,
+    cursor_theme: ?*c.struct_wl_cursor_theme = null,
+    cursor_surface: ?*c.struct_wl_surface = null,
+    /// The serial of the pointer's last `enter`. `set_cursor` has to carry
+    /// it: a compositor ignores a cursor from a client the pointer has left
+    /// since.
+    enter_serial: u32 = 0,
+    /// The cursor the application wants over this window. See `setCursor`.
+    cursor: ui.Cursor = .arrow,
+    /// What is attached since the pointer last entered, or null for nothing
+    /// yet: after an `enter` the pointer's image is undefined until the
+    /// client sets one.
+    cursor_shown: ?ui.Cursor = null,
+    /// Times a cursor was attached: because the application changed its
+    /// mind, or because the pointer came in.
+    cursor_sets: u32 = 0,
+    /// The image attached last, as the compositor was told it.
+    cursor_image: CursorImage = .{},
+    /// Why the last cursor could not be shown, if it could not.
+    cursor_error: ?CursorError = null,
+
     /// Scroll accumulated since the application last took it, in surface
     /// units -- the same space pointer motion is in, which is what the
     /// protocol says and what makes a touchpad's smooth scrolling come out as
@@ -248,6 +306,9 @@ pub const Window = struct {
         if (self.toplevel) |t| c.xdg_toplevel_destroy(t);
         if (self.xdg_surface) |x| c.xdg_surface_destroy(x);
         if (self.surface) |s| c.wl_surface_destroy(s);
+        if (self.cursor_surface) |s| c.wl_surface_destroy(s);
+        if (self.cursor_theme) |t| c.wl_cursor_theme_destroy(t);
+        if (self.shm) |s| c.wl_shm_destroy(s);
         if (self.pointer) |p| c.wl_pointer_destroy(p);
         if (self.keyboard) |k| c.wl_keyboard_release(k);
         if (self.text_input) |t| c.zwp_text_input_v3_destroy(t);
@@ -366,6 +427,92 @@ pub const Window = struct {
 
     /// The active keyboard layout's name, or an empty string before the keymap
     /// has arrived.
+    // ------------------------------------------------------------ the cursor
+
+    /// The cursor to show while the pointer is over this window.
+    ///
+    /// The application decides, because only it knows what is under the
+    /// pointer (`ui.cursor.forPointer` has the text-field rule), and says so
+    /// whenever its answer changes, as on a Mac. Unlike a Mac, nothing else
+    /// changes it while the pointer stays: the image is the client's for as
+    /// long as it has the pointer. What a client has to remember is the
+    /// other end -- each `enter` starts with no image at all, so the window
+    /// keeps the application's answer and attaches it again on the way in.
+    pub fn setCursor(self: *Window, shape: ui.Cursor) void {
+        self.cursor = shape;
+        self.applyCursor();
+    }
+
+    fn applyCursor(self: *Window) void {
+        const ptr = self.pointer orelse return;
+        if (!self.pointer_inside) return;
+        if (self.cursor_shown == self.cursor) return;
+        const found = self.themeCursor(self.cursor) orelse return;
+        const img = found.image;
+        const buf = c.wl_cursor_image_get_buffer(img) orelse return;
+        const surf = self.cursor_surface orelse return;
+        c.wl_pointer_set_cursor(ptr, self.enter_serial, surf, @intCast(img.*.hotspot_x), @intCast(img.*.hotspot_y));
+        c.wl_surface_attach(surf, buf, 0, 0);
+        c.wl_surface_damage_buffer(surf, 0, 0, @intCast(img.*.width), @intCast(img.*.height));
+        c.wl_surface_commit(surf);
+        _ = c.wl_display_flush(self.display);
+        self.cursor_shown = self.cursor;
+        self.cursor_sets += 1;
+        self.cursor_error = null;
+        self.cursor_image = .{
+            .name = found.name,
+            .width = img.*.width,
+            .height = img.*.height,
+            .hotspot_x = img.*.hotspot_x,
+            .hotspot_y = img.*.hotspot_y,
+        };
+    }
+
+    /// The theme's first image for a shape, loading the theme the first time.
+    ///
+    /// `XCURSOR_THEME` and `XCURSOR_SIZE` are what libXcursor reads, what
+    /// GTK falls back to without its settings and what a compositor sets for
+    /// the clients it starts; without them, the theme called "default" at
+    /// 24 pixels, which is Xcursor's own default.
+    ///
+    /// Asked every frame the answer differs from what is showing, so a theme
+    /// that could not be loaded is not tried again: the compositor's own
+    /// pointer stays up instead.
+    fn themeCursor(self: *Window, shape: ui.Cursor) ?struct { image: *c.struct_wl_cursor_image, name: []const u8 } {
+        if (self.cursor_error) |e| switch (e) {
+            .no_shm, .no_surface, .no_theme => return null,
+            .not_in_theme => {},
+        };
+        if (self.cursor_theme == null) {
+            const shm = self.shm orelse {
+                self.cursor_error = .no_shm;
+                return null;
+            };
+            self.cursor_surface = c.wl_compositor_create_surface(self.compositor) orelse {
+                self.cursor_error = .no_surface;
+                return null;
+            };
+            const size: c_int = blk: {
+                const s = getenv("XCURSOR_SIZE") orelse break :blk 24;
+                const n = std.fmt.parseInt(c_int, std.mem.span(s), 10) catch break :blk 24;
+                break :blk if (n > 0 and n <= 256) n else 24;
+            };
+            self.cursor_theme = c.wl_cursor_theme_load(getenv("XCURSOR_THEME"), size, shm) orelse {
+                self.cursor_error = .no_theme;
+                return null;
+            };
+        }
+        for (cursorNames(shape)) |name| {
+            const cur = c.wl_cursor_theme_get_cursor(self.cursor_theme, name) orelse continue;
+            if (cur.*.image_count == 0) continue;
+            // The first frame: neither shape here is animated, and one that
+            // is would be a timer this window does not have.
+            return .{ .image = cur.*.images[0], .name = std.mem.span(name) };
+        }
+        self.cursor_error = .not_in_theme;
+        return null;
+    }
+
     pub fn layoutName(self: *const Window) []const u8 {
         return self.layout_buf[0..self.layout_len];
     }
@@ -600,6 +747,8 @@ fn regGlobal(
         // reporting rather than crashing on: it means Wayland IME is
         // impossible for *any* client there, not just this one.
         self.ti_manager = @ptrCast(c.wl_registry_bind(reg, name, &c.zwp_text_input_manager_v3_interface, 1));
+    } else if (std.mem.eql(u8, s, "wl_shm")) {
+        self.shm = @ptrCast(c.wl_registry_bind(reg, name, &c.wl_shm_interface, 1));
     } else if (std.mem.eql(u8, s, "wl_seat")) {
         // Version 5: enough for scroll frames, and short of the events that
         // only exist from version 8, which this listener does not handle.
@@ -668,7 +817,7 @@ const toplevel_listener: c.struct_xdg_toplevel_listener = .{
 fn ptrEnter(
     data: ?*anyopaque,
     _: ?*c.struct_wl_pointer,
-    _: u32,
+    serial: u32,
     _: ?*c.struct_wl_surface,
     x: c.wl_fixed_t,
     y: c.wl_fixed_t,
@@ -677,11 +826,19 @@ fn ptrEnter(
     self.pointer_inside = true;
     self.pointer_x = fixedToFloat(x);
     self.pointer_y = fixedToFloat(y);
+    // The image is undefined from here until one is set, so the cursor the
+    // application last asked for goes up now, before the application has
+    // even seen the pointer arrive: the compositor shows whatever the window
+    // it came from left until then.
+    self.enter_serial = serial;
+    self.cursor_shown = null;
+    self.applyCursor();
 }
 
 fn ptrLeave(data: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, _: ?*c.struct_wl_surface) callconv(.c) void {
     const self: *Window = @ptrCast(@alignCast(data.?));
     self.pointer_inside = false;
+    self.cursor_shown = null;
     self.pointer_x = -1;
     self.pointer_y = -1;
 }
