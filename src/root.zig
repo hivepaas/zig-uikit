@@ -32,6 +32,7 @@ pub const input_client = @import("input_client.zig");
 pub const input_method = @import("input_method.zig");
 pub const access = @import("access.zig");
 pub const cursor = @import("cursor.zig");
+pub const pointer = @import("pointer.zig");
 pub const focus = @import("focus.zig");
 pub const a11y = @import("a11y.zig");
 pub const bidi = @import("bidi.zig");
@@ -68,6 +69,8 @@ pub const KeyEvent = keys.KeyEvent;
 pub const KeyQueue = keys.Queue;
 
 pub const Cursor = cursor.Cursor;
+pub const PointerEvent = pointer.Event;
+pub const PointerQueue = pointer.Queue;
 
 pub const Glyph = glyph.Glyph;
 pub const TextRun = glyph.TextRun;
@@ -101,6 +104,7 @@ test {
     _ = input_method;
     _ = access;
     _ = cursor;
+    _ = pointer;
     _ = focus;
     _ = a11y;
     _ = bidi;

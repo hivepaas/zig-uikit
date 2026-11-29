@@ -161,7 +161,19 @@ pub const Window = struct {
     pointer_x: f32 = -1,
     pointer_y: f32 = -1,
     pointer_inside: bool = false,
-    clicked: bool = false,
+
+    /// Left-button presses, drags and releases waiting to be drained, oldest
+    /// first, each at the point it happened -- not wherever the pointer is
+    /// by the time the frame reads it.
+    buttons: ui.PointerQueue = .{},
+    /// The compositor sends a press and a time and nothing else: which click
+    /// of a run it is, is counted here.
+    clicks: ui.pointer.Clicks = .{},
+    /// Whether the left button is down, so that motion is a drag. While it
+    /// is, the compositor keeps sending this surface the pointer even
+    /// outside it (an implicit grab), so a drag that leaves the window
+    /// still ends here.
+    button_down: bool = false,
 
     /// Scroll accumulated since the application last took it, in surface
     /// units -- the same space pointer motion is in, which is what the
@@ -318,6 +330,34 @@ pub const Window = struct {
             self.scroll_y = 0;
         }
         return .{ .x = self.scroll_x, .y = self.scroll_y };
+    }
+
+    /// The pointer moved to `x`, `y` in surface units: a drag, with the
+    /// button down. What `wl_pointer.motion` calls, and what a test calls to
+    /// move a pointer the compositor has not got.
+    pub fn feedMotion(self: *Window, x: f32, y: f32) void {
+        self.pointer_x = x;
+        self.pointer_y = y;
+        if (self.button_down) self.buttons.push(.{
+            .kind = .dragged,
+            .p = .{ .x = x, .y = y },
+            .clicks = self.clicks.count,
+        });
+    }
+
+    /// The left button went down or came up at the pointer, at `ms` on the
+    /// compositor's clock. What `wl_pointer.button` calls for the left
+    /// button, and a test for a press nobody made.
+    pub fn feedButton(self: *Window, ms: u32, pressed: bool) void {
+        const p: ui.Point = .{ .x = self.pointer_x, .y = self.pointer_y };
+        if (pressed) {
+            self.button_down = true;
+            const shift = if (self.xkb_state) |st| readMods(st).shift else false;
+            self.buttons.push(.{ .kind = .down, .p = p, .clicks = self.clicks.press(ms, p), .shift = shift });
+        } else if (self.button_down) {
+            self.button_down = false;
+            self.buttons.push(.{ .kind = .up, .p = p, .clicks = self.clicks.count });
+        }
     }
 
     /// The active keyboard layout's name, or an empty string before the keymap
@@ -650,20 +690,27 @@ fn ptrMotion(
     y: c.wl_fixed_t,
 ) callconv(.c) void {
     const self: *Window = @ptrCast(@alignCast(data.?));
-    self.pointer_x = fixedToFloat(x);
-    self.pointer_y = fixedToFloat(y);
+    self.feedMotion(fixedToFloat(x), fixedToFloat(y));
 }
+
+/// `BTN_LEFT` from `linux/input-event-codes.h`: the protocol sends evdev
+/// button codes, like the keyboard's scancodes.
+const btn_left = 0x110;
 
 fn ptrButton(
     data: ?*anyopaque,
     _: ?*c.struct_wl_pointer,
     _: u32,
-    _: u32,
-    _: u32,
+    time: u32,
+    button: u32,
     state: u32,
 ) callconv(.c) void {
     const self: *Window = @ptrCast(@alignCast(data.?));
-    if (state == c.WL_POINTER_BUTTON_STATE_PRESSED) self.clicked = true;
+    // The others are for a context menu and the middle-click paste, neither
+    // of which exists yet; a right-click that placed the caret would be
+    // wrong in a way that is hard to take back.
+    if (button != btn_left) return;
+    self.feedButton(time, state == c.WL_POINTER_BUTTON_STATE_PRESSED);
 }
 
 /// The wheel, or two fingers on a touchpad.
@@ -1166,6 +1213,38 @@ const KEY_LEFTALT = 56;
 const KEY_LEFT = 105;
 const KEY_HOME = 102;
 const KEY_DELETE = 111;
+
+test "a double-click arrives counted, and a drag between press and release" {
+    // Nothing here touches the display: the listeners are the only callers of
+    // these that a compositor drives, and this is everything they do.
+    var w: Window = .{ .gpa = testing.allocator, .display = undefined, .width = 100, .height = 100 };
+    w.feedMotion(10, 10);
+    // Motion with no button down is hover, not a drag.
+    try testing.expectEqual(@as(usize, 0), w.buttons.len());
+    w.feedButton(1000, true);
+    w.feedMotion(11, 10);
+    w.feedMotion(12, 10);
+    w.feedButton(1050, false);
+    w.feedButton(1200, true);
+    w.feedButton(1250, false);
+    // A release with nothing pressed -- the press went to another surface.
+    w.feedButton(1300, false);
+
+    const down = w.buttons.pop().?;
+    try testing.expectEqual(ui.pointer.Kind.down, down.kind);
+    try testing.expectEqual(@as(u32, 1), down.clicks);
+    try testing.expectEqual(@as(f32, 10), down.p.x);
+    const drag = w.buttons.pop().?;
+    try testing.expectEqual(ui.pointer.Kind.dragged, drag.kind);
+    try testing.expectEqual(@as(f32, 12), drag.p.x);
+    try testing.expectEqual(ui.pointer.Kind.up, w.buttons.pop().?.kind);
+    const second = w.buttons.pop().?;
+    try testing.expectEqual(ui.pointer.Kind.down, second.kind);
+    // Two pixels from the first press and 200 ms after it.
+    try testing.expectEqual(@as(u32, 2), second.clicks);
+    try testing.expectEqual(ui.pointer.Kind.up, w.buttons.pop().?.kind);
+    try testing.expectEqual(@as(?ui.PointerEvent, null), w.buttons.pop());
+}
 
 test "a letter key produces text and a base character" {
     var km = try Keymap.open();

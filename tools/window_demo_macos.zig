@@ -197,24 +197,8 @@ const Focus = struct {
         self.paint();
     }
 
-    /// The button's ring when it has focus and its darker fill while the
-    /// pointer holds it; the field's selection grey when it does not have
-    /// focus, as a Mac draws an inactive selection. The caret is the main
-    /// loop's, because it also depends on the window being key.
     fn paint(self: *Focus) void {
-        if (demo.button_el != std.math.maxInt(ui.Index)) {
-            var p = demo.button_paint;
-            if (self.node == demo.button_node) {
-                p.border_color = ui.Color.hex(0xBFD3FF);
-                p.border_width = 2;
-            }
-            if (self.press.armed == demo.button_node and self.press.over) p.background = ui.Color.hex(0x3A62C0);
-            self.t.setPaint(demo.button_el, p);
-        }
-        if (demo.editable) |*ed| ed.setSelectionColor(
-            self.t,
-            if (self.node == demo.editable_node) demo.selection_color else ui.Color.hex(0x464A52),
-        );
+        demo.paintFocus(self.t, self.node, self.press);
     }
 
     fn activate(self: *Focus, n: ui.access.NodeId) void {
@@ -564,25 +548,6 @@ const focus_steps = [_][]const u8{
     "a click on the popover where it covers the field leaves the caret alone",
 };
 
-/// A point where the popover is painted over the field, in layout units: the
-/// middle of where the two overlap. The demo puts the popover there on
-/// purpose; null if a change to it no longer does, which fails the step that
-/// needs it rather than testing nothing.
-fn popoverOverField(t: *const ui.Tree) ?ui.Point {
-    const r = t.bounds(demo.popover_el).intersect(t.bounds(demo.editable.?.box));
-    if (r.w < 8 or r.h < 8) return null;
-    return .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 };
-}
-
-/// A point on the label above the field, clear of the popover: content that
-/// is not text and not a control, for the steps that click or point off the
-/// field. Clear of the popover because over it the step would be testing the
-/// popover instead.
-fn labelAboveField(t: *const ui.Tree) ui.Point {
-    const pop = t.bounds(demo.popover_el);
-    return .{ .x = pop.x + pop.w + 40, .y = t.bounds(demo.editable.?.box).y - 40 };
-}
-
 const kVK_Tab = 48;
 
 /// One check of `--scroll`: a scroll event and where the list must be
@@ -645,10 +610,10 @@ fn layoutToGlobal(win: *mac.Window, p: ui.Point) CGPoint {
 fn cursorScript(win: *mac.Window, t: *const ui.Tree) ![7]CursorStep {
     const box = demo.editable.?.box;
     const f = t.bounds(box);
-    const on_popover = popoverOverField(t) orelse return error.PopoverNoLongerCoversTheField;
+    const on_popover = demo.popoverOverField(t) orelse return error.PopoverNoLongerCoversTheField;
     const in_field: ui.Point = .{ .x = f.x + f.w / 2, .y = f.y + f.h / 2 };
     // Above the field, on the label that names it: content, not text.
-    const off_field = labelAboveField(t);
+    const off_field = demo.labelAboveField(t);
     return .{
         .{ .what = "the pointer over the field", .warp = layoutToGlobal(win, in_field), .expect = .text, .hover_in = box },
         .{ .what = "the pointer off it", .warp = layoutToGlobal(win, off_field), .expect = .arrow },
@@ -782,7 +747,7 @@ fn clickScript(arena: std.mem.Allocator, t: *const ui.Tree, s: []const u8) ![]Cl
         .{ .p = q.in(nay, 0.5), .kind = .down, .clicks = 3 },
         .{ .p = q.in(nay, 0.5), .kind = .up, .clicks = 3 },
     }), .selected = s });
-    const outside = labelAboveField(t);
+    const outside = demo.labelAboveField(t);
     try steps.append(arena, .{ .what = "a click outside the field changes nothing", .events = try arena.dupe(MouseEv, &.{
         .{ .p = outside, .kind = .down },
         .{ .p = outside, .kind = .up },
@@ -1239,7 +1204,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             if (focus_at < focus_steps.len) {
                 const bb = t.bounds(demo.button_el);
                 const button_mid: ui.Point = .{ .x = bb.x + bb.w / 2, .y = bb.y + bb.h / 2 };
-                const label = labelAboveField(&t);
+                const label = demo.labelAboveField(&t);
                 switch (focus_at) {
                     0 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
                     1 => {
@@ -1286,7 +1251,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     // caret nor starts a selection.
                     10 => {
                         focus_caret = .{ doc.focus, doc.anchor };
-                        const p = popoverOverField(&t) orelse return error.PopoverNoLongerCoversTheField;
+                        const p = demo.popoverOverField(&t) orelse return error.PopoverNoLongerCoversTheField;
                         win.sendMouse(p, .down, 1, false);
                         win.sendMouse(p, .up, 1, false);
                     },

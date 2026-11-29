@@ -1646,6 +1646,71 @@ when it copies the frame out.
 
 ![the frame the compositor was handed](docs/demo-window.png)
 
+### Focus and the pointer
+
+The Wayland window had no pointer beyond hover: `wl_pointer.button` set a flag
+nobody read, the keyboard went to the field whatever was clicked, and a click
+in the field did not place the caret. It now does what the Mac window does,
+with GTK's rules instead of AppKit's — `ui.focus`'s default options: Tab stops
+at the button, Space presses it, and a click on it focuses it as well as
+pressing it, so a letter typed after clicking "Đồng ý" goes nowhere, as in a
+GTK dialog. Focus on the button lets the input method go
+(`focusTextInput(null)`, which disables `zwp_text_input_v3`), and Shift+Tab
+gives it back. Presses are hit against the scene, so the popover covering the
+field is the popover's here too.
+
+The platform half is a queue. `wl_pointer.button` and `motion` become
+`ui.PointerEvent`s — press, drag, release, each at the point it happened —
+because a press and its release can arrive in one frame and a flag read once a
+frame misses the click. A run of drags is merged into its newest, since a drag
+is a position. The event type is in core (`src/pointer.zig`) and the Mac's is
+now the same type.
+
+And the count: AppKit says which click of a run a press is, and Wayland sends
+a press and a millisecond timestamp and leaves the counting to the client.
+`ui.pointer.Clicks` counts with GTK's defaults, 400 ms and 5 units, and
+subtracts the compositor's 32-bit clock wrapping, so a double-click across its
+wrap every 49 days is still one.
+
+`./zig-out/bin/window_demo --focus` feeds each step through `feedMotion`,
+`feedButton` and the key queue — the functions the listeners call:
+
+```
+  Tab moves focus to the button, and the input method lets go of the field -- ok
+  Space presses it, and types no space -- ok
+  a letter with the button focused types nothing -- ok
+  Shift-Tab goes back to the field, and the input method has it again -- ok
+  a letter types into it again -- ok
+  a click on the button presses it and focuses it, as GTK does -- ok
+  a press on the button let go off it presses nothing -- ok
+  a click on a label leaves focus where it was -- ok
+  a click in the field focuses it and places the caret, in one click -- ok
+  a click on the popover where it covers the field leaves the caret alone -- ok
+  two clicks 100 ms apart select a word: counted here, not by the compositor -- ok
+  a click 600 ms later is one click again -- ok
+  a drag onto the next line selects across the break -- ok
+13 steps, 0 wrong; 2 button presses, 0 pointer events dropped
+```
+
+Every rule was switched off and the script run again, and each time the step
+that names it failed: the input method left attached (four steps, every one
+that checks the button has focus), keys reaching the field with the button
+focused, presses not asking whether the field is on top, and a double-click
+interval of 0 or of 1000 ms — those two also fail `Clicks`' own tests.
+
+**What this does not test is the compositor.** A headless Weston has no seat,
+so nothing it could deliver; the steps start at the functions its events would
+reach. Weston's test plugin, which can inject input, is not in the Ubuntu
+package, and its VNC backend could but wants TLS and PAM first. And there is
+no input method on that compositor, so "lets go of the field" is checked as
+the window's own state rather than as an input method seeing it.
+
+A click during a composition is refused, as a key is: text-input-v3 gives a
+client no request that commits the preedit, so moving the caret out from under
+it would split the composition, and the honest options are to refuse or to
+disable and re-enable the input method and see what it does. Nothing here has
+an input method to try the second against.
+
 ## A check that was not checking
 
 Commits from the Linux machine kept saying "every Zig source compiles; only
@@ -2442,8 +2507,6 @@ clients.
   path is covered by `zig build test` and not by a live input method. Japanese
   or Chinese input would exercise it, and the candidate window would then be
   the first real test of `firstRectForCharacterRange:`.
-- Focus on Linux. `src/focus.zig` is in core and the Wayland window does not
-  use it yet; its keyboard goes to the field whatever is clicked.
 - Cursor shapes beyond the two the toolkit asks for, and the cursor on Linux:
   `src/cursor.zig` names the Wayland shapes, and nothing sends them yet.
 - The process is not an application bundle, and the input method logs

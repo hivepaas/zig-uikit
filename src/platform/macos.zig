@@ -647,15 +647,9 @@ pub const Window = struct {
         CGEventPost(0, ev); // kCGHIDEventTap
     }
 
-    pub const MouseKind = enum { down, dragged, up };
-
-    /// A left-button event in the content, in layout units.
-    pub const PointerEvent = struct {
-        kind: MouseKind,
-        p: ui.Point,
-        clicks: u32 = 1,
-        shift: bool = false,
-    };
+    /// The core's, which Wayland hands over too; AppKit counts the clicks.
+    pub const MouseKind = ui.pointer.Kind;
+    pub const PointerEvent = ui.PointerEvent;
 
     pub const PointerHook = struct {
         ctx: ?*anyopaque,

@@ -144,6 +144,46 @@ pub fn editableHit(t: *const Tree, p: ui.Point, clamp: bool) ?ui.editing.Hit {
     return null;
 }
 
+/// Paints what focus changes, for both windows: the button's ring when it has
+/// focus and its darker fill while a press on it would fire, and the field's
+/// selection grey when the field does not have focus, as an inactive
+/// selection is drawn. The caret is the window's, because it also depends on
+/// the window having the keyboard.
+pub fn paintFocus(t: *Tree, focused: ui.access.NodeId, press: ui.focus.Press) void {
+    if (button_el != std.math.maxInt(Index)) {
+        var p = button_paint;
+        if (focused == button_node) {
+            p.border_color = Color.hex(0xBFD3FF);
+            p.border_width = 2;
+        }
+        if (press.armed == button_node and press.over) p.background = Color.hex(0x3A62C0);
+        t.setPaint(button_el, p);
+    }
+    if (editable) |*ed| ed.setSelectionColor(
+        t,
+        if (focused == editable_node) selection_color else Color.hex(0x464A52),
+    );
+}
+
+/// A point where the popover is painted over the field, in layout units: the
+/// middle of where the two overlap. The popover is there on purpose; null if
+/// a change to it no longer puts it there, which fails the test step that
+/// needs it rather than testing nothing.
+pub fn popoverOverField(t: *const Tree) ?ui.Point {
+    const r = t.bounds(popover_el).intersect(t.bounds(editable.?.box));
+    if (r.w < 8 or r.h < 8) return null;
+    return .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 };
+}
+
+/// A point on the label above the field, clear of the popover: content that
+/// is not text and not a control, for the test steps that click or point off
+/// the field. Clear of the popover because over it the step would be testing
+/// the popover instead.
+pub fn labelAboveField(t: *const Tree) ui.Point {
+    const pop = t.bounds(popover_el);
+    return .{ .x = pop.x + pop.w + 40, .y = t.bounds(editable.?.box).y - 40 };
+}
+
 /// More rows than the panel can show, so the clip and the culling both have
 /// something to do.
 const row_total = 20;

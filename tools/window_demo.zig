@@ -155,6 +155,84 @@ const ime_script = [_]ui.input_method.Change{
     .{ .commit = "Việt", .preedit = "" },
 };
 
+/// What has keyboard focus -- the field or the button -- and the button the
+/// pointer is pressing. The rules are `ui.focus`'s, with its default options,
+/// which are GTK's: Tab stops at buttons, and a click focuses what it
+/// presses. This is the demo carrying them out: the input method attached or
+/// let go, the accessibility tree and the bus told, the ring painted.
+const Focus = struct {
+    win: *wl.Window,
+    t: *ui.Tree,
+    at: *ui.access.Tree,
+    doc: *ui.Document,
+    bridge: ?*atspi.Bridge,
+    node: ui.access.NodeId,
+    press: ui.focus.Press = .{},
+    /// Button activations, by the pointer or by Space.
+    activated: u32 = 0,
+
+    const options: ui.focus.Options = .{};
+
+    fn set(self: *Focus, n: ui.access.NodeId) void {
+        if (n == self.node) return;
+        self.node = n;
+        self.at.setFocus(n);
+        // The input method goes with the field. With the button focused there
+        // is no text for it to compose into, and an input method left enabled
+        // keeps composing from the keys it is sent -- the Mac version of this
+        // found Telex holding state from keys meant for a button and later
+        // eating a click. Disabled, so the compositor stops routing keys
+        // through it at all.
+        self.win.focusTextInput(if (n == demo.editable_node) self.doc else null);
+        if (self.bridge) |b| b.focusChanged(n);
+        self.paint();
+    }
+
+    fn paint(self: *Focus) void {
+        demo.paintFocus(self.t, self.node, self.press);
+    }
+
+    fn activate(self: *Focus, n: ui.access.NodeId) void {
+        self.activated += 1;
+        std.debug.print("pressed: \"{s}\"\n", .{if (self.at.get(n)) |node| node.name else "?"});
+    }
+};
+
+/// `--focus`, in order: the Mac's script with GTK's rules, plus the click
+/// counting Wayland leaves to the client. Each step's events go in through
+/// `feedMotion`, `feedButton` and the key queue -- the functions the
+/// listeners call -- so everything is exercised except the compositor
+/// delivering them, which a headless Weston with no seat cannot do.
+const focus_steps = [_][]const u8{
+    "Tab moves focus to the button, and the input method lets go of the field",
+    "Space presses it, and types no space",
+    "a letter with the button focused types nothing",
+    "Shift-Tab goes back to the field, and the input method has it again",
+    "a letter types into it again",
+    "a click on the button presses it and focuses it, as GTK does",
+    "a press on the button let go off it presses nothing",
+    "a click on a label leaves focus where it was",
+    "a click in the field focuses it and places the caret, in one click",
+    "a click on the popover where it covers the field leaves the caret alone",
+    "two clicks 100 ms apart select a word: counted here, not by the compositor",
+    "a click 600 ms later is one click again",
+    "a drag onto the next line selects across the break",
+};
+
+/// A point inside the character at byte `b` of the field, `frac` of the way
+/// across it.
+fn charPoint(t: *const ui.Tree, s: []const u8, b: usize, frac: f32) ui.Point {
+    const n = std.unicode.utf8ByteSequenceLength(s[b]) catch 1;
+    const r = demo.editableRangeRect(t, .{ .start = b, .end = b + n });
+    return .{ .x = r.x + r.w * frac, .y = r.y + r.h / 2 };
+}
+
+fn click(win: *wl.Window, p: ui.Point, ms: u32) void {
+    win.feedMotion(p.x, p.y);
+    win.feedButton(ms, true);
+    win.feedButton(ms + 40, false);
+}
+
 fn nowNs() u64 {
     var ts: std.os.linux.timespec = undefined;
     _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
@@ -178,6 +256,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var type_test = false;
     var scroll_test: u64 = 0;
     var a11y_events = false;
+    var focus_test = false;
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
     while (args.next()) |a| {
@@ -193,6 +272,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // Emits accessibility signals even with nothing listening, so they can
         // be captured with `dbus-monitor` on a machine with no screen reader.
         if (std.mem.eql(u8, a, "--a11y-events")) a11y_events = true;
+        // Tab, Space and clicks, a step every few frames, each checked.
+        if (std.mem.eql(u8, a, "--focus")) focus_test = true;
     }
 
     var win = try wl.Window.open(gpa, "zig-uikit", 900, 560);
@@ -339,6 +420,22 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var hovered: ui.Index = 0;
     var hovered_was: ui.Paint = .{};
 
+    var focus: Focus = .{
+        .win = win,
+        .t = &t,
+        .at = &ax,
+        .doc = doc,
+        .bridge = bridge,
+        .node = if (demo.editable_node != ui.access.no_node) demo.editable_node else ui.access.no_node,
+    };
+    var focus_at: usize = 0;
+    var focus_wrong: u32 = 0;
+    // The text before a step that must not change it, and the selection
+    // before one that must not move it.
+    var focus_before: std.ArrayList(u8) = .empty;
+    defer focus_before.deinit(gpa);
+    var focus_sel: [2]usize = .{ 0, 0 };
+
     var frames: u64 = 0;
     var frames_with_layout: u64 = 0;
     var frames_with_scene: u64 = 0;
@@ -457,10 +554,158 @@ pub fn main(init: std.process.Init.Minimal) !void {
             }
         }
 
+        // `--focus`: one step every eight frames from the twentieth, each
+        // checked when the next is due.
+        if (focus_test and frames >= 20 and frames % 8 == 4) {
+            const s = doc.text();
+            if (focus_at > 0) {
+                const i = focus_at - 1;
+                const on_field = focus.node == demo.editable_node and win.ime_doc == doc and ax.focus == demo.editable_node;
+                const on_button = focus.node == demo.button_node and win.ime_doc == null and ax.focus == demo.button_node;
+                const same_text = std.mem.eql(u8, s, focus_before.items);
+                const same_sel = doc.focus == focus_sel[0] and doc.anchor == focus_sel[1];
+                const nay = std.mem.indexOf(u8, s, "này").?;
+                const sel = doc.selection();
+                const ok = switch (i) {
+                    0 => on_button,
+                    1 => focus.activated == 1 and same_text,
+                    2 => same_text,
+                    3 => on_field,
+                    4 => on_field and s.len == focus_before.items.len + 1 and doc.focus > 0 and s[doc.focus - 1] == 'x',
+                    5 => focus.activated == 2 and on_button,
+                    6 => focus.activated == 2 and on_button,
+                    7 => on_button,
+                    8 => on_field and std.mem.startsWith(u8, s[doc.focus..], "ngang"),
+                    9 => on_field and same_sel,
+                    10 => on_field and std.mem.eql(u8, s[sel.start..sel.end], "này"),
+                    11 => on_field and sel.start == sel.end and sel.start >= nay and sel.start <= nay + "này".len,
+                    12 => on_field and sel.start == nay and sel.end == std.mem.indexOf(u8, s, "dòng.").?,
+                    else => unreachable,
+                };
+                if (!ok) focus_wrong += 1;
+                std.debug.print("  {s} -- {s}\n", .{ focus_steps[i], if (ok) "ok" else "WRONG" });
+            }
+            if (focus_at < focus_steps.len) {
+                focus_before.clearRetainingCapacity();
+                try focus_before.appendSlice(gpa, s);
+                focus_sel = .{ doc.focus, doc.anchor };
+                const bb = t.bounds(demo.button_el);
+                const button_mid: ui.Point = .{ .x = bb.x + bb.w / 2, .y = bb.y + bb.h / 2 };
+                const label = demo.labelAboveField(&t);
+                // The compositor's clock, a second a step: far enough apart
+                // that no two steps' clicks run together.
+                const ms: u32 = @intCast(10_000 + focus_at * 1000);
+                const nay = std.mem.indexOf(u8, s, "này").?;
+                switch (focus_at) {
+                    0 => win.keys.push(ui.KeyEvent.named(.tab)),
+                    1 => win.keys.push(ui.KeyEvent.typed(" ")),
+                    2 => win.keys.push(ui.KeyEvent.typed("x")),
+                    3 => win.keys.push(ui.KeyEvent.named(.tab).withMods(.{ .shift = true })),
+                    4 => win.keys.push(ui.KeyEvent.typed("x")),
+                    5 => click(win, button_mid, ms),
+                    6 => {
+                        win.feedMotion(button_mid.x, button_mid.y);
+                        win.feedButton(ms, true);
+                        win.feedMotion(label.x, label.y);
+                        win.feedButton(ms + 40, false);
+                    },
+                    7 => click(win, label, ms),
+                    // A word the popover does not cover; the next step is
+                    // the part it does.
+                    8 => click(win, charPoint(&t, s, std.mem.indexOf(u8, s, "ngang").?, 0.1), ms),
+                    9 => click(win, demo.popoverOverField(&t) orelse return error.PopoverNoLongerCoversTheField, ms),
+                    10 => {
+                        const p = charPoint(&t, s, nay + 1, 0.5);
+                        click(win, p, ms);
+                        click(win, p, ms + 100);
+                    },
+                    // 600 ms after the last press of the previous step, at
+                    // the same place.
+                    11 => click(win, charPoint(&t, s, nay + 1, 0.5), ms - 1000 + 100 + 600),
+                    12 => {
+                        const from = charPoint(&t, s, nay, 0.25);
+                        const to = charPoint(&t, s, std.mem.indexOf(u8, s, "dòng.").?, 0.25);
+                        win.feedMotion(from.x, from.y);
+                        win.feedButton(ms, true);
+                        win.feedMotion((from.x + to.x) / 2, to.y);
+                        win.feedMotion(to.x, to.y);
+                        win.feedButton(ms + 300, false);
+                    },
+                    else => unreachable,
+                }
+                focus_at += 1;
+            } else {
+                std.debug.print("{d} steps, {d} wrong; {d} button presses, {d} pointer events dropped\n", .{ focus_steps.len, focus_wrong, focus.activated, win.buttons.dropped });
+                if (focus_wrong > 0) return error.FocusScriptDiverged;
+                break;
+            }
+        }
+
+        // --- the pointer: focus first, then the field ---
+        //
+        // Hit against the scene on screen, so a press on the popover is the
+        // popover's and not the field's under it. Drained before the keys,
+        // which loses their order within a frame: a click and a key in the
+        // same eight milliseconds happen click first. A person cannot do both
+        // that fast; the script gives each its own step.
+        while (win.buttons.pop()) |ev| {
+            const el = scene.hitTest(ev.p) orelse t.root();
+            const node = ui.focus.nodeAt(&ax, &t, el);
+            switch (ev.kind) {
+                .down => {
+                    if (ui.focus.onPress(&ax, node, Focus.options)) |n| focus.set(n);
+                    _ = focus.press.down(&ax, node);
+                },
+                .dragged => focus.press.moved(&ax, node),
+                .up => if (focus.press.up(&ax, node)) |b| focus.activate(b),
+            }
+            focus.paint();
+            // The field's half. A press starts a gesture only on the field's
+            // own text, on top, with the field focused -- which the press
+            // above has just made it if it was going to be; a drag and the
+            // release go wherever the gesture went.
+            const in_field = focus.node == demo.editable_node and t.isWithin(el, field.box);
+            const r = switch (ev.kind) {
+                .down => if (in_field) field.press(&t, ev.p, ev.clicks, ev.shift) else ui.editing.Result{},
+                .dragged => field.drag(&t, ev.p),
+                .up => blk: {
+                    field.release();
+                    break :blk ui.editing.Result{};
+                },
+            } catch |e| switch (e) {
+                // A click during a composition. text-input-v3 gives the client
+                // no way to commit the preedit itself, so the click is refused
+                // rather than moving the caret out from under it.
+                error.Locked => {
+                    std.debug.print("click refused: a composition is in progress\n", .{});
+                    continue;
+                },
+                else => return e,
+            };
+            if (r.edited or r.moved) {
+                app_changed = true;
+                if (bridge) |b| b.caretMoved(demo.editable_node);
+            }
+        }
+
         while (win.keys.pop()) |ev| {
             if (ev.key == .escape) {
                 win.closed = true;
                 break;
+            }
+            if (ev.key == .tab and !ev.mods.anyAccel()) {
+                if (ui.focus.next(&ax, focus.node, ev.mods.shift, Focus.options)) |n| focus.set(n);
+                continue;
+            }
+            if (ui.focus.activates(&ax, focus.node, ev)) {
+                focus.activate(focus.node);
+                continue;
+            }
+            // Nothing else has keys to take: with the button focused, a
+            // letter types nothing.
+            if (focus.node != demo.editable_node) {
+                unhandled += 1;
+                continue;
             }
             // The field keeps its own goal column, so a run of Up and Down
             // aims at the x the caret had before the first of them without
@@ -559,7 +804,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // A window without keyboard focus draws no caret. A paint change, so
         // it costs no layout -- which is the whole point of `Paint` being
         // separate from `Style`, demonstrated on the smallest possible case.
-        field.setCaretVisible(&t, win.focused);
+        field.setCaretVisible(&t, win.focused and focus.node == demo.editable_node);
 
         // --- the wheel ---
         //
