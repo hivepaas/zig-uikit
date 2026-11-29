@@ -72,6 +72,7 @@ pub fn main() !void {
     // The document, the scratch and the line buffers are the field's own, so
     // there is nothing here but the call.
     defer if (demo.editable) |*e| e.deinit();
+    try demo.selectForPicture();
     try demo.refreshEditable(&t);
     _ = t.flush();
 

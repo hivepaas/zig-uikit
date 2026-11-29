@@ -131,16 +131,14 @@ pub const Options = struct {
     /// does not know which direction the text it was handed runs in.
     alignment: text_layout.Align = .start,
     colors: Colors = .{},
-    /// How many selection rectangles the field can draw at once.
+    /// How many selection rectangles the field starts with.
     ///
     /// A selection is one rectangle per direction stretch per line, so eight
-    /// covers a few lines of mostly one direction. It is fixed at `init` and
-    /// cannot grow, because the tree is append-only and paint order is
-    /// creation order: a rectangle created later would land after the label
-    /// and paint *over* the text instead of behind it. That is a limitation
-    /// of the tree and not of the field, and until the tree can insert, a
-    /// field whose text is a thicket of direction changes wants a bigger
-    /// number here. `rects_needed` says when one was wanted.
+    /// covers a few lines of mostly one direction. It is not a cap: the field
+    /// makes more when a selection needs more, with `Tree.insertBefore` so
+    /// they land *behind* the label rather than over it. This number is only
+    /// how many it has before any of that happens, so a field that routinely
+    /// needs more can avoid the first few inserts by saying so.
     selection_rects: usize = 8,
 };
 
@@ -203,12 +201,20 @@ pub const Field = struct {
     /// Only ever raised, never lowered, by `want`: two keystrokes in one frame
     /// where the first edits and the second only moves still need a reshape.
     need: Need = .shape,
-    /// How many selection rectangles the last `refresh` needed, which may be
-    /// more than `rects.len`. Checked rather than assumed: a highlight
-    /// quietly missing a piece tells the reader the text under it will
-    /// survive the next keystroke, which is worse than no highlight at all.
+    /// How many selection rectangles the last placement needed.
+    ///
+    /// Equal to how many were drawn, because the pool grows to meet it. It
+    /// stays public because it is the number that says whether growing
+    /// happened, and because a highlight quietly missing a piece -- which is
+    /// what this used to be able to report -- tells the reader the text under
+    /// it will survive the next keystroke.
     rects_needed: usize = 0,
     caret_visible: bool = true,
+    /// The colour the selection rectangles are painted, which is not always
+    /// `opts.colors.selection`: a Mac draws an unfocused selection duller.
+    /// Kept so that a rectangle the pool grows comes out the colour the
+    /// others currently are, rather than the colour they started as.
+    sel_color: Color,
 
     /// Creates the field's elements inside `box` and puts `initial` in its
     /// document. See `attach`, which does the element half and is also what a
@@ -239,6 +245,7 @@ pub const Field = struct {
             .rect_buf = rect_buf,
             .shaped_len = initial.len,
             .run_h = 0,
+            .sel_color = opts.colors.selection,
         };
         errdefer self.doc.deinit();
         if (initial.len > 0) _ = try self.doc.insert(.application, initial);
@@ -265,7 +272,7 @@ pub const Field = struct {
 
         // Created in paint order: the selection rectangles, then the
         // underline, then the caret, then the text over all of them.
-        for (self.rects) |*el| el.* = try overlay(t, box, 0, self.run_h, self.opts.colors.selection);
+        for (self.rects) |*el| el.* = try overlay(t, box, 0, self.run_h, self.sel_color);
         self.underline = try overlay(t, box, 0, 1, self.opts.colors.composition);
         self.caret_el = try overlay(t, box, 1, self.run_h, self.opts.colors.caret);
         self.label = try t.appendChild(box, .{ .flex_shrink = 0 });
@@ -469,6 +476,7 @@ pub const Field = struct {
     /// Repaints the selection, for a platform that draws an unfocused
     /// selection in a duller colour -- which a Mac does.
     pub fn setSelectionColor(self: *Field, t: *Tree, c: Color) void {
+        self.sel_color = c;
         for (self.rects) |el| {
             var p = t.paint(el);
             p.background = c;
@@ -566,10 +574,20 @@ pub const Field = struct {
         self.rects_needed = 0;
         if (self.doc.preedit.items.len == 0) {
             const sel = self.doc.selection();
-            const n = w.rangeRects(sel.start, sel.end, self.shaped_len, .{
+            const opts: text_layout.Wrapped.RectOptions = .{
                 .fill_to = self.wrapWidth(t),
                 .pitch = w.run.line_height,
-            }, self.rect_buf);
+            };
+            var n = w.rangeRects(sel.start, sel.end, self.shaped_len, opts, self.rect_buf);
+            // Asked once to find out how many there are, grown if that is
+            // more than there is room for, and asked again to get the ones
+            // that did not fit the first time. Twice rather than once because
+            // `rangeRects` reports the count even when it cannot write them
+            // all, which is what makes growing possible without a guess.
+            if (n > self.rects.len) {
+                try self.growRects(t, n);
+                n = w.rangeRects(sel.start, sel.end, self.shaped_len, opts, self.rect_buf);
+            }
             self.rects_needed = n;
             for (self.rect_buf[0..@min(n, self.rect_buf.len)], 0..) |r, i| {
                 try place(t, self.rects[i], r.x, top + r.y, r.w, r.h);
@@ -585,6 +603,35 @@ pub const Field = struct {
         } else {
             try move(t, self.caret_el, 0, 0, 0);
         }
+    }
+
+    /// Makes the selection pool at least `n` rectangles.
+    ///
+    /// The new ones go in with `Tree.insertBefore(self.label, ...)`, because
+    /// paint order is child order and a rectangle appended after the label
+    /// would cover the glyphs it is supposed to sit behind. That is the whole
+    /// reason `insertBefore` exists; for two commits this function was a
+    /// comment explaining why the pool could not grow.
+    ///
+    /// Grows and never shrinks. A selection that needed twelve rectangles once
+    /// will probably need them again, and twelve elements that a zero width
+    /// culls cost nothing to keep.
+    fn growRects(self: *Field, t: *Tree, n: usize) !void {
+        const old = self.rects.len;
+        const rects = try self.gpa.realloc(self.rects, n);
+        self.rects = rects;
+        // Before the buffer, so a failure here leaves `rects` longer than
+        // `rect_buf` rather than the other way round: the placement loop is
+        // bounded by `rect_buf`, so the short one must never be `rects`.
+        self.rect_buf = try self.gpa.realloc(self.rect_buf, n);
+        for (self.rects[old..]) |*el|
+            el.* = try t.insertBefore(self.label, .{
+                .position = .absolute,
+                .width = .{ .fixed = 0 },
+                .height = .{ .fixed = self.run_h },
+            });
+        for (self.rects[old..]) |el|
+            t.setPaint(el, .{ .background = self.sel_color, .corner_radius = if (self.run_h > 4) 2 else 0 });
     }
 
     /// Where the text sits inside the box's content box.
@@ -1003,28 +1050,63 @@ test "a selection down the field is one rectangle per line, and they abut" {
     for (h.field.rects[2..]) |el| try testing.expectEqual(@as(f32, 0), h.rect(el).w);
 }
 
-test "a field that runs out of rectangles says so rather than drawing a lie" {
-    // One rectangle of room and a selection that needs two. The missing piece
-    // matters: a highlight that stops short tells the reader the text past it
-    // survives the next keystroke, which is worse than no highlight at all.
-    // The field cannot grow the pool -- the tree is append-only and paint
-    // order is creation order, so a rectangle made now would paint over the
-    // glyphs instead of behind them -- so it reports the shortfall instead.
+test "a selection that needs more rectangles than the field has gets them" {
+    // One rectangle of room and a selection that needs two. For two commits
+    // the field reported the shortfall and drew one, because paint order is
+    // child order and a rectangle appended after the label would have covered
+    // the glyphs. `Tree.insertBefore` is what that comment was waiting for.
     var h: Harness = undefined;
     try h.init("one two three", 8, .{ .multiline = true, .selection_rects = 1 });
     defer h.deinit();
+    try testing.expectEqual(@as(usize, 1), h.field.rects.len);
 
     try h.field.doc.setSelection(4, 11);
     h.field.invalidate();
     try h.settle();
 
+    // Grown, and both pieces drawn: no shortfall left to report.
     try testing.expectEqual(@as(usize, 2), h.field.rects_needed);
-    try testing.expectEqual(@as(usize, 1), h.field.rects.len);
-    try testing.expect(h.field.rects_needed > h.field.rects.len);
-    // What fitted is the first, not an arbitrary one.
-    try testing.expectEqual(h.origin().x + 4 * adv, h.rect(h.field.rects[0]).x);
-}
+    try testing.expectEqual(@as(usize, 2), h.field.rects.len);
+    const o = h.origin();
+    try testing.expectEqual(o.x + 4 * adv, h.rect(h.field.rects[0]).x);
+    try testing.expectEqual(o.x, h.rect(h.field.rects[1]).x);
+    try testing.expectEqual(@as(f32, 3 * adv), h.rect(h.field.rects[1]).w);
 
+    // And it is *behind* the label, which is the only reason this could not be
+    // an append. Checked on the links, because that is what `Scene.build`
+    // paints in -- the index would say the opposite, since the new rectangle
+    // was created last.
+    try testing.expect(h.field.rects[1] > h.field.label);
+    var seen_new = false;
+    var c = h.t.firstChild(h.box);
+    while (c != tree.none) : (c = h.t.nextSibling(c)) {
+        if (c == h.field.rects[1]) seen_new = true;
+        if (c == h.field.label) break;
+    }
+    try testing.expect(seen_new);
+
+    // It is the colour the others are, and not the colour they started as:
+    // a Mac dulls an unfocused selection, and a rectangle grown after that
+    // must not come out bright.
+    const dull = Color.hex(0x464A52);
+    h.field.setSelectionColor(&h.t, dull);
+    try h.field.doc.setSelection(0, 13);
+    h.field.invalidate();
+    try h.settle();
+    try testing.expect(h.field.rects.len >= 2);
+    for (h.field.rects) |el|
+        try testing.expectEqual(dull.pack(), h.t.paint(el).background.pack());
+
+    // Grown and never shrunk: a selection that needed two once will need them
+    // again, and an element a zero width culls costs nothing to keep.
+    const grown = h.field.rects.len;
+    try h.field.doc.setCaret(0);
+    h.field.invalidate();
+    try h.settle();
+    try testing.expectEqual(@as(usize, 0), h.field.rects_needed);
+    try testing.expectEqual(grown, h.field.rects.len);
+    for (h.field.rects) |el| try testing.expectEqual(@as(f32, 0), h.rect(el).w);
+}
 test "hiding the caret costs no layout" {
     var h: Harness = undefined;
     try h.init("abc", 20, .{});

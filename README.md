@@ -11,7 +11,7 @@ A declarative GPU UI toolkit for Zig.
 > checkbox, no list. Expect the API to change without notice.
 
 ```sh
-zig build test                           # 255 tests, no platform dependencies
+zig build test                           # 258 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png in software
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 28 tests, needs a font installed
@@ -146,6 +146,28 @@ The second: `clip_children` was clipping at the element's outer edge, so the
 first overflowing child painted straight over the border meant to contain it.
 CSS clips to the padding box. Both now have regression tests, but neither was
 going to be found by writing more assertions.
+
+### Paint order is child order, so a tree has to be able to insert
+
+`Scene.build` walks `first_child` and `next_sibling`, so an element added
+later paints over the ones already there. That makes `appendChild` alone
+insufficient the first time something has to go *behind* something that
+already exists — a text field's selection rectangles, which sit under the
+glyphs, and which it has to be able to make more of at the moment a selection
+turns out to need more.
+
+`insertBefore(sibling, style)` is the rest of it. The children are a singly
+linked list, so it walks from `first_child` to find the link to rewrite:
+O(children) on a list that appending is O(1) into. That is the trade the list
+was chosen for, `child_list` exists for the searches that could not live with
+it, and inserting is the rarer operation. `last_child` never changes, because
+there is always a sibling after the new element — the one it went before.
+
+The thing to be careful of is that **index order and child order now
+disagree**. Indices are handed out in creation order; the links are what every
+traversal reads — the pre-order walk, the flex pass, the scene builder, and
+`childrenOf`, which is rebuilt from them. A test inserts three children into a
+row and checks the one with the highest index is laid out first.
 
 ### Out of flow
 
@@ -866,13 +888,12 @@ measure pass, written at the one call site that needs it instead of hidden
 inside the engine. In the window it costs a frame of staleness on a resize and
 nothing otherwise.
 
-A selection is drawn from a **fixed pool** of rectangles, eight of them in
-the demo's field. `rangeRects` says how many it needs and the field reports
-the shortfall rather than drawing a highlight with a piece missing, but it
-cannot grow the pool: the tree is append-only and paint order is creation
-order, so a rectangle made later would paint *over* the glyphs instead of
-behind them. That is a limitation of the tree and not of the field, and it is
-what an `insertBefore` would fix.
+A selection grows its own rectangles. `rangeRects` says how many it needs,
+and a field that needs more than it has makes them with `Tree.insertBefore`,
+which exists because of this: paint order is child order, so a rectangle
+appended after the label would paint *over* the glyphs instead of behind
+them. For two commits that was a comment explaining why the pool could not
+grow.
 
 Of the eight requirements in
 [docs/text-and-accessibility.md](docs/text-and-accessibility.md), §1 (unit
@@ -1460,11 +1481,37 @@ the length it started at, so that cannot come back quietly.
 
 ### The evidence that it is the same field
 
-`docs/demo.png` is **byte-identical** to the version committed before this
-widget existed: 183 elements, 740 quads, 700 of them glyphs. The rewrite moved
-a hundred and fifty lines out of a demo and changed no pixel. `gpu-demo`
-agrees with the software reference to within one channel step, with zero glyph
-pixels differing by more than one, as it did before.
+When the widget first landed, `docs/demo.png` was **byte-identical** to the
+version committed before it existed: 183 elements, 740 quads, 700 of them
+glyphs. A hundred and fifty lines moved out of a demo and no pixel changed.
+
+The picture has moved on since, because the field now carries a selection in
+it — two rectangles across a line break, which is the widget drawing its own
+highlight rather than the hand-placed overlays in the row above it. Only the
+two still renderers select; the window demos type into that field, and
+starting them with a selection would make the first keystroke replace it,
+which is a different test from the one they run.
+
+That selection is also how the growing pool was checked **in pixels**. The
+field's pool starts at eight and the selection needs two, so nothing grows in
+the published image. Setting the pool to one and rendering again gives an
+image that is byte-identical to the eight-rectangle one, from a tree with six
+fewer elements: the rectangle the field made at refresh time lands in the
+right place, in the right colour, and *behind* the glyphs — if it had been
+appended rather than inserted it would have covered them, and the glyph
+pixels would differ.
+
+`gpu-demo` agrees with the software reference to within one channel step, with
+zero glyph pixels differing by more than one, as it did before.
+
+**A three-pixel gap that was not there.** Scanning the rendered image for the
+selection colour reported the first line's block ending at y 319 and the
+second starting at 323, which would have meant `pitch` was not making
+consecutive lines abut. The rectangles are at y 302 height 18 and y 320 height
+18: they abut exactly, and the three rows are behind the popover, which
+overlaps that corner of the field and paints on a higher layer. Reading it off
+a colour histogram was the mistake; the magnified crop shows the popover
+sitting there.
 
 ### The regression it caused, and the test that holds it shut
 

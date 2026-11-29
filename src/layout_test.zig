@@ -1163,3 +1163,113 @@ test "content past the edge of a box that does not clip is not something to scro
     t.setPaint(rows[0], .{ .clip_children = true });
     try testing.expectEqual(rows[0], t.scrollTargetAt(.{ .x = r0.x + 20, .y = r0.y + 13 }));
 }
+
+/// The children of `el` in order, as the links say -- which is the order
+/// everything that matters reads them in: `Scene.build` paints in it, the
+/// flex pass places in it, and `childrenOf` is rebuilt from it.
+fn kidsOf(t: *Tree, el: Index, out: []Index) []Index {
+    var n: usize = 0;
+    var c = t.firstChild(el);
+    while (c != ui.tree.none and n < out.len) : (c = t.nextSibling(c)) {
+        out[n] = c;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+test "insertBefore puts a child where paint order needs it" {
+    // Paint order is child order, so anything that has to go *behind*
+    // something already built cannot be appended. This is the operation a
+    // text field's selection rectangles asked for: they sit under the glyphs,
+    // and a field that needed one more of them could not append it without
+    // covering the text.
+    var t = try Tree.init(testing.allocator);
+    defer t.deinit();
+    const row = try t.appendChild(t.root(), .{ .axis = .row, .height = .{ .fixed = 40 } });
+    const a = try t.appendChild(row, .{ .width = .{ .fixed = 10 } });
+    const b = try t.appendChild(row, .{ .width = .{ .fixed = 10 } });
+    const c = try t.appendChild(row, .{ .width = .{ .fixed = 10 } });
+
+    var buf: [8]Index = undefined;
+    try testing.expectEqualSlices(Index, &.{ a, b, c }, kidsOf(&t, row, &buf));
+
+    // In the middle: the link from `a` is rewritten and nothing else moves.
+    const mid = try t.insertBefore(b, .{ .width = .{ .fixed = 10 } });
+    try testing.expectEqualSlices(Index, &.{ a, mid, b, c }, kidsOf(&t, row, &buf));
+
+    // At the front: `first_child` is rewritten instead.
+    const head = try t.insertBefore(a, .{ .width = .{ .fixed = 10 } });
+    try testing.expectEqualSlices(Index, &.{ head, a, mid, b, c }, kidsOf(&t, row, &buf));
+
+    // Before the last child, which must leave `last_child` alone: there is
+    // always a sibling after the new element, which is the one it went before.
+    const tail = try t.insertBefore(c, .{ .width = .{ .fixed = 10 } });
+    try testing.expectEqualSlices(Index, &.{ head, a, mid, b, tail, c }, kidsOf(&t, row, &buf));
+    try testing.expectEqual(@as(u32, 6), t.childCount(row));
+    _ = try t.appendChild(row, .{ .width = .{ .fixed = 10 } });
+    try testing.expectEqual(@as(u32, 7), t.childCount(row));
+
+    // The indices are handed out in creation order and the links are not, so
+    // the two orders now disagree -- which is the whole point, and the thing
+    // every traversal in the tree has to be reading the links for.
+    try testing.expect(head > c);
+
+    t.layout(viewport);
+    var seen: [8]Index = undefined;
+    const ordered = kidsOf(&t, row, &seen);
+    var x: f32 = -1;
+    for (ordered) |k| {
+        const r = t.bounds(k);
+        try testing.expect(r.x > x);
+        x = r.x;
+    }
+    // Seven boxes of ten, laid out left to right in link order: `head` is
+    // first and `c` is sixth of the seven, which is where the three inserts
+    // put it and not where its index says.
+    try testing.expectEqual(@as(usize, 7), ordered.len);
+    try testing.expectEqual(@as(f32, 0), t.bounds(head).x);
+    try testing.expectEqual(@as(f32, 50), t.bounds(c).x);
+    try testing.expectEqual(@as(f32, 10), t.bounds(a).x);
+
+    // And the invariant this file exists for: whatever the incremental path
+    // did, a full recompute agrees with it.
+    _ = t.flush();
+    try expectIncrementalMatchesFull(&t);
+}
+
+test "insertBefore on the root is refused" {
+    // The root has no parent and so no siblings. Reported rather than
+    // panicking, because the caller of a widget that grows a pool is the one
+    // who knows whether a box of its own is the right answer.
+    var t = try Tree.init(testing.allocator);
+    defer t.deinit();
+    try testing.expectError(ui.Error.NoSuchSibling, t.insertBefore(t.root(), .{}));
+}
+
+test "a child inserted in front of a scroll box's rows is laid out and culled with them" {
+    // The case that would catch an insert that updated the links but not the
+    // orders: a clipped column where the new row is the first one, so every
+    // row below it moves and the last one falls out of the clip.
+    var t = try Tree.init(testing.allocator);
+    defer t.deinit();
+    const list = try t.appendChild(t.root(), .{
+        .axis = .col,
+        .height = .{ .fixed = 60 },
+        .flex_shrink = 0,
+        .align_items = .stretch,
+    });
+    t.setPaint(list, .{ .clip_children = true });
+    var rows: [3]Index = undefined;
+    for (&rows) |*r| r.* = try t.appendChild(list, .{ .height = .{ .fixed = 20 }, .flex_shrink = 0 });
+    t.layout(viewport);
+    try testing.expectEqual(@as(f32, 0), t.bounds(rows[0]).y);
+    try testing.expectEqual(@as(f32, 40), t.bounds(rows[2]).y);
+
+    const first = try t.insertBefore(rows[0], .{ .height = .{ .fixed = 20 }, .flex_shrink = 0 });
+    t.layout(viewport);
+    try testing.expectEqual(@as(f32, 0), t.bounds(first).y);
+    try testing.expectEqual(@as(f32, 20), t.bounds(rows[0]).y);
+    // Pushed past the box's bottom edge, where the scene layer culls it.
+    try testing.expectEqual(@as(f32, 60), t.bounds(rows[2]).y);
+    try expectIncrementalMatchesFull(&t);
+}

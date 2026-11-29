@@ -124,6 +124,26 @@ pub fn editableLines() ?*const ui.text_layout.Wrapped {
     return null;
 }
 
+/// Selects a range in the typeable field, so the published screenshots show
+/// the widget drawing a selection rather than a bare caret.
+///
+/// Only the two still renderers call it. The window demos type into this
+/// field, and starting them with a selection would make the first keystroke
+/// replace it -- a different test from the one they run.
+///
+/// The range crosses the line break on purpose: that is two rectangles, which
+/// is the shape a selection actually has and the thing a single rectangle
+/// around the range would get wrong.
+pub fn selectForPicture() !void {
+    const e = if (editable) |*p| p else return;
+    const s = e.doc.text();
+    const a = std.mem.indexOf(u8, s, "tự xuống dòng") orelse return;
+    const tail = "các dòng";
+    const b = std.mem.indexOf(u8, s, tail) orelse return;
+    try e.doc.setSelection(a, b + tail.len);
+    e.invalidate();
+}
+
 /// Reshapes the field if a keystroke, a click or a relayout has made it stale.
 pub fn refreshEditable(t: *Tree) !void {
     if (editable) |*e| try e.refreshIfNeeded(t);
@@ -823,6 +843,7 @@ pub fn main() !void {
     // one call site that needs it: `buildUi` sets the field's text on one
     // line because it has no width to wrap to until this has happened.
     defer if (editable) |*e| e.deinit();
+    try selectForPicture();
     try refreshEditable(&t);
     _ = t.flush();
 

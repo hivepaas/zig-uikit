@@ -178,6 +178,8 @@ pub const Error = error{
     /// A wrapping container needs a definite size across its axis; see
     /// `Style.wrap`.
     WrapNeedsDefiniteCrossSize,
+    /// `insertBefore` was given the root, which has no siblings to be before.
+    NoSuchSibling,
 };
 
 pub const Tree = struct {
@@ -332,6 +334,43 @@ pub const Tree = struct {
         }
         p.last_child = idx;
         p.child_count += 1;
+        self.needs_full = true;
+        return idx;
+    }
+
+    /// Inserts a child immediately before `sibling`, and returns it.
+    ///
+    /// This exists because **paint order is child order**: `Scene.build` walks
+    /// `first_child` and `next_sibling`, so an element added later paints over
+    /// the ones already there. Anything that has to go *behind* something that
+    /// already exists cannot be appended. A text field's selection
+    /// rectangles are the case that asked for it -- they sit under the glyphs,
+    /// and a field whose selection needed a ninth rectangle could not make one
+    /// without it covering the text.
+    ///
+    /// The children are a singly-linked list, so this walks from
+    /// `first_child` to find the link to rewrite: O(children) on a list that
+    /// building is otherwise O(1) into. That is the trade the list was chosen
+    /// for, and inserting is the rarer operation; `child_list` exists for the
+    /// searches that could not live with it.
+    pub fn insertBefore(self: *Tree, sibling: Index, s: Style) Error!Index {
+        try validate(s);
+        const parent = self.els.items[sibling].parent;
+        if (parent == none) return Error.NoSuchSibling;
+        // After `addElement`, which may reallocate `els` and invalidate any
+        // pointer into it taken before.
+        const idx = try self.addElement(parent, s);
+        self.els.items[idx].next_sibling = sibling;
+        if (self.els.items[parent].first_child == sibling) {
+            self.els.items[parent].first_child = idx;
+        } else {
+            var c = self.els.items[parent].first_child;
+            while (self.els.items[c].next_sibling != sibling) c = self.els.items[c].next_sibling;
+            self.els.items[c].next_sibling = idx;
+        }
+        // `last_child` cannot change: there is always a sibling after the new
+        // element, which is the one it was put before.
+        self.els.items[parent].child_count += 1;
         self.needs_full = true;
         return idx;
     }
