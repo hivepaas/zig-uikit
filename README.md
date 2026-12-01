@@ -16,9 +16,9 @@ zig build test                           # 298 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 28 tests, needs a font installed
-zig build test-input                     # 17 tests, needs xkbcommon and a layout
+zig build test-input                     # 20 tests, needs xkbcommon and a layout
 zig build check-macos                    # type-checks the macOS sources, from Linux
-zig build test-gpu                       # Vulkan: 10 tests; Metal: 11 tests
+zig build test-gpu                       # Vulkan: 11 tests; Metal: 11 tests
 zig build gpu-demo                       # renders on the GPU, diffs against the reference
 zig build window                         # opens a window and renders into it
 zig build a11y-probe                     # drives the accessibility bridge with no window
@@ -2561,8 +2561,9 @@ radius, clip -- as the Metal one does. `wl_surface.set_buffer_scale` tells the
 compositor.
 
 **Which scale.** Weston 14 has neither `preferred_buffer_scale`
-(`wl_surface` version 6) nor fractional scaling, so the window works it out
-the older way that every compositor supports. Each `wl_output` sends its
+(`wl_surface` version 6) nor fractional scaling, so there the window works it
+out the older way that every compositor supports. sway has both; see the next
+section. Each `wl_output` sends its
 scale, and the surface's `enter` and `leave` say which outputs it is on. The
 buffer scale is the largest of those, as in GTK: the sharpest monitor gets
 every pixel and the others scale down. `enter` comes only after the first
@@ -2628,6 +2629,73 @@ for scale 1 that are not on the scale-2 pixel grid. `zig build test-input`
 covers the choice itself, with made-up outputs driven through the listeners:
 the guess, a wrong guess put right by `enter`, a window across two outputs,
 and an output unplugged.
+
+### Fractional scale, on Wayland
+
+A 1.5 display used to get a buffer drawn at 2, which the compositor then
+shrank: every pixel of text resampled. Now, when the compositor offers
+`wp_fractional_scale_v1` and `wp_viewporter`, the window takes the scale it
+says, in 120ths, and draws at exactly that many pixels. The buffer is the
+surface size times the scale, rounded half away from zero as the protocol
+says (`pixelsAt`, in integers). The viewport's destination tells the
+compositor the surface's size in surface units, and the buffer scale stays 1.
+The renderer needed nothing new. The vertex shader already multiplied by a
+float. The fonts already took one: a 13-unit label at 1.5 is a 20-pixel face.
+The scene builder already snapped glyphs to the device grid rather than
+trusting `n / 1.5` to round-trip.
+
+The scale comes from three places, each believed over the one before
+(`ScaleSource`): the outputs the surface is on, then
+`wl_surface.preferred_buffer_scale` (the window now binds `wl_compositor` at
+version 6), then the fractional scale. sway sends the fractional scale only
+once the surface is on an output. So the first frame is drawn at the integer
+guess, through the viewport, and the window then rebuilds once at the real
+scale. `Options.fractional_scale = false` declines the protocol, which is the
+way to see what it fixes. The cursor is read at the scale rounded up and
+attached at that buffer scale, so at 1.5 the compositor shrinks a 2x image.
+
+**Checked against the compositor's own picture.** Weston has no
+fractional scale and its VNC picture is in surface units, so this check uses
+sway and `ext-image-copy-capture-v1`, which reads an output back from the
+compositor. `tools/screencopy.zig` is a client for it, on a connection of
+its own. With `--capture --screencopy`, the demo compares the output with the
+frame it presented. The window is the only one and fills the output. So the
+two are the same size only if the buffer is exactly the output's pixels, and
+the same picture only if the compositor copied the buffer and did not
+resample it. On a 1920x1080 headless output:
+
+```
+1800x1120 pixels at scale 2 (from outputs, through a viewport), R8G8B8A8_UNORM
+presented frame vs software reference, 1920x1080 pixels at scale 1.5: largest channel difference 2
+the compositor's picture of the output, 1920x1080; the frame presented at scale 1.5 (fractional), 1920x1080: largest channel difference 0, 0 pixels differ
+the scale changed 1 times, to 1.5 last (from fractional); the tree was rebuilt for it 1 times
+```
+
+1.25 and 1.75 give the same result: 0 pixels differ. At 1.75 the window is
+1097x617 units, which is 1919.75x1079.75 pixels and rounds to the output's
+1920x1080. Changing the scale while the window is up also checks out:
+1 to 1.5, 1.5 to 2, 2 to 1.25 and 1.75 to 1 each match the compositor exactly
+before the change and after it. The check has one trap. Between
+`swaymsg ... scale` and the window's next frame, the compositor shows the old
+buffer at the new scale, so a picture taken then differs, and correctly so.
+The script therefore changes the scale after the first check, not during it.
+
+Three ways of breaking it, and what each does:
+
+- `--no-fractional`: the window takes `preferred_buffer_scale` 2 and draws
+  2560x1440. The compositor's picture is 1920x1080, so the buffer was
+  resampled, and the check stops.
+- No viewport destination: the compositor takes the 1920x1080 buffer as
+  1920x1080 surface units, enlarges it by 1.5 and crops it. 1.35 million
+  pixels differ, by up to 225.
+- The pixel size truncated instead of rounded: at 1.75 the buffer is
+  1919x1079, one short in each direction, and the check stops.
+
+`zig build test-gpu` now draws the shader's branches at 1.5, 1.25 and 1.75
+as well as 2 (each within 2 of the reference). It also has a glyph at 1.5 on a
+row that f32 cannot hold exactly (1.3333334 units, device row 2), and that
+glyph is bit-exact. `zig build test-input` covers which source wins, the
+rounding, and a fractional scale arriving through the listener.
 
 ## A check that was not checking
 
@@ -3454,10 +3522,11 @@ clients.
   this VM cannot run. Attaching again on a second `enter` is written and not
   exercised: kiosk-shell's window fills the output, so the pointer never
   leaves it.
-- Fractional scaling on Wayland (`wp_fractional_scale_v1` with a viewport),
-  and `wl_surface.preferred_buffer_scale`. Weston 14 has neither; sway has
-  both and is on the VM now, so the next step can be measured. Until then a
-  1.5 monitor gets scale 2, downscaled by the compositor.
+- The cursor at a fractional scale. It is read at the scale rounded up, and
+  the headless sway here has no pointer device, so nothing has shown it.
+- A first frame at the fractional scale. sway sends the scale only once the
+  surface is on an output, so the first frame is drawn at the integer guess
+  and the tree is rebuilt once.
 - The pointer and the keyboard through VNC at a scale above 1. Weston 14's
   VNC picture covers a quarter of a scale-2 output (see "Scale, on
   Wayland"), so `--focus` and `--cursor`, whose points are all over the

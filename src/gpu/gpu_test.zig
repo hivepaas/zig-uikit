@@ -161,12 +161,14 @@ test "the GPU renders what the software reference renders" {
     }
 }
 
-test "at a buffer scale of two the GPU still agrees with the reference" {
-    // The scene is laid out in layout units and drawn at two pixels per unit,
+test "at a buffer scale of two, or one in between, the GPU still agrees with the reference" {
+    // The scene is laid out in layout units and drawn at `s` pixels per unit,
     // with the scaling done in the vertex shader. The reference draws the same
     // quads scaled on the CPU. If the shader scaled a length the reference
     // does not, or forgot one -- the corner radius, the border, the clip --
-    // this differs by far more than two.
+    // this differs by far more than two. The fractional scales are a
+    // Wayland compositor's (`wp_fractional_scale_v1`): edges land between
+    // pixels, and both sides antialias them the same way.
     var gpu = try openGpu();
     defer gpu.deinit();
 
@@ -179,35 +181,101 @@ test "at a buffer scale of two the GPU still agrees with the reference" {
     defer scene.deinit();
     _ = try scene.build(&t);
 
+    var renderer = try vk.Renderer.initDefault(&gpu);
+    defer renderer.deinit();
     const clear = ui.Color.hex(0x202225);
-    var fb = try ui.Framebuffer.init(testing.allocator, w * 2, h * 2);
+    for ([_]f32{ 2, 1.5, 1.25, 1.75 }) |s| {
+        const pw: u32 = @intFromFloat(w * s);
+        const ph: u32 = @intFromFloat(h * s);
+        var fb = try ui.Framebuffer.init(testing.allocator, pw, ph);
+        defer fb.deinit();
+        fb.clear(clear);
+        for (scene.items()) |q| ui.raster.drawQuad(&fb, q.scaled(s), null);
+
+        var target = try vk.Target.init(&gpu, pw, ph);
+        defer target.deinit();
+        try renderer.renderScaled(&target, &scene, clear, s);
+
+        const got = target.pixels();
+        var worst: u32 = 0;
+        var worst_at: usize = 0;
+        for (0..@as(usize, pw) * ph) |i| {
+            for (0..3) |ch| {
+                const a = got[i * 4 + ch];
+                const b = fb.px[i * 4 + ch];
+                const d: u32 = if (a > b) a - b else b - a;
+                if (d > worst) {
+                    worst = d;
+                    worst_at = i;
+                }
+            }
+        }
+        if (worst > 2) {
+            std.debug.print("  GPU and reference differ by {d} at pixel ({d},{d}), scale {d}\n", .{ worst, worst_at % pw, worst_at / pw, s });
+            return error.RendererDivergedFromReference;
+        }
+    }
+}
+
+test "at 1.5 a glyph on a position binary cannot hold still lands one texel per pixel" {
+    // At 1.5 the device grid is every two thirds of a unit, which f32 cannot
+    // hold: the scene builder snaps a glyph to round(y * 1.5) / 1.5, and for
+    // device row 2 that is 1.3333334. Scaled back on the GPU it is a hair
+    // off 2, either side; the fragment shader floors the offset from a pixel
+    // *centre*, so it reads texel 0 for row 2 regardless, and the result is
+    // still bit-exact against the reference, which rounds.
+    var gpu = try openGpu();
+    defer gpu.deinit();
+
+    var pixels: [9]u8 = @splat(0);
+    for (0..3) |i| pixels[i * 3 + i] = 255;
+    const atlas: ui.AtlasView = .{ .pixels = &pixels, .w = 3, .h = 3 };
+
+    const w = 9;
+    const h = 9;
+    const clear = ui.Color.hex(0x101010);
+    const fg = ui.Color.hex(0xE0C040);
+
+    var scene = ui.Scene.init(testing.allocator);
+    defer scene.deinit();
+    try scene.quads.append(testing.allocator, .{
+        // Device (3, 2), three texels square.
+        .x = 2,
+        .y = @round(1.3333 * 1.5) / 1.5,
+        .w = 2,
+        .h = 2,
+        .background = fg.pack(),
+        .border_color = 0,
+        .border_width = 0,
+        .corner_radius = 0,
+        .cx = 0,
+        .cy = 0,
+        .cw = 6,
+        .ch = 6,
+        .u0 = 0,
+        .v0 = 0,
+        .u1 = 3,
+        .v1 = 3,
+        .flags = .{ .textured = true },
+    });
+
+    var fb = try ui.Framebuffer.init(testing.allocator, w, h);
     defer fb.deinit();
     fb.clear(clear);
-    for (scene.items()) |q| ui.raster.drawQuad(&fb, q.scaled(2), null);
+    for (scene.items()) |q| ui.raster.drawQuad(&fb, q.scaled(1.5), atlas);
 
-    var target = try vk.Target.init(&gpu, w * 2, h * 2);
+    var target = try vk.Target.init(&gpu, w, h);
     defer target.deinit();
     var renderer = try vk.Renderer.initDefault(&gpu);
     defer renderer.deinit();
-    try renderer.renderScaled(&target, &scene, clear, 2);
+    try renderer.setAtlas(atlas);
+    try renderer.renderScaled(&target, &scene, clear, 1.5);
 
     const got = target.pixels();
-    var worst: u32 = 0;
-    var worst_at: usize = 0;
-    for (0..@as(usize, w * 2) * h * 2) |i| {
-        for (0..3) |ch| {
-            const a = got[i * 4 + ch];
-            const b = fb.px[i * 4 + ch];
-            const d: u32 = if (a > b) a - b else b - a;
-            if (d > worst) {
-                worst = d;
-                worst_at = i;
-            }
-        }
-    }
-    if (worst > 2) {
-        std.debug.print("  GPU and reference differ by {d} at pixel ({d},{d}), scale 2\n", .{ worst, worst_at % (w * 2), worst_at / (w * 2) });
-        return error.RendererDivergedFromReference;
+    try testing.expectEqualSlices(u8, fb.px, got);
+    for (0..3) |i| {
+        const on = (2 + i) * w + (3 + i);
+        try testing.expectEqual(fg.r, got[on * 4 + 0]);
     }
 }
 

@@ -88,6 +88,67 @@ pub fn bufferScale(outputs: []const Output) u32 {
     return if (on > 0) on else if (any > 0) any else 1;
 }
 
+/// Where a surface's scale came from. Each is a better answer than the one
+/// before it, and a compositor that sends a later one is believed over the
+/// earlier.
+pub const ScaleSource = enum {
+    /// The largest scale of the outputs the surface is on (`bufferScale`):
+    /// the client's own reckoning, and all Weston 14 gives.
+    outputs,
+    /// `wl_surface.preferred_buffer_scale`, from version 6: the compositor's
+    /// answer, still a whole number.
+    preferred,
+    /// `wp_fractional_scale_v1.preferred_scale`: the compositor's answer, in
+    /// 120ths.
+    fractional,
+};
+
+/// A scale, and how a buffer is drawn at it.
+pub const SurfaceScale = struct {
+    /// Pixels per surface unit, in 120ths. The protocol's own unit, so 1.5 is
+    /// exactly 180 and a buffer's size is worked out in integers.
+    n120: u32,
+    /// What `wl_surface.set_buffer_scale` says: the scale itself when the
+    /// buffer is scaled that way, and one when a viewport sizes it instead.
+    buffer: u32,
+    source: ScaleSource,
+};
+
+/// The scale to draw a surface at, from what the compositor has said so far:
+/// `preferred` and `fractional` are zero until their events arrive.
+///
+/// With a viewport, the buffer is drawn at the scale and the viewport tells
+/// the compositor its size in surface units, so any scale will do and the
+/// buffer scale stays one. Without one, a buffer can only be scaled by a
+/// whole number. Before the fractional answer arrives -- and sway sends it
+/// only once the surface is on an output -- the whole-number answers are the
+/// guess, drawn through the viewport all the same.
+pub fn surfaceScale(outputs: []const Output, preferred: u32, fractional: u32, viewport: bool) SurfaceScale {
+    if (viewport and fractional > 0) return .{ .n120 = fractional, .buffer = 1, .source = .fractional };
+    const whole = if (preferred > 0) preferred else bufferScale(outputs);
+    return .{
+        .n120 = whole * 120,
+        .buffer = if (viewport) 1 else whole,
+        .source = if (preferred > 0) .preferred else .outputs,
+    };
+}
+
+/// How many pixels `units` surface units are at a scale of `n120` 120ths:
+/// rounded half away from zero, which is how fractional-scale-v1 says a
+/// toplevel's buffer is sized. At a whole-number scale it is exact.
+pub fn pixelsAt(units: u32, n120: u32) u32 {
+    return @intCast((@as(u64, units) * n120 + 60) / 120);
+}
+
+/// What a window is opened with.
+pub const Options = struct {
+    /// Whether to take a scale that is not a whole number when the
+    /// compositor offers one. Off, a 1.5 display gets a buffer drawn at 2 and
+    /// scaled down by the compositor -- what every client did before the
+    /// protocol, and the way to see the difference.
+    fractional_scale: bool = true,
+};
+
 pub const Window = struct {
     gpa: Allocator,
 
@@ -270,18 +331,32 @@ pub const Window = struct {
 
     // --- scale ---
     //
-    // Weston 14 has neither `preferred_buffer_scale` (wl_surface version 6)
-    // nor fractional scaling, so the scale is worked out the older way that
-    // every compositor still supports: each `wl_output` says its scale, and
-    // the surface's `enter` and `leave` say which outputs it is on.
+    // Three ways of being told, newest last (`ScaleSource`). Every compositor
+    // supports the oldest: each `wl_output` says its scale, and the surface's
+    // `enter` and `leave` say which outputs it is on. Weston 14 has only that.
+    // sway also sends `preferred_buffer_scale` and the fractional scale.
     outputs: [8]Output = undefined,
     output_count: usize = 0,
-    /// Pixels per surface unit: what the buffer is drawn at and what
-    /// `wl_surface.set_buffer_scale` says. `width` and `height` stay in
-    /// surface units, which are layout units, and so does the pointer. A
-    /// change sets `resized`, because to the application it is one: a new
-    /// pixel size for the same layout.
-    scale: u32 = 1,
+    viewporter: ?*c.struct_wp_viewporter = null,
+    fractional_manager: ?*c.struct_wp_fractional_scale_manager_v1 = null,
+    /// Present when the window takes fractional scales: the buffer's size in
+    /// surface units, told to the compositor whatever its size in pixels.
+    viewport: ?*c.struct_wp_viewport = null,
+    fractional: ?*c.struct_wp_fractional_scale_v1 = null,
+    /// The last `preferred_buffer_scale`, or zero before one.
+    preferred_scale: u32 = 0,
+    /// The last fractional `preferred_scale`, in 120ths, or zero before one.
+    fractional_scale: u32 = 0,
+    /// Pixels per surface unit, which is what the buffer is drawn at.
+    /// `width` and `height` stay in surface units, which are layout units,
+    /// and so does the pointer. A change sets `resized`, because to the
+    /// application it is one: a new pixel size for the same layout.
+    scale: f32 = 1,
+    /// The same, in 120ths, which is what pixel sizes are worked out from.
+    scale_120: u32 = 120,
+    /// What `wl_surface.set_buffer_scale` last said.
+    buffer_scale: u32 = 1,
+    scale_source: ScaleSource = .outputs,
     /// Times the scale changed after the window opened.
     scale_changes: u32 = 0,
 
@@ -298,6 +373,10 @@ pub const Window = struct {
     scroll_y: f32 = 0,
 
     pub fn open(gpa: Allocator, title: [*:0]const u8, w: u32, h: u32) Error!*Window {
+        return openWith(gpa, title, w, h, .{});
+    }
+
+    pub fn openWith(gpa: Allocator, title: [*:0]const u8, w: u32, h: u32, opts: Options) Error!*Window {
         const display = c.wl_display_connect(null) orelse return Error.NoWaylandDisplay;
         const self = try gpa.create(Window);
         errdefer gpa.destroy(self);
@@ -332,8 +411,22 @@ pub const Window = struct {
 
         self.surface = c.wl_compositor_create_surface(self.compositor) orelse return Error.SurfaceFailed;
         _ = c.wl_surface_add_listener(self.surface, &surface_listener, self);
-        // The guess, with the first commit.
-        if (self.scale != 1) c.wl_surface_set_buffer_scale(self.surface, @intCast(self.scale));
+        // Fractional scales need both: the scale from one, and the other to
+        // say the buffer's size in surface units.
+        if (opts.fractional_scale) if (self.viewporter) |vpr| if (self.fractional_manager) |fm| {
+            self.viewport = c.wp_viewporter_get_viewport(vpr, self.surface);
+            self.fractional = c.wp_fractional_scale_manager_v1_get_fractional_scale(fm, self.surface);
+            _ = c.wp_fractional_scale_v1_add_listener(self.fractional, &fractional_listener, self);
+            c.wp_viewport_set_destination(self.viewport, @intCast(w), @intCast(h));
+        };
+        // The guess, with the first commit. The outputs' scales arrived
+        // before there was a surface to set one on.
+        const first = surfaceScale(self.outputs[0..self.output_count], 0, 0, self.viewport != null);
+        self.scale_120 = first.n120;
+        self.scale = @as(f32, @floatFromInt(first.n120)) / 120;
+        self.buffer_scale = first.buffer;
+        self.scale_source = first.source;
+        if (first.buffer != 1) c.wl_surface_set_buffer_scale(self.surface, @intCast(first.buffer));
         self.xdg_surface = c.xdg_wm_base_get_xdg_surface(self.wm_base, self.surface) orelse
             return Error.SurfaceFailed;
         _ = c.xdg_surface_add_listener(self.xdg_surface, &xdg_surface_listener, self);
@@ -360,7 +453,11 @@ pub const Window = struct {
     pub fn close(self: *Window) void {
         if (self.toplevel) |t| c.xdg_toplevel_destroy(t);
         if (self.xdg_surface) |x| c.xdg_surface_destroy(x);
+        if (self.fractional) |f| c.wp_fractional_scale_v1_destroy(f);
+        if (self.viewport) |v| c.wp_viewport_destroy(v);
         if (self.surface) |s| c.wl_surface_destroy(s);
+        if (self.fractional_manager) |m| c.wp_fractional_scale_manager_v1_destroy(m);
+        if (self.viewporter) |v| c.wp_viewporter_destroy(v);
         if (self.cursor_surface) |s| c.wl_surface_destroy(s);
         if (self.cursor_theme) |t| c.wl_cursor_theme_destroy(t);
         if (self.shm) |s| c.wl_shm_destroy(s);
@@ -507,12 +604,15 @@ pub const Window = struct {
         const img = found.image;
         const buf = c.wl_cursor_image_get_buffer(img) orelse return;
         const surf = self.cursor_surface orelse return;
-        // The image was read at the window's scale and is attached at it. A
-        // theme without an image that size may hand back one whose sides do
-        // not divide by the scale, which as a scaled buffer is a protocol
-        // error; that one goes up unscaled, the size of its pixels.
-        const fits = img.*.width % self.scale == 0 and img.*.height % self.scale == 0;
-        const s: u32 = if (fits) self.scale else 1;
+        // The image was read at the window's scale, rounded up to a whole
+        // number, and is attached at that: at 1.5 the compositor shrinks a
+        // 2x image rather than enlarging a 1x one. A theme without an image
+        // that size may hand back one whose sides do not divide by the
+        // scale, which as a scaled buffer is a protocol error; that one goes
+        // up unscaled, the size of its pixels.
+        const cs = self.cursorScale();
+        const fits = img.*.width % cs == 0 and img.*.height % cs == 0;
+        const s: u32 = if (fits) cs else 1;
         c.wl_surface_set_buffer_scale(surf, @intCast(s));
         // The hot spot is in surface units, the image's in pixels.
         c.wl_pointer_set_cursor(ptr, self.enter_serial, surf, @intCast(img.*.hotspot_x / s), @intCast(img.*.hotspot_y / s));
@@ -564,7 +664,7 @@ pub const Window = struct {
             };
             // The size is in surface units, so the images are read at that
             // many pixels per unit.
-            self.cursor_theme = c.wl_cursor_theme_load(getenv("XCURSOR_THEME"), size * @as(c_int, @intCast(self.scale)), shm) orelse {
+            self.cursor_theme = c.wl_cursor_theme_load(getenv("XCURSOR_THEME"), size * @as(c_int, @intCast(self.cursorScale())), shm) orelse {
                 self.cursor_error = .no_theme;
                 return null;
             };
@@ -582,28 +682,43 @@ pub const Window = struct {
 
     /// The buffer's size, which is what the swapchain has to be.
     pub fn pixelWidth(self: *const Window) u32 {
-        return self.width * self.scale;
+        return pixelsAt(self.width, self.scale_120);
     }
     pub fn pixelHeight(self: *const Window) u32 {
-        return self.height * self.scale;
+        return pixelsAt(self.height, self.scale_120);
     }
 
-    /// Takes up a new scale, if the outputs say there is one.
+    /// The scale cursor images are read and attached at: a buffer scale,
+    /// so a whole number.
+    fn cursorScale(self: *const Window) u32 {
+        return (self.scale_120 + 119) / 120;
+    }
+
+    /// Takes up a new scale, if what the compositor has said comes to one.
     ///
     /// `set_buffer_scale` is double-buffered: it applies with the next
     /// commit, which is the next frame presented, and the application
     /// recreates its swapchain at the new pixel size before that because
-    /// `resized` is set. A buffer whose size is not a multiple of the scale
-    /// is a protocol error, and `pixelWidth` is one by construction.
+    /// `resized` is set. Without a viewport, a buffer whose size is not a
+    /// multiple of the scale is a protocol error, and `pixelWidth` is one by
+    /// construction. With one, the viewport's destination is the surface's
+    /// size whatever the buffer's.
     fn rescale(self: *Window) void {
-        const want = bufferScale(self.outputs[0..self.output_count]);
-        if (want == self.scale) return;
-        self.scale = want;
-        if (self.surface) |surf| c.wl_surface_set_buffer_scale(surf, @intCast(want));
+        const want = surfaceScale(self.outputs[0..self.output_count], self.preferred_scale, self.fractional_scale, self.viewport != null);
+        self.scale_source = want.source;
+        if (want.buffer != self.buffer_scale) {
+            self.buffer_scale = want.buffer;
+            if (self.surface) |surf| c.wl_surface_set_buffer_scale(surf, @intCast(want.buffer));
+        }
+        if (want.n120 == self.scale_120) return;
+        const old_cursor = self.cursorScale();
+        self.scale_120 = want.n120;
+        self.scale = @as(f32, @floatFromInt(want.n120)) / 120;
         if (self.configured) {
             self.resized = true;
             self.scale_changes += 1;
         }
+        if (self.cursorScale() == old_cursor) return;
         // The theme was read at the old size. The new one is read and its
         // image attached before the old one goes, so the compositor is never
         // left showing a buffer that has been destroyed.
@@ -838,7 +953,10 @@ fn regGlobal(
     const self: *Window = @ptrCast(@alignCast(data.?));
     const s = std.mem.span(iface);
     if (std.mem.eql(u8, s, "wl_compositor")) {
-        self.compositor = @ptrCast(c.wl_registry_bind(reg, name, &c.wl_compositor_interface, 4));
+        // Version 6 for `preferred_buffer_scale`. Nothing else past 4 changes
+        // what this window sends: version 5 makes a nonzero offset in
+        // `attach` an error, and neither the cursor nor Vulkan gives one.
+        self.compositor = @ptrCast(c.wl_registry_bind(reg, name, &c.wl_compositor_interface, @min(version, 6)));
     } else if (std.mem.eql(u8, s, "xdg_wm_base")) {
         self.wm_base = @ptrCast(c.wl_registry_bind(reg, name, &c.xdg_wm_base_interface, 1));
         _ = c.xdg_wm_base_add_listener(self.wm_base, &wm_base_listener, self);
@@ -856,6 +974,10 @@ fn regGlobal(
         self.outputs[self.output_count] = .{ .proxy = o, .global = name };
         _ = c.wl_output_add_listener(o, &output_listener, self);
         self.output_count += 1;
+    } else if (std.mem.eql(u8, s, "wp_viewporter")) {
+        self.viewporter = @ptrCast(c.wl_registry_bind(reg, name, &c.wp_viewporter_interface, 1));
+    } else if (std.mem.eql(u8, s, "wp_fractional_scale_manager_v1")) {
+        self.fractional_manager = @ptrCast(c.wl_registry_bind(reg, name, &c.wp_fractional_scale_manager_v1_interface, 1));
     } else if (std.mem.eql(u8, s, "wl_shm")) {
         self.shm = @ptrCast(c.wl_registry_bind(reg, name, &c.wl_shm_interface, 1));
     } else if (std.mem.eql(u8, s, "wl_seat")) {
@@ -924,7 +1046,11 @@ fn surfLeave(data: ?*anyopaque, _: ?*c.struct_wl_surface, o: ?*c.struct_wl_outpu
     out.entered = false;
     self.rescale();
 }
-fn surfPreferredScale(_: ?*anyopaque, _: ?*c.struct_wl_surface, _: i32) callconv(.c) void {}
+fn surfPreferredScale(data: ?*anyopaque, _: ?*c.struct_wl_surface, factor: i32) callconv(.c) void {
+    const self: *Window = @ptrCast(@alignCast(data.?));
+    self.preferred_scale = if (factor > 0) @intCast(factor) else 0;
+    self.rescale();
+}
 fn surfPreferredTransform(_: ?*anyopaque, _: ?*c.struct_wl_surface, _: u32) callconv(.c) void {}
 
 const surface_listener: c.struct_wl_surface_listener = .{
@@ -933,6 +1059,13 @@ const surface_listener: c.struct_wl_surface_listener = .{
     .preferred_buffer_scale = surfPreferredScale,
     .preferred_buffer_transform = surfPreferredTransform,
 };
+
+fn fracPreferred(data: ?*anyopaque, _: ?*c.struct_wp_fractional_scale_v1, n120: u32) callconv(.c) void {
+    const self: *Window = @ptrCast(@alignCast(data.?));
+    self.fractional_scale = n120;
+    self.rescale();
+}
+const fractional_listener: c.struct_wp_fractional_scale_v1_listener = .{ .preferred_scale = fracPreferred };
 
 const registry_listener: c.struct_wl_registry_listener = .{
     .global = regGlobal,
@@ -952,6 +1085,9 @@ fn xdgConfigure(data: ?*anyopaque, surf: ?*c.struct_xdg_surface, serial: u32) ca
             self.width = self.pending_w;
             self.height = self.pending_h;
             self.resized = true;
+            // The surface's size in surface units, for the buffer that is
+            // about to be drawn at this size times the scale.
+            if (self.viewport) |v| c.wp_viewport_set_destination(v, @intCast(self.width), @intCast(self.height));
         }
     }
     self.configured = true;
@@ -1612,33 +1748,86 @@ test "a scale arrives at done, and moving between outputs is a resize" {
 
     outScale(&w, b, 2);
     // Not yet: `scale` waits for `done`.
-    try testing.expectEqual(@as(u32, 1), w.scale);
+    try testing.expectEqual(@as(f32, 1), w.scale);
     outDone(&w, a);
     outDone(&w, b);
     // Before the window is configured the guess is taken quietly.
-    try testing.expectEqual(@as(u32, 2), w.scale);
+    try testing.expectEqual(@as(f32, 2), w.scale);
     try testing.expect(!w.resized);
     try testing.expectEqual(@as(u32, 200), w.pixelWidth());
 
     w.configured = true;
     // The compositor puts it on the scale-1 monitor: the guess was wrong.
     surfEnter(&w, null, a);
-    try testing.expectEqual(@as(u32, 1), w.scale);
+    try testing.expectEqual(@as(f32, 1), w.scale);
     try testing.expect(w.resized);
     w.resized = false;
     // Dragged until it spans both, then onto the second alone.
     surfEnter(&w, null, b);
-    try testing.expectEqual(@as(u32, 2), w.scale);
+    try testing.expectEqual(@as(f32, 2), w.scale);
     surfLeave(&w, null, a);
-    try testing.expectEqual(@as(u32, 2), w.scale);
+    try testing.expectEqual(@as(f32, 2), w.scale);
     try testing.expectEqual(@as(u32, 2), w.scale_changes);
     // And that monitor unplugged: back to the guess over what is left. Its
     // made-up proxy is taken away first, since removal destroys it.
     w.outputs[1].proxy = null;
     regRemove(&w, null, 8);
     try testing.expectEqual(@as(usize, 1), w.output_count);
-    try testing.expectEqual(@as(u32, 1), w.scale);
+    try testing.expectEqual(@as(f32, 1), w.scale);
     try testing.expectEqual(@as(u32, 80), w.pixelHeight());
+}
+
+test "a fractional scale is believed over the whole numbers, and only with a viewport" {
+    const outs = [_]Output{.{ .proxy = null, .global = 0, .scale = 2, .entered = true }};
+    // sway at 1.5: the outputs and preferred_buffer_scale both say 2, the
+    // fractional scale 180.
+    const frac = surfaceScale(&outs, 2, 180, true);
+    try testing.expectEqual(@as(u32, 180), frac.n120);
+    try testing.expectEqual(@as(u32, 1), frac.buffer);
+    try testing.expectEqual(ScaleSource.fractional, frac.source);
+    // No viewport, so no way to draw 1.5: the whole number, as a buffer scale.
+    const whole = surfaceScale(&outs, 2, 180, false);
+    try testing.expectEqual(@as(u32, 240), whole.n120);
+    try testing.expectEqual(@as(u32, 2), whole.buffer);
+    try testing.expectEqual(ScaleSource.preferred, whole.source);
+    // Before the fractional scale arrives: the guess, through the viewport.
+    const guess = surfaceScale(&outs, 0, 0, true);
+    try testing.expectEqual(@as(u32, 240), guess.n120);
+    try testing.expectEqual(@as(u32, 1), guess.buffer);
+    try testing.expectEqual(ScaleSource.outputs, guess.source);
+    // preferred_buffer_scale over the outputs, where they disagree.
+    try testing.expectEqual(@as(u32, 120), surfaceScale(&outs, 1, 0, false).n120);
+}
+
+test "a buffer is the surface size times the scale, rounded half away from zero" {
+    try testing.expectEqual(@as(u32, 1920), pixelsAt(1280, 180));
+    // 747 * 1.5 = 1120.5
+    try testing.expectEqual(@as(u32, 1121), pixelsAt(747, 180));
+    // 1097 * 1.75 = 1919.75
+    try testing.expectEqual(@as(u32, 1920), pixelsAt(1097, 210));
+    try testing.expectEqual(@as(u32, 1800), pixelsAt(900, 240));
+    try testing.expectEqual(@as(u32, 900), pixelsAt(900, 120));
+}
+
+test "a fractional scale through the listener is a resize, and a viewport keeps the buffer scale at one" {
+    var w: Window = .{ .gpa = testing.allocator, .display = undefined, .width = 1280, .height = 720 };
+    // A made-up viewport: with no surface, nothing is sent through it.
+    w.viewport = @ptrFromInt(0x3000);
+    w.scale_120 = 240;
+    w.scale = 2;
+    w.configured = true;
+    fracPreferred(&w, null, 180);
+    try testing.expectEqual(@as(f32, 1.5), w.scale);
+    try testing.expectEqual(@as(u32, 1), w.buffer_scale);
+    try testing.expectEqual(ScaleSource.fractional, w.scale_source);
+    try testing.expect(w.resized);
+    try testing.expectEqual(@as(u32, 1), w.scale_changes);
+    try testing.expectEqual(@as(u32, 1920), w.pixelWidth());
+    try testing.expectEqual(@as(u32, 1080), w.pixelHeight());
+    // The same scale again changes nothing.
+    w.resized = false;
+    fracPreferred(&w, null, 180);
+    try testing.expect(!w.resized);
 }
 
 test "a letter key produces text and a base character" {

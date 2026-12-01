@@ -144,6 +144,21 @@ fn addLinux(
         "text-input-unstable-v3",
     );
 
+    // A surface drawn at a scale that is not a whole number -- 1.5 on a
+    // laptop panel -- is sized with a viewport, and the compositor says what
+    // the scale is through the fractional-scale protocol. Both are optional
+    // at run time: a compositor without them gets the integer scale.
+    const vp = scan(b, proto_dir ++ "/stable/viewporter/viewporter.xml", "viewporter");
+    const fs = scan(b, proto_dir ++ "/staging/fractional-scale/fractional-scale-v1.xml", "fractional-scale-v1");
+    // Not for the library: how `window_demo` reads back the compositor's own
+    // picture of an output, on a compositor that has it (sway does, Weston 14
+    // does not).
+    const ics = scan(b, proto_dir ++ "/staging/ext-image-capture-source/ext-image-capture-source-v1.xml", "ext-image-capture-source-v1");
+    const icc = scan(b, proto_dir ++ "/staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml", "ext-image-copy-capture-v1");
+    // Only because the capture-source tables name a toplevel's interface,
+    // for capturing a window rather than an output, which this never does.
+    const ftl = scan(b, proto_dir ++ "/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml", "ext-foreign-toplevel-list-v1");
+
     const vk_c = b.addTranslateC(.{
         .root_source_file = b.path("src/native.h"),
         .target = target,
@@ -151,6 +166,10 @@ fn addLinux(
     });
     vk_c.addIncludePath(xdg.header.dirname());
     vk_c.addIncludePath(ti.header.dirname());
+    vk_c.addIncludePath(vp.header.dirname());
+    vk_c.addIncludePath(fs.header.dirname());
+    vk_c.addIncludePath(ics.header.dirname());
+    vk_c.addIncludePath(icc.header.dirname());
     const c_mod = vk_c.createModule();
 
     const gpu_mod = b.addModule("zig-uikit-vulkan", .{
@@ -188,6 +207,8 @@ fn addLinux(
     // The generated interface tables are plain C and have to be compiled in.
     wl_mod.addCSourceFile(.{ .file = xdg.code, .flags = &.{"-std=c99"} });
     wl_mod.addCSourceFile(.{ .file = ti.code, .flags = &.{"-std=c99"} });
+    wl_mod.addCSourceFile(.{ .file = vp.code, .flags = &.{"-std=c99"} });
+    wl_mod.addCSourceFile(.{ .file = fs.code, .flags = &.{"-std=c99"} });
 
     // --- accessibility ---
     //
@@ -228,9 +249,15 @@ fn addLinux(
                 .{ .name = "zig-uikit-wayland", .module = wl_mod },
                 .{ .name = "zig-uikit-atspi", .module = atspi_mod },
                 .{ .name = "zig-uikit-text", .module = text_mod },
+                // The C declarations, for `screencopy.zig`: the same module
+                // the window uses, so a `wl_output` is one type in both.
+                .{ .name = "vk", .module = c_mod },
             },
         }),
     });
+    window_demo.root_module.addCSourceFile(.{ .file = ics.code, .flags = &.{"-std=c99"} });
+    window_demo.root_module.addCSourceFile(.{ .file = icc.code, .flags = &.{"-std=c99"} });
+    window_demo.root_module.addCSourceFile(.{ .file = ftl.code, .flags = &.{"-std=c99"} });
     // Installed as well as runnable, because `zig build window` cannot forward
     // arguments -- `b.args` was removed in Zig 0.17 -- and the capture mode
     // needs one.
