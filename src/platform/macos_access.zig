@@ -348,6 +348,9 @@ fn role(self: id, _: objc.SEL) callconv(.c) ?id {
         // `check-macos`; not yet watched with VoiceOver, unlike the four
         // above it.
         .check_box => "AXCheckBox",
+        // `NSAccessibilityRadioButtonRole`, on the same footing: written
+        // from Linux, compiled, and not watched with VoiceOver.
+        .radio_button => "AXRadioButton",
     });
 }
 

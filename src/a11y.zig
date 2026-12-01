@@ -59,6 +59,11 @@ pub const Role = enum(u32) {
     /// own. `State.checked` is the state; `checkable` says it has one.
     check_box = 7,
     button = 43,
+    /// One choice of several. AT-SPI has no role for the *group*: a group is
+    /// a `panel` of these, tied by `member-of` relations. 44 and the name
+    /// below were read off the library, not recalled -- `Atspi.Role` answers
+    /// 44 and `Atspi.role_get_name` answers "radio button".
+    radio_button = 44,
     separator = 50,
     /// A multi-line text view. A single-line field is `entry`.
     text = 61,
@@ -91,6 +96,7 @@ pub const Role = enum(u32) {
             .panel => "panel",
             .button => "button",
             .check_box => "check box",
+            .radio_button => "radio button",
             .separator => "separator",
             .text => "text",
             .window => "window",
@@ -249,6 +255,7 @@ pub fn roleOf(r: access.Role) Role {
         .text_field => .entry,
         .button => .button,
         .check_box => .check_box,
+        .radio_button => .radio_button,
     };
 }
 
@@ -269,7 +276,7 @@ pub fn statesOf(node: *const access.Node, focused: bool) StateSet {
     // stray bit on a label cannot reach the bus; `checkable` says the
     // indicator exists at all, which is what a screen reader needs to say
     // "check box, not checked" rather than nothing.
-    if (node.role == .check_box) {
+    if (node.role == .check_box or node.role == .radio_button) {
         s = s.with(.checkable).set(.checked, node.state.checked);
     }
     return s.set(.focused, focused);

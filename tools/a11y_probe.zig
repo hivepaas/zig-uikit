@@ -60,6 +60,20 @@ pub fn main() !void {
 
     var agree: ui.CheckBox = try .init(&t, &at, row, null, "Tôi đồng ý", false, .{}, .{});
 
+    var sort_items: [3]ui.radio.Radio = .{ .{}, .{}, .{} };
+    var sort: ui.RadioGroup = try .init(
+        &t,
+        &at,
+        row,
+        null,
+        "Sắp xếp",
+        &sort_items,
+        &.{ "theo tên", "theo cỡ", "theo ngày" },
+        0,
+        .{},
+        .{},
+    );
+
     t.layout(.{ .w = 400, .h = 60 });
     _ = t.flush();
 
@@ -140,6 +154,18 @@ pub fn main() !void {
     bridge.stateChanged(agree.node, agree.toggle(&t, &at));
     bridge.stateChanged(ok.node, ok.setDisabled(&t, &at, !agree.checked));
     std.debug.print("checked it again, which enables the button\n", .{});
+
+    // The radio group. One choice is two nodes moving in opposite
+    // directions, which is the shape neither the button nor the check box
+    // has: `checked` goes off one and on the other, and nothing else moves.
+    for (sort.choose(&t, &at, 2)) |m| bridge.stateChanged(m.node, m.state);
+    std.debug.print("chose \"theo ngày\"\n", .{});
+    // Choosing it again moves nothing, so the capture has a gap where a
+    // second pair would be.
+    for (sort.choose(&t, &at, 2)) |m| bridge.stateChanged(m.node, m.state);
+    std.debug.print("chose it again: nothing moved\n", .{});
+    for (sort.choose(&t, &at, 0)) |m| bridge.stateChanged(m.node, m.state);
+    std.debug.print("chose \"theo tên\"\n", .{});
 
     bridge.pump();
     std.debug.print("{d} signals emitted\n", .{bridge.events_emitted});

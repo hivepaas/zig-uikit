@@ -47,9 +47,78 @@ pub const Options = struct {
     pub const mac: Options = .{ .tab_to_controls = false, .click_focuses_controls = false };
 };
 
-fn takesTab(n: *const access.Node, opt: Options) bool {
+fn takesTab(at: *const access.Tree, id: NodeId, n: *const access.Node, opt: Options) bool {
     if (!n.state.focusable or n.state.disabled) return false;
-    return !access.isPressable(n.role) or opt.tab_to_controls;
+    if (!access.isPressable(n.role)) return true;
+    if (!opt.tab_to_controls) return false;
+    // A run of radio buttons is **one** stop, not one each: Tab arrives at
+    // the chosen one and leaves the group, and the arrows move inside it.
+    // Tabbing through five choices to get past them is what this avoids,
+    // and every desktop platform does it.
+    return !access.isOneOfAGroup(n.role) or isGroupStop(at, id);
+}
+
+/// Which member of a group Tab stops at: the chosen one, or the first that
+/// can take focus when none is chosen.
+///
+/// **A group is the nodes of one role under one accessibility parent.** The
+/// alternative is an explicit grouping -- HTML's shared `name`, AT-SPI's
+/// `member-of` relations -- and this tree already has a parent that means
+/// the same thing, since a node's parent is its nearest registered ancestor
+/// in layout and two radio buttons in one box share it. It does mean a
+/// container that is not registered makes one group of everything under it,
+/// which is why `radio.Group` registers itself.
+fn isGroupStop(at: *const access.Tree, id: NodeId) bool {
+    const parent = at.parent(id) orelse return true;
+    const role = (at.get(id) orelse return false).role;
+    var first: NodeId = no_node;
+    for (at.children(parent)) |c| {
+        const n = at.get(c) orelse continue;
+        if (n.role != role or !n.state.focusable or n.state.disabled) continue;
+        if (first == no_node) first = c;
+        // The first chosen one wins, so two checked by mistake still give
+        // exactly one Tab stop rather than none or two.
+        if (n.state.checked) return c == id;
+    }
+    return first == id;
+}
+
+/// Where an arrow key moves focus from `from`: the next member of its group,
+/// wrapping at either end, skipping any that cannot take focus.
+///
+/// Null when `from` is not in such a group, which is how a caller knows to
+/// give the key to whatever is focused instead -- a text field moves its
+/// caret with the same four keys, and asking this first is what keeps the
+/// two from fighting.
+///
+/// What *moving* means is the caller's, as with `activates`: on every
+/// desktop platform an arrow inside a radio group also chooses, and
+/// `focus.zig` does not know what choosing is.
+pub fn arrow(at: *const access.Tree, from: NodeId, backward: bool) ?NodeId {
+    const n = at.get(from) orelse return null;
+    if (!access.isOneOfAGroup(n.role)) return null;
+    const parent = at.parent(from) orelse return null;
+
+    var prev: NodeId = no_node;
+    var first: NodeId = no_node;
+    var last: NodeId = no_node;
+    var take_next = false;
+    var after: NodeId = no_node;
+    for (at.children(parent)) |c| {
+        const m = at.get(c) orelse continue;
+        if (m.role != n.role or !m.state.focusable or m.state.disabled) continue;
+        if (first == no_node) first = c;
+        last = c;
+        if (take_next and after == no_node) after = c;
+        if (c == from) {
+            take_next = true;
+        } else if (!take_next) {
+            prev = c;
+        }
+    }
+    if (first == no_node) return null;
+    if (backward) return if (prev != no_node) prev else last;
+    return if (after != no_node) after else first;
 }
 
 /// Where Tab moves focus from `from` -- Shift+Tab with `backward` -- in tree
@@ -78,7 +147,7 @@ const Walk = struct {
     fn visit(self: *Walk, at: *const access.Tree, id: NodeId) void {
         if (self.found != null and !self.backward) return;
         const n = at.get(id) orelse return;
-        const candidate = takesTab(n, self.opt);
+        const candidate = takesTab(at, id, n, self.opt);
         if (candidate) {
             if (self.first == null) self.first = id;
             self.last = id;

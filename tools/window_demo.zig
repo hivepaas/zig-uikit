@@ -351,6 +351,10 @@ const Focus = struct {
         if (self.bridge) |b| {
             if (moved.check_box) |was| b.stateChanged(demo.agree.?.node, was);
             if (moved.button) |was| b.stateChanged(demo.ok_button.?.node, was);
+            // Two nodes again: the one that lost the choice and the one
+            // that gained it. An empty difference sends nothing, so
+            // choosing the one already chosen is silent without a check.
+            if (moved.radio) |pair| for (pair) |m| b.stateChanged(m.node, m.state);
         }
         std.debug.print("pressed: \"{s}\"{s}\n", .{
             if (self.at.get(n)) |node| node.name else "?",
@@ -373,15 +377,21 @@ const Focus = struct {
 const focus_steps = [_][]const u8{
     "Tab moves focus to the check box, the first control in reading order",
     "Space unchecks it, types no space, and disables the button it governs",
-    "Tab skips the button it just disabled and lands on the field",
+    "Tab skips the button it just disabled and reaches the radio group",
+    "Tab leaves the group in one go: three choices are one stop",
     "a letter types into the field Tab reached that way",
-    "Shift-Tab goes back to the check box, past the button Tab skipped",
+    "Shift-Tab goes back into the radio group",
+    "Shift-Tab again reaches the check box, past the button Tab skipped",
     "Space checks it again, and the button takes Tab once more",
     "Tab moves focus to the button, and the input method lets go of the field",
     "Space presses it, and types no space",
     "a letter with the button focused types nothing",
-    "Shift-Tab goes back to the check box",
-    "Shift-Tab again reaches the field, and the input method has it again",
+    "Tab moves into the radio group, at the one that is chosen",
+    "Down chooses the next one and takes focus with it, and types nothing",
+    "Up goes back to the one before it",
+    "Shift-Tab goes back to the button",
+    "Shift-Tab again to the check box",
+    "Shift-Tab once more reaches the field, and the input method has it again",
     "a letter types into it again",
     "a click on the button presses it and focuses it, as GTK does",
     "a press on the button let go off it presses nothing",
@@ -920,6 +930,19 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 const on_field = focus.node == demo.editable_node and win.ime_doc == doc and ax.focus == demo.editable_node;
                 const on_button = focus.node == demo.ok_button.?.node and win.ime_doc == null and ax.focus == demo.ok_button.?.node;
                 const on_check = focus.node == demo.agree.?.node and win.ime_doc == null and ax.focus == demo.agree.?.node;
+                const g = &demo.sort_by.?;
+                // Focus on the group member that is chosen, with the widget
+                // and the accessibility tree agreeing about which that is.
+                const onRadio = struct {
+                    fn f(grp: *const ui.RadioGroup, tree: *const ui.access.Tree, node: ui.access.NodeId, want: usize) bool {
+                        if (node != grp.items[want].node or grp.chosen != want) return false;
+                        for (grp.items, 0..) |it, k| {
+                            if (it.chosen != (k == want)) return false;
+                            if ((tree.get(it.node) orelse return false).state.checked != (k == want)) return false;
+                        }
+                        return true;
+                    }
+                }.f;
                 const checked = demo.agree.?.checked;
                 // Asked of the widget *and* of the accessibility tree, since
                 // the whole point of `setDisabled` is that the two cannot
@@ -935,30 +958,38 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 const ok = switch (i) {
                     0 => on_check and checked,
                     1 => on_check and !checked and btn_off and focus.activated == 1 and same_text,
-                    2 => on_field,
-                    3 => on_field and typed_one,
-                    4 => on_check and back_tabs == 1,
-                    5 => on_check and checked and !btn_off and focus.activated == 2 and same_text,
-                    6 => on_button,
-                    7 => focus.activated == 3 and same_text,
-                    8 => same_text,
-                    9 => on_check and back_tabs == 2,
-                    10 => on_field and back_tabs == 3,
-                    11 => on_field and typed_one,
-                    12 => focus.activated == 4 and on_button,
-                    13 => focus.activated == 4 and on_button,
-                    14 => on_button,
-                    15 => on_check and !checked and btn_off and focus.activated == 5,
+                    2 => onRadio(g, &ax, focus.node, 1),
+                    3 => on_field,
+                    4 => on_field and typed_one,
+                    5 => onRadio(g, &ax, focus.node, 1) and back_tabs == 1,
+                    6 => on_check and back_tabs == 2,
+                    7 => on_check and checked and !btn_off and focus.activated == 2 and same_text,
+                    8 => on_button,
+                    9 => focus.activated == 3 and same_text,
+                    10 => same_text,
+                    11 => onRadio(g, &ax, focus.node, 1),
+                    // An arrow moves *and* chooses, and the key never
+                    // reaches the field: the same four keys move its caret.
+                    12 => onRadio(g, &ax, focus.node, 2) and focus.activated == 4 and same_text,
+                    13 => onRadio(g, &ax, focus.node, 1) and focus.activated == 5 and same_text,
+                    14 => on_button and back_tabs == 3,
+                    15 => on_check and back_tabs == 4,
+                    16 => on_field and back_tabs == 5,
+                    17 => on_field and typed_one,
+                    18 => focus.activated == 6 and on_button,
+                    19 => focus.activated == 6 and on_button,
+                    20 => on_button,
+                    21 => on_check and !checked and btn_off and focus.activated == 7,
                     // Nothing armed, nothing fired, and focus left where the
                     // previous step put it: a disabled control is not a hole
                     // that focus falls through.
-                    16 => on_check and focus.activated == 5 and btn_off,
-                    17 => on_check and checked and !btn_off and focus.activated == 6,
-                    18 => on_field and std.mem.startsWith(u8, s[doc.focus..], "ngang"),
-                    19 => on_field and same_sel,
-                    20 => on_field and std.mem.eql(u8, s[sel.start..sel.end], "này"),
-                    21 => on_field and sel.start == sel.end and sel.start >= nay and sel.start <= nay + "này".len,
-                    22 => on_field and sel.start == nay and sel.end == std.mem.indexOf(u8, s, "dòng.").?,
+                    22 => on_check and focus.activated == 7 and btn_off,
+                    23 => on_check and checked and !btn_off and focus.activated == 8,
+                    24 => on_field and std.mem.startsWith(u8, s[doc.focus..], "ngang"),
+                    25 => on_field and same_sel,
+                    26 => on_field and std.mem.eql(u8, s[sel.start..sel.end], "này"),
+                    27 => on_field and sel.start == sel.end and sel.start >= nay and sel.start <= nay + "này".len,
+                    28 => on_field and sel.start == nay and sel.end == std.mem.indexOf(u8, s, "dòng.").?,
                     else => unreachable,
                 };
                 if (!ok) focus_wrong += 1;
@@ -984,40 +1015,46 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 // Clicks of consecutive steps are far enough apart on the
                 // compositor's clock not to count as one run: the direct path
                 // stamps a second a step, and through VNC this waits.
-                if (focus_at >= 12 and focus_at != 21) driver.wait(450);
+                if (focus_at >= 18 and focus_at != 27) driver.wait(450);
                 const tab = ui.KeyEvent.named(.tab);
                 const shift_tab = ui.KeyEvent.named(.tab).withMods(.{ .shift = true });
                 switch (focus_at) {
                     0 => try driver.key(tab, rfb.keysym.tab),
                     1 => try driver.key(ui.KeyEvent.typed(" "), ' '),
                     2 => try driver.key(tab, rfb.keysym.tab),
-                    3 => try driver.key(ui.KeyEvent.typed("x"), 'x'),
-                    4 => try driver.key(shift_tab, rfb.keysym.tab),
-                    5 => try driver.key(ui.KeyEvent.typed(" "), ' '),
-                    6 => try driver.key(tab, rfb.keysym.tab),
+                    3 => try driver.key(tab, rfb.keysym.tab),
+                    4 => try driver.key(ui.KeyEvent.typed("x"), 'x'),
+                    5 => try driver.key(shift_tab, rfb.keysym.tab),
+                    6 => try driver.key(shift_tab, rfb.keysym.tab),
                     7 => try driver.key(ui.KeyEvent.typed(" "), ' '),
-                    8 => try driver.key(ui.KeyEvent.typed("x"), 'x'),
-                    9 => try driver.key(shift_tab, rfb.keysym.tab),
-                    10 => try driver.key(shift_tab, rfb.keysym.tab),
-                    11 => try driver.key(ui.KeyEvent.typed("x"), 'x'),
-                    12 => try driver.click(button_mid, ms),
-                    13 => {
+                    8 => try driver.key(tab, rfb.keysym.tab),
+                    9 => try driver.key(ui.KeyEvent.typed(" "), ' '),
+                    10 => try driver.key(ui.KeyEvent.typed("x"), 'x'),
+                    11 => try driver.key(tab, rfb.keysym.tab),
+                    12 => try driver.key(ui.KeyEvent.named(.down), rfb.keysym.down),
+                    13 => try driver.key(ui.KeyEvent.named(.up), rfb.keysym.up),
+                    14 => try driver.key(shift_tab, rfb.keysym.tab),
+                    15 => try driver.key(shift_tab, rfb.keysym.tab),
+                    16 => try driver.key(shift_tab, rfb.keysym.tab),
+                    17 => try driver.key(ui.KeyEvent.typed("x"), 'x'),
+                    18 => try driver.click(button_mid, ms),
+                    19 => {
                         try driver.move(button_mid);
                         try driver.button(true, ms);
                         try driver.move(label);
                         try driver.button(false, ms + 40);
                     },
-                    14 => try driver.click(label, ms),
-                    15 => try driver.click(check_mid, ms),
+                    20 => try driver.click(label, ms),
+                    21 => try driver.click(check_mid, ms),
                     // On a button that is disabled, which arms nothing,
                     // fires nothing and takes no focus.
-                    16 => try driver.click(button_mid, ms),
-                    17 => try driver.click(check_mid, ms),
+                    22 => try driver.click(button_mid, ms),
+                    23 => try driver.click(check_mid, ms),
                     // A word the popover does not cover; the next step is
                     // the part it does.
-                    18 => try driver.click(charPoint(&t, s, std.mem.indexOf(u8, s, "ngang").?, 0.1), ms),
-                    19 => try driver.click(demo.popoverOverField(&t) orelse return error.PopoverNoLongerCoversTheField, ms),
-                    20 => {
+                    24 => try driver.click(charPoint(&t, s, std.mem.indexOf(u8, s, "ngang").?, 0.1), ms),
+                    25 => try driver.click(demo.popoverOverField(&t) orelse return error.PopoverNoLongerCoversTheField, ms),
+                    26 => {
                         const p = charPoint(&t, s, nay + 1, 0.5);
                         try driver.click(p, ms);
                         driver.wait(100);
@@ -1025,11 +1062,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     },
                     // 600 ms after the last press of the previous step, at
                     // the same place.
-                    21 => {
+                    27 => {
                         driver.wait(600);
                         try driver.click(charPoint(&t, s, nay + 1, 0.5), ms - 1000 + 100 + 600);
                     },
-                    22 => {
+                    28 => {
                         const from = charPoint(&t, s, nay, 0.25);
                         const to = charPoint(&t, s, std.mem.indexOf(u8, s, "dòng.").?, 0.25);
                         try driver.move(from);
@@ -1188,6 +1225,20 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 if (ev.mods.shift) back_tabs += 1;
                 if (ui.focus.next(&ax, focus.node, ev.mods.shift, Focus.options)) |n| focus.set(n);
                 continue;
+            }
+            // The arrows, asked *before* the field gets them. Inside a
+            // radio group they move between the members and choose the one
+            // they land on; anywhere else `arrow` answers null and the key
+            // falls through to the field, which uses the same four for its
+            // caret.
+            if ((ev.key == .down or ev.key == .right or ev.key == .up or ev.key == .left) and
+                !ev.mods.anyAccel())
+            {
+                if (ui.focus.arrow(&ax, focus.node, ev.key == .up or ev.key == .left)) |n| {
+                    focus.set(n);
+                    focus.activate(n);
+                    continue;
+                }
             }
             if (ui.focus.activates(&ax, focus.node, ev)) {
                 focus.activate(focus.node);

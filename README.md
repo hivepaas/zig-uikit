@@ -7,12 +7,12 @@ A declarative GPU UI toolkit for Zig.
 > stack, a keyboard and input methods on both platforms that type into one
 > document, and an AT-SPI accessibility tree, exist and are tested. Both
 > backends draw text; accessibility is Linux-only so far.
-> There are **four** widgets — a text field, a push button, a check box and a
-> scroll bar — and nothing else: no list, no radio group, no menu. Expect the
-> API to change without notice.
+> There are **five** widgets — a text field, a push button, a check box, a
+> scroll bar and a radio group — and nothing else: no list, no menu, no
+> combo box. Expect the API to change without notice.
 
 ```sh
-zig build test                           # 298 tests, no platform dependencies
+zig build test                           # 307 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 28 tests, needs a font installed
@@ -2213,6 +2213,112 @@ cannot run. Reading what already happens says otherwise: `mouseDown` asks the
 field where the point is **unclamped** and returns early when it is outside,
 so a press on the bar sets no gesture, and `mouseDragged` does nothing without
 one. The field declines it by itself. The hook stays as it is.
+
+## A radio group, and the thing the focus layer did not know
+
+The fifth widget, and the first one that is *several controls that only make
+sense together*. A check box is a bit; this is a bit that unsets its siblings.
+That difference is the whole widget — and it is also why `focus.zig` had to
+learn something new.
+
+![the sidebar's radio group: three choices with the middle one chosen](docs/demo.png)
+
+### A run of them is one Tab stop, with the arrows inside it
+
+Tabbing through five choices to get past them is what every desktop platform
+avoids, and this did not. So `takesTab` grew a case: a radio button is a stop
+only if it is **the chosen one**, or the first that can take focus when none
+is. Tab arrives at the choice the user made, Tab again leaves the group, and
+`focus.arrow` moves between the members.
+
+That makes Tab come back to where the user left the group, which falls out of
+the same rule rather than being arranged for:
+
+```
+  tab       -> radio     chosen=1 -- ok
+  down      -> radio     chosen=2 -- ok
+  down      -> radio     chosen=0 -- ok     (wraps)
+  up        -> radio     chosen=2 -- ok     (wraps back)
+  tab       -> field     chosen=2 -- ok
+  shift_tab -> radio     chosen=2 -- ok     (the one it was left on)
+```
+
+**A group is the nodes of one role under one accessibility parent.** The
+alternative is an explicit grouping — HTML's shared `name`, AT-SPI's
+`member-of` relations — and this tree already has a parent that means the
+same thing, because a node's parent is its nearest registered ancestor in
+layout. It does mean an unregistered container makes one group of everything
+under it, which is why `radio.Group` registers itself.
+
+`focus.arrow` answers null off a group member, and that is load-bearing: the
+window demos ask it *before* giving the key to anything else, and a text field
+moves its caret with the same four keys. Null is how the two avoid fighting
+over them.
+
+What an arrow *means* is the caller's, as with `activates`. On every desktop
+platform an arrow inside a radio group also chooses, so the demos move focus
+and then call the same `demo.activate` a press calls, rather than having a
+second path that means the same thing.
+
+### It can draw its indicator, unlike the check box
+
+`check_box.zig` carries a long note about not being able to draw a tick: the
+renderer has a rounded rectangle and a glyph, and two strokes at an angle are
+neither. A radio button is luckier. **A circle is a rounded rectangle** with
+the radius at half the side, so the ring and the dot inside it are exactly
+what the primitives already draw. Nothing is approximated and nothing depends
+on which fonts happen to be installed.
+
+The dot dims when the member is disabled. That one was not found by looking:
+it is the same bug a picture found in the check box one commit earlier, and
+the lesson travelled.
+
+### Exclusivity has one owner
+
+`Group` holds the members and is the only thing that may change which is
+chosen, because "exactly one" is an invariant over all of them and an
+invariant with two owners is not an invariant. It allocates nothing — the
+caller hands it the storage for its members — so there is no `deinit` to
+forget.
+
+`choose` answers with the accessibility states of **both** nodes: the one that
+lost it and the one that gained it. On the wire that is one press and two
+signals, with a gap where choosing the already-chosen one would have been:
+
+```
+member=StateChanged  detail=checked  detail1=0
+member=StateChanged  detail=checked  detail1=1
+member=StateChanged  detail=checked  detail1=0
+member=StateChanged  detail=checked  detail1=1
+```
+
+### What a screen reader is not told
+
+AT-SPI ties a group together with `member-of` relations, and this sends none:
+the accessibility tree has no notion of a relation at all. There is also no
+radio *group* role to send — that was read off the library rather than
+recalled: `Atspi.Role` offers `RADIO_BUTTON` (44, "radio button") and
+`RADIO_MENU_ITEM`, and nothing else with RADIO or GROUP in the name. A group
+is a `panel` of radio buttons.
+
+So Orca gets the role, `checkable`, and `checked` on exactly one of them. What
+it will *not* say is "2 of 3", because that comes from the relations. Named
+rather than hidden; relations are their own piece of work, like the value
+interface the scroll bar wants.
+
+### What is not verified
+
+The two `--focus` scripts again, which grew to 29 and 26 steps. Adding a Tab
+stop moved them, and the windowless walk is what noticed — one line said
+`WRONG` the moment the group was built, before anything else had been
+touched, which is the whole reason that walk exists. Its sixteen keyboard
+steps now cover the group; the compositor, the input method, click timing and
+the pixels still do not run here.
+
+One macOS-specific doubt worth writing down: with a radio focused the field is
+not the text target, so an arrow should arrive as an ordinary key the way
+Space already does with the button focused. That is reasoning from the code,
+not a measurement, and the macOS script has never been run.
 
 ## The Vulkan backend
 

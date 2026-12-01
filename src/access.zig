@@ -63,7 +63,32 @@ pub const Role = enum {
     /// is in this list: a screen reader says "check box, checked" and not
     /// "button".
     check_box,
+    /// One choice out of several. Its state is `State.checked`, like a check
+    /// box's, and what makes it a different role is that **choosing it
+    /// unchooses its siblings** -- which is also why `focus.zig` treats a
+    /// run of them as one Tab stop with arrows inside it.
+    ///
+    /// There is no radio *group* role here because AT-SPI has none: a group
+    /// is a `panel` holding radio buttons, tied together by `member-of`
+    /// relations, and `Atspi.Role` offers only `RADIO_BUTTON` and
+    /// `RADIO_MENU_ITEM`. So a group is a `group`, and the relations are not
+    /// implemented -- see `a11y.zig`.
+    radio_button,
 };
+
+/// Whether a run of these, under one accessibility parent, is **one** Tab
+/// stop with arrow keys inside it rather than one stop each.
+///
+/// Separate from `isPressable` because they are different questions that
+/// happen to have the same answer for every role written so far: a check box
+/// is pressed and is its own Tab stop, a radio button is pressed and is not.
+/// Menu items and list rows would be the other way round.
+pub fn isOneOfAGroup(r: Role) bool {
+    return switch (r) {
+        .radio_button => true,
+        .window, .group, .static_text, .text_field, .button, .check_box => false,
+    };
+}
 
 /// The roles that are pressed: armed on a press and fired on a release over
 /// the same one.
@@ -75,7 +100,7 @@ pub const Role = enum {
 /// pressable role the two were the same sentence. With two they are not.
 pub fn isPressable(r: Role) bool {
     return switch (r) {
-        .button, .check_box => true,
+        .button, .check_box, .radio_button => true,
         .window, .group, .static_text, .text_field => false,
     };
 }

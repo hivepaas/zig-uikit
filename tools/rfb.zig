@@ -67,6 +67,11 @@ pub const keysym = struct {
     pub const tab: u32 = 0xff09;
     pub const shift_l: u32 = 0xffe1;
     pub const escape: u32 = 0xff1b;
+    // Read out of `/usr/include/X11/keysymdef.h`, where the two above it
+    // also are -- which is what makes these two believable rather than
+    // recalled.
+    pub const up: u32 = 0xff52;
+    pub const down: u32 = 0xff54;
 };
 
 /// Key codes, for `keyCode`. The QEMU extended key event carries a "qnum",

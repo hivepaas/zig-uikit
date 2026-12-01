@@ -76,6 +76,16 @@ pub var list_panel: Index = std.math.maxInt(Index);
 /// `list_panel`'s -- so the tools that scroll with the wheel or with a key
 /// need only call `refresh` and the thumb follows.
 pub var list_bar: ?ui.ScrollBar = null;
+/// The sidebar's radio group, and the storage for its members.
+///
+/// The widget allocates nothing: the caller owns the members, which is why
+/// this is an array here rather than something with a `deinit` to forget.
+/// It drives nothing else in this interface on purpose -- the check box
+/// already shows one control changing another's state, and what this is
+/// here to show is exclusivity, one Tab stop for three choices, and the
+/// arrow keys inside it.
+pub var sort_items: [3]ui.radio.Radio = .{ .{}, .{}, .{} };
+pub var sort_by: ?ui.RadioGroup = null;
 
 
 /// The accessibility tree `buildUi` registers its nodes in, when the caller
@@ -208,6 +218,10 @@ pub fn paintFocus(t: *Tree, focused: ui.access.NodeId, press: ui.focus.Press) vo
         c.setFocus(focused, press);
         _ = c.refresh(t);
     }
+    if (sort_by) |*g| {
+        g.setFocus(focused, press);
+        _ = g.refresh(t);
+    }
     if (editable) |*ed| ed.setSelectionColor(
         t,
         if (focused == editable_node) selection_color else Color.hex(0x464A52),
@@ -240,6 +254,11 @@ pub fn hoverControl(t: *Tree, el: Index) bool {
         c.setHovered(in);
         _ = c.refresh(t);
         on = on or in;
+    }
+    if (sort_by) |*g| {
+        g.setHovered(t, el);
+        _ = g.refresh(t);
+        on = on or g.indexOf(t, el) != null;
     }
     if (list_bar) |*b| {
         // The *thumb*, not the bar: pointing at the groove is not pointing
@@ -313,6 +332,9 @@ pub fn pointerToBar(t: *Tree, sc: *const ui.Scene, kind: PointerKind, p: ui.Poin
 pub const Activated = struct {
     check_box: ?ui.access.State = null,
     button: ?ui.access.State = null,
+    /// The member that lost the choice and the one that gained it, in that
+    /// order. One press moves two nodes, as the check box moves two.
+    radio: ?[2]ui.radio.Group.Moved = null,
 };
 
 /// What a press on `node` *means* here, carried out.
@@ -330,6 +352,14 @@ pub const Activated = struct {
 /// button alone needs no check here; see the gap in the capture in the
 /// README.
 pub fn activate(t: *Tree, node: ui.access.NodeId) Activated {
+    // A radio button: choosing it unchooses whichever was chosen. This is
+    // also what an *arrow* does, because on every desktop platform an arrow
+    // inside a radio group chooses the one it moves to -- so the window
+    // demos move focus with `focus.arrow` and then call this, rather than
+    // having a second path that means the same thing.
+    if (sort_by) |*g| if (g.indexOfNode(node)) |i| {
+        return .{ .radio = g.choose(t, access_tree, i) };
+    };
     const cb = if (agree) |*c| c else return .{};
     if (node != cb.node) return .{};
     var r: Activated = .{ .check_box = cb.toggle(t, access_tree) };
@@ -829,6 +859,37 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         if (ui_font == null) try placeholder(t, ok_button.?.label, "Đồng ý", Color.white);
     }
 
+    // --- the radio group, at the foot of the sidebar ---
+    //
+    // After the popover in the tree, which is after it in reading order too:
+    // the popover floats at the top of the sidebar and this sits at the
+    // bottom. Registration order is focus order, so the two have to agree,
+    // and here they do without anything being arranged for it.
+    _ = try t.appendChild(sidebar, .{ .height = .{ .grow = 1 } });
+    _ = try label(t, sidebar, strong_font, atlas, "Sắp xếp", bright);
+    const sort_captions = [_][]const u8{ "theo tên", "theo cỡ", "theo ngày" };
+    sort_by = try ui.RadioGroup.init(
+        t,
+        access_tree,
+        sidebar,
+        if (ui_font != null) ui_shaper.shaper() else null,
+        "Sắp xếp",
+        &sort_items,
+        &sort_captions,
+        1,
+        .{
+            .circle_chosen = accent,
+            .circle_hovered = hover_tint,
+            .circle_armed = Color.hex(0x3A62C0),
+            .ring = Color.hex(0xBFD3FF),
+            .text = bright,
+        },
+        .{},
+    );
+    if (ui_font == null) for (sort_by.?.items, sort_captions) |it, c| {
+        try placeholder(t, it.label, c, bright);
+    };
+
     // --- content ---
     const content = try t.appendChild(body, .{
         .axis = .col,
@@ -1244,22 +1305,42 @@ pub fn main() !void {
 /// It runs last because it leaves the interface in whatever state the walk
 /// ends in, and both images are written before it.
 fn walkKeyboard(t: *Tree, at: *ui.access.Tree) u32 {
-    const Key = enum { tab, shift_tab, space };
-    const Stop = enum { check_box, button, field };
-    const Step = struct { key: Key, stop: Stop, checked: bool, off: bool };
+    const Key = enum { tab, shift_tab, space, down, up };
+    const Stop = enum { check_box, button, field, radio };
+    const Step = struct {
+        key: Key,
+        stop: Stop,
+        checked: bool,
+        off: bool,
+        /// Which member of the radio group is chosen -- and, whenever the
+        /// stop is `radio`, which one has focus, because Tab arrives at the
+        /// chosen one and an arrow chooses the one it moves to.
+        chosen: usize,
+    };
     const steps = [_]Step{
-        .{ .key = .tab, .stop = .check_box, .checked = true, .off = false },
-        .{ .key = .space, .stop = .check_box, .checked = false, .off = true },
-        // The button is disabled now, so Tab goes straight past it.
-        .{ .key = .tab, .stop = .field, .checked = false, .off = true },
-        .{ .key = .shift_tab, .stop = .check_box, .checked = false, .off = true },
-        .{ .key = .space, .stop = .check_box, .checked = true, .off = false },
-        .{ .key = .tab, .stop = .button, .checked = true, .off = false },
-        // Space on the button fires it and changes nothing: the check box
-        // keeps its value and the button stays enabled.
-        .{ .key = .space, .stop = .button, .checked = true, .off = false },
-        .{ .key = .shift_tab, .stop = .check_box, .checked = true, .off = false },
-        .{ .key = .shift_tab, .stop = .field, .checked = true, .off = false },
+        .{ .key = .tab, .stop = .check_box, .checked = true, .off = false, .chosen = 1 },
+        .{ .key = .space, .stop = .check_box, .checked = false, .off = true, .chosen = 1 },
+        // The button is disabled now, so Tab goes straight past it -- into
+        // the radio group, at the one that is chosen.
+        .{ .key = .tab, .stop = .radio, .checked = false, .off = true, .chosen = 1 },
+        // And out the other side: three choices are **one** Tab stop.
+        .{ .key = .tab, .stop = .field, .checked = false, .off = true, .chosen = 1 },
+        .{ .key = .shift_tab, .stop = .radio, .checked = false, .off = true, .chosen = 1 },
+        .{ .key = .shift_tab, .stop = .check_box, .checked = false, .off = true, .chosen = 1 },
+        .{ .key = .space, .stop = .check_box, .checked = true, .off = false, .chosen = 1 },
+        .{ .key = .tab, .stop = .button, .checked = true, .off = false, .chosen = 1 },
+        // Space on the button fires it and changes nothing.
+        .{ .key = .space, .stop = .button, .checked = true, .off = false, .chosen = 1 },
+        .{ .key = .tab, .stop = .radio, .checked = true, .off = false, .chosen = 1 },
+        // Inside the group the arrows move, and moving chooses.
+        .{ .key = .down, .stop = .radio, .checked = true, .off = false, .chosen = 2 },
+        .{ .key = .down, .stop = .radio, .checked = true, .off = false, .chosen = 0 },
+        .{ .key = .up, .stop = .radio, .checked = true, .off = false, .chosen = 2 },
+        .{ .key = .tab, .stop = .field, .checked = true, .off = false, .chosen = 2 },
+        // Back into the group at the one the user left it on, which is what
+        // the Tab stop following the choice is for.
+        .{ .key = .shift_tab, .stop = .radio, .checked = true, .off = false, .chosen = 2 },
+        .{ .key = .shift_tab, .stop = .button, .checked = true, .off = false, .chosen = 2 },
     };
 
     var focused = ui.access.no_node;
@@ -1270,23 +1351,38 @@ fn walkKeyboard(t: *Tree, at: *ui.access.Tree) u32 {
             .space => if (ui.focus.activates(at, focused, ui.KeyEvent.typed(" "))) {
                 _ = activate(t, focused);
             },
+            // Asked before anything else is given the key, which is what
+            // lets a text field keep the same four keys for its caret: off a
+            // group member this answers null and the field gets them.
+            .down, .up => if (ui.focus.arrow(at, focused, st.key == .up)) |n| {
+                focused = n;
+                if (sort_by) |*g| if (g.indexOfNode(n)) |i| {
+                    _ = g.choose(t, access_tree, i);
+                };
+            },
         }
         const want: ui.access.NodeId = switch (st.stop) {
             .check_box => agree.?.node,
             .button => ok_button.?.node,
             .field => editable_node,
+            .radio => sort_by.?.items[st.chosen].node,
         };
         const node_off = at.get(ok_button.?.node).?.state.disabled;
         const node_checked = at.get(agree.?.node).?.state.checked;
         // The widget and the accessibility tree are asked separately. They
-        // are kept in step by `setDisabled` and `setChecked`, and a check of
-        // only one of them would pass if that ever stopped being true.
-        const ok = focused == want and
+        // are kept in step by `setDisabled`, `setChecked` and `choose`, and
+        // a check of only one of them would pass if that stopped being true.
+        var radio_ok = sort_by.?.chosen == st.chosen;
+        for (sort_by.?.items, 0..) |it, i| {
+            if (it.chosen != (i == st.chosen)) radio_ok = false;
+            if (at.get(it.node).?.state.checked != (i == st.chosen)) radio_ok = false;
+        }
+        const ok = focused == want and radio_ok and
             agree.?.checked == st.checked and node_checked == st.checked and
             ok_button.?.state.disabled == st.off and node_off == st.off;
         if (!ok) wrong += 1;
-        std.debug.print("  {t:<9} -> {t:<9} checked={} button_off={} -- {s}\n", .{
-            st.key, st.stop, st.checked, st.off, if (ok) "ok" else "WRONG",
+        std.debug.print("  {t:<9} -> {t:<9} checked={} button_off={} chosen={d} -- {s}\n", .{
+            st.key, st.stop, st.checked, st.off, st.chosen, if (ok) "ok" else "WRONG",
         });
     }
     return wrong;
