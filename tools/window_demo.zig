@@ -268,7 +268,8 @@ const Focus = struct {
     bridge: ?*atspi.Bridge,
     node: ui.access.NodeId,
     press: ui.focus.Press = .{},
-    /// Button activations, by the pointer or by Space.
+    /// Control activations -- a button fired or a check box toggled -- by
+    /// the pointer or by Space.
     activated: u32 = 0,
 
     const options: ui.focus.Options = .{};
@@ -292,9 +293,33 @@ const Focus = struct {
         demo.paintFocus(self.t, self.node, self.press);
     }
 
+    /// A control was pressed -- by the pointer letting go over it, or by
+    /// Space. What that *means* is the interface's: `demo.activate` toggles
+    /// the check box and enables or disables the button it governs, and
+    /// answers with the states those nodes had, which is exactly what the
+    /// bridge turns into signals.
+    ///
+    /// Both are passed on without being filtered. `stateChanged` sends
+    /// nothing when the difference between the two state sets is empty, so
+    /// pressing the button -- which changes no state at all -- emits
+    /// nothing here, and that gap is visible in a capture.
     fn activate(self: *Focus, n: ui.access.NodeId) void {
         self.activated += 1;
-        std.debug.print("pressed: \"{s}\"\n", .{if (self.at.get(n)) |node| node.name else "?"});
+        const moved = demo.activate(self.t, n);
+        if (self.bridge) |b| {
+            if (moved.check_box) |was| b.stateChanged(demo.agree.?.node, was);
+            if (moved.button) |was| b.stateChanged(demo.ok_button.?.node, was);
+        }
+        std.debug.print("pressed: \"{s}\"{s}\n", .{
+            if (self.at.get(n)) |node| node.name else "?",
+            if (moved.check_box) |_|
+                (if (demo.agree.?.checked) " -- checked, the button is enabled" else " -- unchecked, the button is disabled")
+            else
+                "",
+        });
+        // The ring, the fill and the mark all follow from state this just
+        // changed, and nothing else in the loop recomputes them.
+        self.paint();
     }
 };
 
@@ -304,14 +329,24 @@ const Focus = struct {
 /// listeners call -- so everything is exercised except the compositor
 /// delivering them, which a headless Weston with no seat cannot do.
 const focus_steps = [_][]const u8{
+    "Tab moves focus to the check box, the first control in reading order",
+    "Space unchecks it, types no space, and disables the button it governs",
+    "Tab skips the button it just disabled and lands on the field",
+    "a letter types into the field Tab reached that way",
+    "Shift-Tab goes back to the check box, past the button Tab skipped",
+    "Space checks it again, and the button takes Tab once more",
     "Tab moves focus to the button, and the input method lets go of the field",
     "Space presses it, and types no space",
     "a letter with the button focused types nothing",
-    "Shift-Tab goes back to the field, and the input method has it again",
+    "Shift-Tab goes back to the check box",
+    "Shift-Tab again reaches the field, and the input method has it again",
     "a letter types into it again",
     "a click on the button presses it and focuses it, as GTK does",
     "a press on the button let go off it presses nothing",
     "a click on a label leaves focus where it was",
+    "a click on the check box's caption toggles it: the caption is the control",
+    "a click on the button it disabled presses nothing and moves no focus",
+    "a click on the check box enables the button again",
     "a click in the field focuses it and places the caret, in one click",
     "a click on the popover where it covers the field leaves the caret alone",
     "two clicks 100 ms apart select a word: counted here, not by the compositor",
@@ -632,7 +667,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .node = if (demo.editable_node != ui.access.no_node) demo.editable_node else ui.access.no_node,
     };
     // Logged in before the first frame, so a wrong password or a compositor
-    // without VNC is an error at once rather than thirteen wrong steps.
+    // without VNC is an error at once rather than a score of wrong steps.
     var vnc_client: ?rfb.Client = null;
     defer if (vnc_client) |*v| v.deinit();
     if (vnc) {
@@ -822,24 +857,46 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 const i = focus_at - 1;
                 const on_field = focus.node == demo.editable_node and win.ime_doc == doc and ax.focus == demo.editable_node;
                 const on_button = focus.node == demo.ok_button.?.node and win.ime_doc == null and ax.focus == demo.ok_button.?.node;
+                const on_check = focus.node == demo.agree.?.node and win.ime_doc == null and ax.focus == demo.agree.?.node;
+                const checked = demo.agree.?.checked;
+                // Asked of the widget *and* of the accessibility tree, since
+                // the whole point of `setDisabled` is that the two cannot
+                // drift apart; a check of only one would pass if they did.
+                const btn_off = demo.ok_button.?.state.disabled and
+                    ax.get(demo.ok_button.?.node).?.state.disabled;
+                const typed_one = s.len == focus_before.items.len + 1 and
+                    doc.focus > 0 and s[doc.focus - 1] == 'x';
                 const same_text = std.mem.eql(u8, s, focus_before.items);
                 const same_sel = doc.focus == focus_sel[0] and doc.anchor == focus_sel[1];
                 const nay = std.mem.indexOf(u8, s, "này").?;
                 const sel = doc.selection();
                 const ok = switch (i) {
-                    0 => on_button,
-                    1 => focus.activated == 1 and same_text,
-                    2 => same_text,
-                    3 => on_field,
-                    4 => on_field and s.len == focus_before.items.len + 1 and doc.focus > 0 and s[doc.focus - 1] == 'x',
-                    5 => focus.activated == 2 and on_button,
-                    6 => focus.activated == 2 and on_button,
-                    7 => on_button,
-                    8 => on_field and std.mem.startsWith(u8, s[doc.focus..], "ngang"),
-                    9 => on_field and same_sel,
-                    10 => on_field and std.mem.eql(u8, s[sel.start..sel.end], "này"),
-                    11 => on_field and sel.start == sel.end and sel.start >= nay and sel.start <= nay + "này".len,
-                    12 => on_field and sel.start == nay and sel.end == std.mem.indexOf(u8, s, "dòng.").?,
+                    0 => on_check and checked,
+                    1 => on_check and !checked and btn_off and focus.activated == 1 and same_text,
+                    2 => on_field,
+                    3 => on_field and typed_one,
+                    4 => on_check,
+                    5 => on_check and checked and !btn_off and focus.activated == 2 and same_text,
+                    6 => on_button,
+                    7 => focus.activated == 3 and same_text,
+                    8 => same_text,
+                    9 => on_check,
+                    10 => on_field,
+                    11 => on_field and typed_one,
+                    12 => focus.activated == 4 and on_button,
+                    13 => focus.activated == 4 and on_button,
+                    14 => on_button,
+                    15 => on_check and !checked and btn_off and focus.activated == 5,
+                    // Nothing armed, nothing fired, and focus left where the
+                    // previous step put it: a disabled control is not a hole
+                    // that focus falls through.
+                    16 => on_check and focus.activated == 5 and btn_off,
+                    17 => on_check and checked and !btn_off and focus.activated == 6,
+                    18 => on_field and std.mem.startsWith(u8, s[doc.focus..], "ngang"),
+                    19 => on_field and same_sel,
+                    20 => on_field and std.mem.eql(u8, s[sel.start..sel.end], "này"),
+                    21 => on_field and sel.start == sel.end and sel.start >= nay and sel.start <= nay + "này".len,
+                    22 => on_field and sel.start == nay and sel.end == std.mem.indexOf(u8, s, "dòng.").?,
                     else => unreachable,
                 };
                 if (!ok) focus_wrong += 1;
@@ -851,6 +908,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 focus_sel = .{ doc.focus, doc.anchor };
                 const bb = t.bounds(demo.ok_button.?.box);
                 const button_mid: ui.Point = .{ .x = bb.x + bb.w / 2, .y = bb.y + bb.h / 2 };
+                // The middle of the whole control, which lands on the
+                // caption and not on the square: a press there has to walk
+                // up to the check box, because the caption is not a node.
+                const cb = t.bounds(demo.agree.?.box);
+                const check_mid: ui.Point = .{ .x = cb.x + cb.w * 0.8, .y = cb.y + cb.h / 2 };
                 const label = demo.labelAboveField(&t);
                 // The compositor's clock, a second a step: far enough apart
                 // that no two steps' clicks run together.
@@ -860,26 +922,40 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 // Clicks of consecutive steps are far enough apart on the
                 // compositor's clock not to count as one run: the direct path
                 // stamps a second a step, and through VNC this waits.
-                if (focus_at >= 5 and focus_at != 11) driver.wait(450);
+                if (focus_at >= 12 and focus_at != 21) driver.wait(450);
+                const tab = ui.KeyEvent.named(.tab);
+                const shift_tab = ui.KeyEvent.named(.tab).withMods(.{ .shift = true });
                 switch (focus_at) {
-                    0 => try driver.key(ui.KeyEvent.named(.tab), rfb.keysym.tab),
+                    0 => try driver.key(tab, rfb.keysym.tab),
                     1 => try driver.key(ui.KeyEvent.typed(" "), ' '),
-                    2 => try driver.key(ui.KeyEvent.typed("x"), 'x'),
-                    3 => try driver.key(ui.KeyEvent.named(.tab).withMods(.{ .shift = true }), rfb.keysym.tab),
-                    4 => try driver.key(ui.KeyEvent.typed("x"), 'x'),
-                    5 => try driver.click(button_mid, ms),
-                    6 => {
+                    2 => try driver.key(tab, rfb.keysym.tab),
+                    3 => try driver.key(ui.KeyEvent.typed("x"), 'x'),
+                    4 => try driver.key(shift_tab, rfb.keysym.tab),
+                    5 => try driver.key(ui.KeyEvent.typed(" "), ' '),
+                    6 => try driver.key(tab, rfb.keysym.tab),
+                    7 => try driver.key(ui.KeyEvent.typed(" "), ' '),
+                    8 => try driver.key(ui.KeyEvent.typed("x"), 'x'),
+                    9 => try driver.key(shift_tab, rfb.keysym.tab),
+                    10 => try driver.key(shift_tab, rfb.keysym.tab),
+                    11 => try driver.key(ui.KeyEvent.typed("x"), 'x'),
+                    12 => try driver.click(button_mid, ms),
+                    13 => {
                         try driver.move(button_mid);
                         try driver.button(true, ms);
                         try driver.move(label);
                         try driver.button(false, ms + 40);
                     },
-                    7 => try driver.click(label, ms),
+                    14 => try driver.click(label, ms),
+                    15 => try driver.click(check_mid, ms),
+                    // On a button that is disabled, which arms nothing,
+                    // fires nothing and takes no focus.
+                    16 => try driver.click(button_mid, ms),
+                    17 => try driver.click(check_mid, ms),
                     // A word the popover does not cover; the next step is
                     // the part it does.
-                    8 => try driver.click(charPoint(&t, s, std.mem.indexOf(u8, s, "ngang").?, 0.1), ms),
-                    9 => try driver.click(demo.popoverOverField(&t) orelse return error.PopoverNoLongerCoversTheField, ms),
-                    10 => {
+                    18 => try driver.click(charPoint(&t, s, std.mem.indexOf(u8, s, "ngang").?, 0.1), ms),
+                    19 => try driver.click(demo.popoverOverField(&t) orelse return error.PopoverNoLongerCoversTheField, ms),
+                    20 => {
                         const p = charPoint(&t, s, nay + 1, 0.5);
                         try driver.click(p, ms);
                         driver.wait(100);
@@ -887,11 +963,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     },
                     // 600 ms after the last press of the previous step, at
                     // the same place.
-                    11 => {
+                    21 => {
                         driver.wait(600);
                         try driver.click(charPoint(&t, s, nay + 1, 0.5), ms - 1000 + 100 + 600);
                     },
-                    12 => {
+                    22 => {
                         const from = charPoint(&t, s, nay, 0.25);
                         const to = charPoint(&t, s, std.mem.indexOf(u8, s, "dòng.").?, 0.25);
                         try driver.move(from);
@@ -904,7 +980,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 }
                 focus_at += 1;
             } else {
-                std.debug.print("{d} steps, {d} wrong; {d} button presses, {d} pointer events dropped\n" ++
+                std.debug.print("{d} steps, {d} wrong; {d} control presses, {d} pointer events dropped\n" ++
                     "from the compositor: {d} button events, {d} key events\n", .{
                     focus_steps.len,             focus_wrong,              focus.activated, win.buttons.dropped,
                     win.from_compositor.buttons, win.from_compositor.keys,
@@ -1193,12 +1269,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
             scene.hitTest(.{ .x = px, .y = py }) orelse 0
         else
             0;
-        // The button's paint has one owner, which is the button. Asking it
-        // first and then leaving it out of the generic save-and-tint below is
-        // the whole fix for a highlight that stopped working after the first
-        // click and a focus ring that vanished when the pointer left; both
-        // were measured, and `src/button.zig` has the probe's output.
-        const tint: ui.Index = if (demo.hoverButton(&t, want)) 0 else want;
+        // A widget's paint has one owner, which is the widget. Asking the
+        // controls first and then leaving whatever answers yes out of the
+        // generic save-and-tint below is the whole fix for a highlight that
+        // stopped working after the first click and a focus ring that
+        // vanished when the pointer left; both were measured, and
+        // `src/button.zig` has the probe's output. There are two controls
+        // now, which is why the question is no longer "is it the button".
+        const tint: ui.Index = if (demo.hoverControl(&t, want)) 0 else want;
         if (tint != hovered) {
             if (hovered != 0) t.setPaint(hovered, hovered_was);
             hovered = tint;

@@ -90,6 +90,15 @@ pub var editable_node: ui.access.NodeId = ui.access.no_node;
 /// pressed. The widget owns its paint: see `src/button.zig` for what having
 /// two owners of it did.
 pub var ok_button: ?ui.Button = null;
+/// The popover's check box, which governs whether the button is enabled.
+///
+/// **Registered before the button, because it is drawn above it.** Focus
+/// order is the accessibility tree's registration order, which `focus.zig`
+/// says is reading order -- so a control registered out of visual order is a
+/// Tab order that disagrees with the screen, and that is the bug this kind of
+/// wiring invites. The window demos' `--focus` scripts and `tabOrder` in this
+/// file both depend on this being the first thing Tab stops at.
+pub var agree: ?ui.CheckBox = null;
 /// The popover itself, for a window that tests what is hit where it covers
 /// other things.
 pub var popover_el: Index = std.math.maxInt(Index);
@@ -177,26 +186,73 @@ pub fn paintFocus(t: *Tree, focused: ui.access.NodeId, press: ui.focus.Press) vo
         b.setFocus(focused, press);
         _ = b.refresh(t);
     }
+    if (agree) |*c| {
+        c.setFocus(focused, press);
+        _ = c.refresh(t);
+    }
     if (editable) |*ed| ed.setSelectionColor(
         t,
         if (focused == editable_node) selection_color else Color.hex(0x464A52),
     );
 }
 
-/// Tells the button whether the pointer is on it, and says whether it was.
+/// Tells each control whether the pointer is on it, and says whether any of
+/// them took it.
 ///
 /// A window's generic hover highlight saves the `Paint` it finds under the
-/// pointer and writes a tint over it. On the button that is a second owner of
-/// a value the widget owns, which produced a highlight that stopped working
+/// pointer and writes a tint over it. On a widget that is a second owner of a
+/// value the widget owns, which produced a highlight that stopped working
 /// after the first click and a focus ring that vanished when the pointer left
 /// -- both measured; see `src/button.zig`. So the window asks here first, and
 /// where the answer is yes it leaves the paint alone.
-pub fn hoverButton(t: *Tree, el: Index) bool {
-    const b = if (ok_button) |*b| b else return false;
-    const on = b.contains(t, el);
-    b.setHovered(on);
-    _ = b.refresh(t);
+///
+/// Every control is told, not just the one under the pointer: the pointer
+/// leaving a control is as much a change as arriving on one, and a version
+/// that returned early on the first hit would leave the other one lit.
+pub fn hoverControl(t: *Tree, el: Index) bool {
+    var on = false;
+    if (ok_button) |*b| {
+        const in = b.contains(t, el);
+        b.setHovered(in);
+        _ = b.refresh(t);
+        on = on or in;
+    }
+    if (agree) |*c| {
+        const in = c.contains(t, el);
+        c.setHovered(in);
+        _ = c.refresh(t);
+        on = on or in;
+    }
     return on;
+}
+
+/// The accessibility states the nodes a press changed had **before** it, for
+/// the bridge to turn into signals.
+pub const Activated = struct {
+    check_box: ?ui.access.State = null,
+    button: ?ui.access.State = null,
+};
+
+/// What a press on `node` *means* here, carried out.
+///
+/// `focus.Press` and `focus.activates` decide only *that* something was
+/// activated; neither knows what a check box is. A button fires, and there is
+/// nothing in a demo for it to do. The check box toggles, and enables or
+/// disables the button it governs -- one control's value changing another
+/// control's state, which is why it is worth having here at all: it is the
+/// case `access.Tree.setState` and `atspi.Bridge.stateChanged` were written
+/// for, driven by a person rather than by a probe.
+///
+/// Both states come back unfiltered. `stateChanged` sends nothing when the
+/// difference between the two state sets is empty, so a toggle that left the
+/// button alone needs no check here; see the gap in the capture in the
+/// README.
+pub fn activate(t: *Tree, node: ui.access.NodeId) Activated {
+    const cb = if (agree) |*c| c else return .{};
+    if (node != cb.node) return .{};
+    var r: Activated = .{ .check_box = cb.toggle(t, access_tree) };
+    if (ok_button) |*b| r.button = b.setDisabled(t, access_tree, !cb.checked);
+    return r;
 }
 
 /// A point where the popover is painted over the field, in layout units: the
@@ -216,6 +272,37 @@ pub fn popoverOverField(t: *const Tree) ?ui.Point {
 pub fn labelAboveField(t: *const Tree) ui.Point {
     const pop = t.bounds(popover_el);
     return .{ .x = pop.x + pop.w + 40, .y = t.bounds(editable.?.box).y - 40 };
+}
+
+/// The order Tab moves focus in, as the nodes it stops at, by asking
+/// `ui.focus.next` from nothing until it comes back round. At most `out.len`
+/// of them.
+///
+/// Here, in the shared interface, and not in a window, because it needs no
+/// window: focus order is the accessibility tree's registration order and
+/// `ui.focus` is a pure function over that tree. The window demos' `--focus`
+/// scripts assert this order a step at a time, and on a machine whose
+/// compositor delivers no frame callbacks they cannot run at all -- so the
+/// order they assume is checked here, where it does run, by `main`.
+pub fn tabOrder(
+    at: *const ui.access.Tree,
+    opt: ui.focus.Options,
+    backward: bool,
+    out: []ui.access.NodeId,
+) []ui.access.NodeId {
+    var n: usize = 0;
+    var from = ui.access.no_node;
+    while (n < out.len) {
+        // `next` answers `from` itself when `from` is the only thing that
+        // takes focus, so the wrap is detected by arriving back at the first
+        // stop rather than by counting.
+        const stop = ui.focus.next(at, from, backward, opt) orelse break;
+        if (n > 0 and stop == out[0]) break;
+        out[n] = stop;
+        n += 1;
+        from = stop;
+    }
+    return out[0..n];
 }
 
 /// More rows than the panel can show, so the clip and the culling both have
@@ -611,6 +698,30 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
             bright,
             .start,
         );
+        // Above the button and registered before it, so that Tab stops at
+        // it first and reading order and focus order are the same thing. It
+        // starts checked, which is also the more informative thing to draw:
+        // an unchecked box is an empty square, a checked one is the indicator
+        // and the mark inside it.
+        agree = try ui.CheckBox.init(
+            t,
+            access_tree,
+            pop,
+            if (ui_font != null) ui_shaper.shaper() else null,
+            "Tôi đồng ý",
+            true,
+            .{
+                .box_checked = accent,
+                .box_hovered = hover_tint,
+                .box_armed = Color.hex(0x3A62C0),
+                .border = Color.hex(0x5A6070),
+                .ring = Color.hex(0xBFD3FF),
+                .text = bright,
+            },
+            .{ .flex_shrink = 0 },
+        );
+        if (ui_font == null) try placeholder(t, agree.?.label, "Tôi đồng ý", bright);
+
         // A widget, not a box with a label and a ring painted by hand. The
         // look is the demo's; the rule for which state wins is the widget's.
         // Rebuilt rather than kept on a second `buildUi`, unlike the field:
@@ -868,6 +979,15 @@ pub fn main() !void {
 
     var t = try Tree.init(gpa);
     defer t.deinit();
+    // The still demo registers accessibility nodes too, although it draws no
+    // frame and takes no key. Nothing in the picture depends on it -- `add`
+    // records a node and touches neither layout nor paint, and the image this
+    // writes is byte-identical with and without it -- and having the tree
+    // here is what lets the Tab order below be checked on a machine that
+    // cannot open a window.
+    var at = try ui.access.Tree.init(gpa, "zig-uikit demo");
+    defer at.deinit();
+    access_tree = &at;
     try buildUi(&t, &fonts);
     t.layout(.{ .w = width, .h = height });
 
@@ -914,6 +1034,37 @@ pub fn main() !void {
         }, 3, "docs/demo-composition.png");
     }
 
+    // The Tab order, which no window is needed to decide. Printed as names
+    // and roles because that is what it is asserted about: the `--focus`
+    // scripts name the control each of their first steps expects, and a
+    // control added to this interface in the wrong place would move them
+    // without failing anything else here.
+    var stops: [8]ui.access.NodeId = undefined;
+    const order = tabOrder(&at, .{}, false, &stops);
+    std.debug.print("Tab order:", .{});
+    for (order, 0..) |id, i| {
+        const n = at.get(id).?;
+        std.debug.print("{s} {t} \"{s}\"", .{ if (i == 0) "" else " ->", n.role, n.name });
+    }
+    std.debug.print("\n", .{});
+    // Shift-Tab is the same walk in reverse, which is a property of
+    // `focus.next` and not of this interface -- but it is the step the
+    // scripts take to get back to the field, so it is checked here and not
+    // assumed.
+    var back_stops: [8]ui.access.NodeId = undefined;
+    const back = tabOrder(&at, .{}, true, &back_stops);
+    var reversed = back.len == order.len;
+    if (reversed) for (back, 0..) |id, i| {
+        if (id != order[order.len - 1 - i]) reversed = false;
+    };
+    std.debug.print("Shift-Tab walks {s}\n", .{
+        if (reversed) "the same stops in reverse" else "a DIFFERENT order, which is a bug",
+    });
+    if (!reversed) return error.FocusOrderDiverged;
+
+
+    try writeCheckBoxStates(gpa, io, &fonts);
+
     std.debug.print(
         \\{d} elements, {d} visited, {d} quads emitted ({d} of them glyphs)
         \\{d} culled as entirely outside their clip, of {d} list rows and their contents
@@ -943,6 +1094,139 @@ pub fn main() !void {
         width,
         height,
     });
+
+    // Last, because it leaves the interface in whatever state the walk ends
+    // in and both images are already written.
+    std.debug.print("the keyboard half of `--focus`, with no window:\n", .{});
+    const wrong = walkKeyboard(&t, &at);
+    if (wrong > 0) {
+        std.debug.print("{d} steps diverged\n", .{wrong});
+        return error.FocusOrderDiverged;
+    }
+}
+
+/// The keyboard half of what the window demos' `--focus` scripts assert,
+/// over this same interface and with no window.
+///
+/// Those scripts need a compositor that delivers frame callbacks; on a
+/// machine without one they cannot run at all, which is how a Tab order that
+/// a newly added control moved would go unnoticed until somebody else ran
+/// them. Everything they say about Tab, Shift-Tab and Space is a pure
+/// function of the accessibility tree and `ui.focus`, so it can be checked
+/// here. What is left to them is the half this cannot do: the compositor,
+/// the pointer, the input method, and the pixels.
+///
+/// It runs last because it leaves the interface in whatever state the walk
+/// ends in, and both images are written before it.
+fn walkKeyboard(t: *Tree, at: *ui.access.Tree) u32 {
+    const Key = enum { tab, shift_tab, space };
+    const Stop = enum { check_box, button, field };
+    const Step = struct { key: Key, stop: Stop, checked: bool, off: bool };
+    const steps = [_]Step{
+        .{ .key = .tab, .stop = .check_box, .checked = true, .off = false },
+        .{ .key = .space, .stop = .check_box, .checked = false, .off = true },
+        // The button is disabled now, so Tab goes straight past it.
+        .{ .key = .tab, .stop = .field, .checked = false, .off = true },
+        .{ .key = .shift_tab, .stop = .check_box, .checked = false, .off = true },
+        .{ .key = .space, .stop = .check_box, .checked = true, .off = false },
+        .{ .key = .tab, .stop = .button, .checked = true, .off = false },
+        // Space on the button fires it and changes nothing: the check box
+        // keeps its value and the button stays enabled.
+        .{ .key = .space, .stop = .button, .checked = true, .off = false },
+        .{ .key = .shift_tab, .stop = .check_box, .checked = true, .off = false },
+        .{ .key = .shift_tab, .stop = .field, .checked = true, .off = false },
+    };
+
+    var focused = ui.access.no_node;
+    var wrong: u32 = 0;
+    for (steps) |st| {
+        switch (st.key) {
+            .tab, .shift_tab => focused = ui.focus.next(at, focused, st.key == .shift_tab, .{}) orelse focused,
+            .space => if (ui.focus.activates(at, focused, ui.KeyEvent.typed(" "))) {
+                _ = activate(t, focused);
+            },
+        }
+        const want: ui.access.NodeId = switch (st.stop) {
+            .check_box => agree.?.node,
+            .button => ok_button.?.node,
+            .field => editable_node,
+        };
+        const node_off = at.get(ok_button.?.node).?.state.disabled;
+        const node_checked = at.get(agree.?.node).?.state.checked;
+        // The widget and the accessibility tree are asked separately. They
+        // are kept in step by `setDisabled` and `setChecked`, and a check of
+        // only one of them would pass if that ever stopped being true.
+        const ok = focused == want and
+            agree.?.checked == st.checked and node_checked == st.checked and
+            ok_button.?.state.disabled == st.off and node_off == st.off;
+        if (!ok) wrong += 1;
+        std.debug.print("  {t:<9} -> {t:<9} checked={} button_off={} -- {s}\n", .{
+            st.key, st.stop, st.checked, st.off, if (ok) "ok" else "WRONG",
+        });
+    }
+    return wrong;
+}
+
+/// A picture of the check box in the four states `docs/demo.png` cannot
+/// show, since a still shows exactly one of them.
+///
+/// The README says what an unchecked box, a hovered one, a focused one and a
+/// disabled one look like. Those are claims about pixels, so they get a
+/// picture to be checked against -- the same reason `demo-composition.png`
+/// exists for a one-pixel underline. It is built from `ui.CheckBox` with the
+/// demo's own `Look`, so it cannot drift from the control in the window
+/// above it.
+fn writeCheckBoxStates(gpa: std.mem.Allocator, io: std.Io, fonts: *Fonts) !void {
+    const look: ui.check_box.Look = .{
+        .box_checked = accent,
+        .box_hovered = hover_tint,
+        .box_armed = Color.hex(0x3A62C0),
+        .border = Color.hex(0x5A6070),
+        .ring = Color.hex(0xBFD3FF),
+        .text = bright,
+    };
+    var fs: text.FontShaper = .{ .font = &fonts.ui, .atlas = &fonts.atlas };
+    const shaper = fs.shaper();
+
+    var t = try Tree.init(gpa);
+    defer t.deinit();
+    t.setPaint(t.root(), .{ .background = Color.hex(0x3A3D42) });
+    try t.setStyle(t.root(), .{ .axis = .col, .padding = 12, .gap = 10, .align_items = .start });
+
+    const States = struct { caption: []const u8, checked: bool, state: ui.control.State };
+    const rows = [_]States{
+        .{ .caption = "ch\u{01b0}a ch\u{1ecd}n", .checked = false, .state = .{} },
+        .{ .caption = "\u{0111}\u{00e3} ch\u{1ecd}n", .checked = true, .state = .{} },
+        .{ .caption = "con tr\u{1ecf} \u{1edf} tr\u{00ea}n", .checked = false, .state = .{ .hovered = true } },
+        .{ .caption = "gi\u{1eef} chu\u{1ed9}t", .checked = false, .state = .{ .hovered = true, .armed = true } },
+        .{ .caption = "c\u{00f3} focus", .checked = true, .state = .{ .focused = true } },
+        .{ .caption = "b\u{1ecb} t\u{1eaf}t", .checked = true, .state = .{ .disabled = true } },
+    };
+    var boxes: [rows.len]ui.CheckBox = undefined;
+    for (rows, 0..) |r, i| {
+        boxes[i] = try ui.CheckBox.init(&t, null, t.root(), shaper, r.caption, r.checked, look, .{});
+        // `setDisabled` and not the bit, because being disabled also dims the
+        // caption, and that is the widget's to do rather than this file's.
+        if (r.state.disabled) _ = boxes[i].setDisabled(&t, null, true);
+        boxes[i].state.hovered = r.state.hovered;
+        boxes[i].state.armed = r.state.armed;
+        boxes[i].state.focused = r.state.focused;
+        _ = boxes[i].refresh(&t);
+    }
+
+    const w = 190;
+    const h = 12 * 2 + rows.len * 20 + (rows.len - 1) * 10;
+    t.layout(.{ .w = w, .h = h });
+    _ = t.flush();
+
+    var sc = ui.Scene.init(gpa);
+    defer sc.deinit();
+    _ = try sc.build(&t);
+    var fb = try ui.Framebuffer.init(gpa, w, h);
+    defer fb.deinit();
+    fb.clear(bg);
+    ui.raster.drawScene(&fb, &sc, fonts.atlas.view());
+    try writeCrop(gpa, io, &fb, .{ .x = 0, .y = 0, .w = w, .h = h }, 3, "docs/demo-check-box.png");
 }
 
 /// Writes a magnified crop of a framebuffer.

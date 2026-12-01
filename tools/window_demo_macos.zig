@@ -167,7 +167,8 @@ const Focus = struct {
     scene: *const ui.Scene,
     node: ui.access.NodeId,
     press: ui.focus.Press = .{},
-    /// Button activations, by the pointer or by Space.
+    /// Control activations -- a button fired or a check box toggled -- by
+    /// the pointer or by Space.
     activated: u32 = 0,
     /// Tab stops at buttons even without the system setting: `--focus`
     /// tests the order, not this Mac's settings.
@@ -201,9 +202,28 @@ const Focus = struct {
         demo.paintFocus(self.t, self.node, self.press);
     }
 
+    /// A control was pressed. What that means is the interface's:
+    /// `demo.activate` toggles the check box and enables or disables the
+    /// button it governs.
+    ///
+    /// **The adapter is not told that the button's state moved.** On Linux
+    /// this is where `atspi.Bridge.stateChanged` goes; `macos_access.zig`
+    /// has no counterpart, because what AppKit wants for an enabled change
+    /// -- a `NSAccessibilityPostNotification`, and with which name -- is
+    /// something to read off a Mac rather than to write blind from here.
+    /// The states come back from `demo.activate` and are dropped, which is
+    /// the gap named rather than hidden.
     fn activate(self: *Focus, n: ui.access.NodeId) void {
         self.activated += 1;
-        std.debug.print("pressed: \"{s}\"\n", .{if (self.at.get(n)) |node| node.name else "?"});
+        const moved = demo.activate(self.t, n);
+        std.debug.print("pressed: \"{s}\"{s}\n", .{
+            if (self.at.get(n)) |node| node.name else "?",
+            if (moved.check_box) |_|
+                (if (demo.agree.?.checked) " -- checked, the button is enabled" else " -- unchecked, the button is disabled")
+            else
+                "",
+        });
+        self.paint();
     }
 
     /// `Window.PointerHook`: every press, drag and release, before the field
@@ -535,15 +555,24 @@ fn sleepNs(ns: u64) void {
 /// were still attached, and so that composing again after Shift+Tab shows it
 /// was attached again.
 const focus_steps = [_][]const u8{
+    "Tab moves focus to the check box, the first control in reading order",
+    "Space unchecks it, types no space, and disables the button it governs",
+    "Tab skips the button it just disabled and lands on the field",
+    "Shift-Tab goes back to the check box, past the button Tab skipped",
+    "Space checks it again, and the button takes Tab once more",
     "Tab moves focus to the button",
     "Space presses it, and types no space",
     "a letter with the button focused types nothing",
-    "Shift-Tab goes back to the field",
+    "Shift-Tab goes back to the check box",
+    "Shift-Tab again reaches the field",
     "Telex composes in it again: aa is â",
     "a click on the button presses it and leaves focus in the field",
     "a press on the button let go off it presses nothing",
     "a click on a label leaves focus where it was",
-    "Tab away to the button",
+    "a click on the check box toggles it and leaves focus in the field too",
+    "a click on the button it disabled presses nothing and moves no focus",
+    "a click on the check box enables the button again",
+    "Tab away from the field, to the check box",
     "a click in the field focuses it and places the caret, in one click",
     "a click on the popover where it covers the field leaves the caret alone",
 };
@@ -1183,18 +1212,40 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 const before = focus_before[0..focus_before_len];
                 const text_now = doc.text();
                 const on_field = focus.node == demo.editable_node and win.text != null and at.focus == demo.editable_node;
+                const on_button = focus.node == demo.ok_button.?.node and win.text == null and at.focus == demo.ok_button.?.node;
+                const on_check = focus.node == demo.agree.?.node and win.text == null and at.focus == demo.agree.?.node;
+                const checked = demo.agree.?.checked;
+                // The widget and the accessibility tree both, since what
+                // `setDisabled` is for is that the two cannot drift apart.
+                const btn_off = demo.ok_button.?.state.disabled and
+                    at.get(demo.ok_button.?.node).?.state.disabled;
+                const same_text = std.mem.eql(u8, text_now, before);
                 const ok = switch (i) {
-                    0 => focus.node == demo.ok_button.?.node and win.text == null and at.focus == demo.ok_button.?.node,
-                    1 => focus.activated == 1 and std.mem.eql(u8, text_now, before),
-                    2 => std.mem.eql(u8, text_now, before),
-                    3 => on_field,
-                    4 => on_field and std.mem.endsWith(u8, text_now, "â"),
-                    5 => focus.activated == 2 and on_field,
-                    6 => focus.activated == 2,
-                    7 => on_field,
-                    8 => focus.node == demo.ok_button.?.node and win.text == null,
-                    9 => on_field and std.mem.startsWith(u8, text_now[doc.focus..], "ngang"),
-                    10 => on_field and focus.activated == 2 and
+                    0 => on_check and checked,
+                    1 => on_check and !checked and btn_off and focus.activated == 1 and same_text,
+                    2 => on_field,
+                    3 => on_check,
+                    4 => on_check and checked and !btn_off and focus.activated == 2 and same_text,
+                    5 => on_button,
+                    6 => focus.activated == 3 and same_text,
+                    7 => same_text,
+                    8 => on_check,
+                    9 => on_field,
+                    10 => on_field and std.mem.endsWith(u8, text_now, "â"),
+                    // A Mac's rule, and the reason `click_focuses_controls`
+                    // is an option: the press fires and focus stays in the
+                    // field, so what the user types next still goes there.
+                    11 => focus.activated == 4 and on_field,
+                    12 => focus.activated == 4,
+                    13 => on_field,
+                    // The same rule with a value behind it: the check box
+                    // toggles without taking the keyboard.
+                    14 => focus.activated == 5 and !checked and btn_off and on_field,
+                    15 => focus.activated == 5 and btn_off and on_field,
+                    16 => focus.activated == 6 and checked and !btn_off and on_field,
+                    17 => on_check,
+                    18 => on_field and std.mem.startsWith(u8, text_now[doc.focus..], "ngang"),
+                    19 => on_field and focus.activated == 6 and
                         doc.focus == focus_caret[0] and doc.anchor == focus_caret[1],
                     else => unreachable,
                 };
@@ -1204,42 +1255,68 @@ pub fn main(init: std.process.Init.Minimal) !void {
             if (focus_at < focus_steps.len) {
                 const bb = t.bounds(demo.ok_button.?.box);
                 const button_mid: ui.Point = .{ .x = bb.x + bb.w / 2, .y = bb.y + bb.h / 2 };
+                // Out along the caption, not on the square: a press there
+                // has to walk up to the control, because the caption is not
+                // a node of its own.
+                const cb = t.bounds(demo.agree.?.box);
+                const check_mid: ui.Point = .{ .x = cb.x + cb.w * 0.8, .y = cb.y + cb.h / 2 };
                 const label = demo.labelAboveField(&t);
+                // Every step, not only the one that used it: three steps now
+                // assert the text did not move, and a capture taken once
+                // would be comparing against the wrong moment.
+                focus_before_len = doc.text().len;
+                @memcpy(focus_before[0..focus_before_len], doc.text());
                 switch (focus_at) {
                     0 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
-                    1 => {
-                        focus_before_len = doc.text().len;
-                        @memcpy(focus_before[0..focus_before_len], doc.text());
-                        win.sendKey(kVK_Space, " ", " ", .{});
-                    },
+                    1 => win.sendKey(kVK_Space, " ", " ", .{}),
+                    2 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
+                    3 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
+                    4 => win.sendKey(kVK_Space, " ", " ", .{}),
+                    5 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
+                    6 => win.sendKey(kVK_Space, " ", " ", .{}),
                     // Through the input source, as a person types: with no
                     // input context it reaches the application as a key.
-                    2 => win.sendKeyCode(letterCode('x'), .{}),
-                    3 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
-                    4 => {
+                    7 => win.sendKeyCode(letterCode('x'), .{}),
+                    8 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
+                    9 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
+                    10 => {
                         win.sendKeyCode(letterCode('a'), .{});
                         win.sendKeyCode(letterCode('a'), .{});
                     },
-                    5 => {
+                    11 => {
                         win.sendMouse(button_mid, .down, 1, false);
                         win.sendMouse(button_mid, .up, 1, false);
                     },
-                    6 => {
+                    12 => {
                         win.sendMouse(button_mid, .down, 1, false);
                         win.sendMouse(label, .dragged, 1, false);
                         win.sendMouse(label, .up, 1, false);
                     },
-                    7 => {
+                    13 => {
                         win.sendMouse(label, .down, 1, false);
                         win.sendMouse(label, .up, 1, false);
                     },
-                    8 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
+                    14 => {
+                        win.sendMouse(check_mid, .down, 1, false);
+                        win.sendMouse(check_mid, .up, 1, false);
+                    },
+                    // On a button that is disabled: nothing arms, nothing
+                    // fires, and focus stays where it was.
+                    15 => {
+                        win.sendMouse(button_mid, .down, 1, false);
+                        win.sendMouse(button_mid, .up, 1, false);
+                    },
+                    16 => {
+                        win.sendMouse(check_mid, .down, 1, false);
+                        win.sendMouse(check_mid, .up, 1, false);
+                    },
+                    17 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
                     // Its own step: a key is queued for the frame and a
                     // click is handled as it arrives, so a Tab and a click
                     // in one frame happen click first.
                     // A word the popover does not cover: the next step is
                     // the part it does.
-                    9 => {
+                    18 => {
                         const at_word = std.mem.indexOf(u8, doc.text(), "ngang").?;
                         const r = demo.editableRangeRect(&t, .{ .start = at_word, .end = at_word + 1 });
                         const p: ui.Point = .{ .x = r.x + 1, .y = r.y + r.h / 2 };
@@ -1249,7 +1326,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     // Through the popover's own text, onto the field's under
                     // it: the press is the popover's, so it neither moves the
                     // caret nor starts a selection.
-                    10 => {
+                    19 => {
                         focus_caret = .{ doc.focus, doc.anchor };
                         const p = demo.popoverOverField(&t) orelse return error.PopoverNoLongerCoversTheField;
                         win.sendMouse(p, .down, 1, false);
@@ -1259,7 +1336,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 }
                 focus_at += 1;
             } else {
-                std.debug.print("{d} steps, {d} wrong; {d} button presses, {d} mouse presses taken by the input method\n", .{ focus_steps.len, focus_wrong, focus.activated, win.ime.presses_to_input_method });
+                std.debug.print("{d} steps, {d} wrong; {d} control presses, {d} mouse presses taken by the input method\n", .{ focus_steps.len, focus_wrong, focus.activated, win.ime.presses_to_input_method });
                 if (focus_wrong > 0) return error.FocusScriptDiverged;
                 break;
             }
@@ -1405,12 +1482,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // What is on top, from the scene the user is looking at: over the
         // popover, the popover, and not the card or the field beneath it.
         const want: ui.Index = if (inside) scene.hitTest(.{ .x = px, .y = py }) orelse 0 else 0;
-        // The button's paint has one owner, which is the button. Asking it
-        // first and then leaving it out of the generic save-and-tint below is
-        // the whole fix for a highlight that stopped working after the first
-        // click and a focus ring that vanished when the pointer left; both
-        // were measured, and `src/button.zig` has the probe's output.
-        const tint: ui.Index = if (demo.hoverButton(&t, want)) 0 else want;
+        // A widget's paint has one owner, which is the widget. Asking the
+        // controls first and then leaving whatever answers yes out of the
+        // generic save-and-tint below is the whole fix for a highlight that
+        // stopped working after the first click and a focus ring that
+        // vanished when the pointer left; both were measured, and
+        // `src/button.zig` has the probe's output. There are two controls
+        // now, which is why the question is no longer "is it the button".
+        const tint: ui.Index = if (demo.hoverControl(&t, want)) 0 else want;
         if (tint != hovered) {
             if (hovered != 0) t.setPaint(hovered, hovered_was);
             hovered = tint;

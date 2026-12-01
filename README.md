@@ -1759,10 +1759,14 @@ the change, and the two files are identical across all 168 elements.
 
 ### Where it is verified, and where it is not
 
-`docs/demo.png` is **byte-identical** to the hand-painted version, from the
-same 183 elements and 742 quads. That is the evidence that the widget paints
-what the fourteen lines painted: a widget that was merely close would move a
-glyph.
+When the button landed, `docs/demo.png` was **byte-identical** to the
+hand-painted version, from the same 183 elements and 742 quads. That is the
+evidence that the widget paints what the fourteen lines painted: a widget that
+was merely close would move a glyph.
+
+The picture has moved on since — the check box below the paragraphs pushes the
+button down, and it is 187 elements and 752 quads now — so that comparison is
+a thing this repository did once and not a property of the file today.
 
 What is not verified is the thing the probe was about. Both bugs are in the
 resting, hovered, armed and focused paint of a button in a running window,
@@ -1903,14 +1907,141 @@ screen reader has to be able to say about it. A toggle on the disabled one
 sent nothing, which the absence of a fourth `checked` line is the evidence
 for.
 
-### Not in any picture yet
+Once the demo wired the check box to the button, the probe gained the case
+neither widget is on its own — **one control's value changing another
+control's state**, which is one press and two nodes:
 
-Nothing in the demos builds one, so `docs/demo.png` is unchanged and no
-rendered image in this repository shows a check box. That is the next step and
-it gets its own commit, because wiring it in touches the hover routing and the
-press handling of both window demos and the Tab order the `--focus` script
-walks — and the Wayland window does not run on this machine. Those are
-judgements worth making on their own rather than inside this one.
+```
+member=StateChanged  detail=checked    detail1=0
+member=StateChanged  detail=enabled    detail1=0
+member=StateChanged  detail=sensitive  detail1=0
+member=StateChanged  detail=checked    detail1=1
+member=StateChanged  detail=enabled    detail1=1
+member=StateChanged  detail=sensitive  detail1=1
+```
+
+Both controls are put back the right way up before those two presses, on
+purpose: the first version of this left the button already disabled, so the
+first press emitted `checked 0` and nothing else, and the pair could not be
+read off the capture at all. Correct — nothing moved, so nothing was sent —
+and useless as a demonstration. The no-op is shown twice elsewhere in the same
+run instead.
+
+## The check box in the demo, and a Tab order checked with no window
+
+The commit above ended by saying no rendered image in this repository showed a
+check box, and that wiring one in touched the hover routing and the press
+handling of both window demos and the Tab order the `--focus` scripts walk.
+This is that.
+
+![a popover with a checked check box above an OK button](docs/demo.png)
+
+It sits in the popover above the button, and it governs it: unchecked, the
+button is disabled. That is the point of putting it there rather than leaving
+it inert — it is one control's value changing another control's state, which
+is the case `access.Tree.setState` and `atspi.Bridge.stateChanged` were
+written for and the one neither widget exercises alone.
+
+### Registered before the button, because it is drawn above it
+
+`focus.zig` says focus order is the accessibility tree's registration order,
+which is reading order. A control registered out of visual order is a Tab
+order that disagrees with the screen — and that is the bug this kind of wiring
+invites, because the easy way to keep the existing scripts passing is to
+register the new control *after* the button and draw it *above*. Nothing would
+have failed. So the check box is registered first and drawn first, and the
+scripts changed instead.
+
+The alternative considered and dropped was a one-row `[check box] [OK]`
+layout, which keeps the old order by making Tab agree with the screen for a
+different reason. It reads as a form control sitting on a dialog's button row,
+which is not what it is.
+
+### What a press *means* is the interface's
+
+`focus.Press` arms on a press and fires on a release over the same control;
+`focus.activates` says a Space did it. Neither knows what a check box is. The
+window demos ask `demo.activate`, which toggles the box, sets the button's
+`disabled` from the new value, and hands back the accessibility states both
+nodes had — which is exactly what `stateChanged` takes. The two states are
+passed on unfiltered, because a difference of two empty state sets is no
+signals; the capture above is what that looks like.
+
+### Six states, one picture, and the bug in it
+
+A still shows a control in exactly one state, so the other five got a picture
+of their own, built from `ui.CheckBox` with the demo's own `Look` so it cannot
+drift from the control in the window:
+
+![a check box unchecked, checked, hovered, held, focused and disabled](docs/demo-check-box.png)
+
+**Looking at it found a bug that no number had.** The disabled check box had a
+full-strength white mark: `markPaint` dimmed nothing, so the box dimmed, the
+caption dimmed, and the mark stayed the brightest thing in a control that was
+switched off. It is `mark_disabled` now. The test for a disabled check box had
+a comment reading "with the value still there and the mark back" and asserted
+the box colour and the caption colour and never the mark; it does now.
+
+Two other things were measured off that picture rather than judged by eye:
+
+- The focus ring looks as though it cuts the caption. It does not. The same
+  caption rendered focused and unfocused ends on **the same pixel** (x = 263
+  at 3×) in both, with the ring beyond it.
+- But the gap is exactly zero, because `padding` equals `ring_width`, so the
+  clip edge and the caption's box coincide. Glyph ink is not bounded by the
+  advance width it is laid out in, so a caption whose last glyph overhangs
+  **would** have that overhang cut when focused and not when unfocused — a
+  focus ring that changes the glyphs. The fix is per-side padding, and `Style`
+  has one number; in the meantime `padding` is a public field. Said here
+  because it is a real limit, not because it bites this caption.
+
+A third was left alone: the indicator sits 2 units right of the button's left
+edge below it, which is the check box's frame padding. Removing it would make
+the contents jump when the ring appeared, which is worse than a 2-unit
+indent.
+
+### The Tab order, checked where the window cannot open
+
+The `--focus` scripts assert this order a step at a time, and they need a
+compositor that delivers frame callbacks — which this machine does not have.
+That is how a Tab order moved by a new control goes unnoticed until somebody
+else runs them. But everything those scripts say about Tab, Shift-Tab and
+Space is a pure function of the accessibility tree and `ui.focus`, so `zig
+build demo` now walks it over the same interface and with no window at all:
+
+```
+Tab order: check_box "Tôi đồng ý" -> button "Đồng ý" -> text_field "Gõ được thật"
+Shift-Tab walks the same stops in reverse
+the keyboard half of `--focus`, with no window:
+  tab       -> check_box checked=true  button_off=false -- ok
+  space     -> check_box checked=false button_off=true  -- ok
+  tab       -> field     checked=false button_off=true  -- ok
+  shift_tab -> check_box checked=false button_off=true  -- ok
+  space     -> check_box checked=true  button_off=false -- ok
+  tab       -> button    checked=true  button_off=false -- ok
+  space     -> button    checked=true  button_off=false -- ok
+  shift_tab -> check_box checked=true  button_off=false -- ok
+  shift_tab -> field     checked=true  button_off=false -- ok
+```
+
+The third and fourth lines are the ones worth having: Tab goes **past** the
+button the press before it disabled, and Shift-Tab comes back past it. Each
+step asks the widget and the accessibility tree separately, since what
+`setDisabled` is for is that the two cannot drift apart, and a check of one of
+them would pass if they did.
+
+Adding the accessibility tree to the still demo changes no pixel — `add`
+records a node and touches neither layout nor paint — and that was measured
+before the check box went in: the same `docs/demo.png`, byte for byte.
+
+### What is still not verified
+
+The scripts themselves. `zig build window --focus` grew from 13 steps to 23 and
+the macOS one from 11 to 20, including the pointer half this cannot reach: a
+click on the check box's caption toggling it, a click on the button it
+disabled pressing nothing and moving no focus, and on a Mac both of those
+leaving focus in the field. **Neither script has been run.** The keyboard half
+above is checked; the pointer half is written and compiled and nothing more.
 
 ## The Vulkan backend
 
@@ -2088,6 +2219,11 @@ wrap every 49 days is still one.
 
 `./zig-out/bin/window_demo --focus` feeds each step through `feedMotion`,
 `feedButton` and the key queue — the functions the listeners call:
+
+> **These two captures are of the thirteen-step script**, run when this
+> repository had one control in that popover. Adding a check box took it to
+> twenty-three steps, and that version has not been run — see
+> [The check box in the demo](#the-check-box-in-the-demo-and-a-tab-order-checked-with-no-window).
 
 ```
   Tab moves focus to the button, and the input method lets go of the field -- ok
@@ -2849,6 +2985,10 @@ boxes now rather than primitives, and hover uses it too: see
 `--focus` runs with Telex as the input source, so that a letter typed with the
 button focused would compose if the input method were still attached, and so
 that composing again after Shift+Tab shows it came back:
+
+> **This capture is of the eleven-step script**, from before the popover had a
+> check box in it. It is twenty steps now, and that version has not been run
+> on a Mac.
 
 ```
   Tab moves focus to the button -- ok

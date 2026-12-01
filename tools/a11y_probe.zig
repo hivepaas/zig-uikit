@@ -123,6 +123,24 @@ pub fn main() !void {
     bridge.stateChanged(agree.node, agree.toggle(&t, &at));
     std.debug.print("toggled the disabled one: nothing moved\n", .{});
 
+    // What the demo's popover does, which is the case neither widget alone
+    // is: one control's value changing *another* control's state, so one
+    // press is signals on two nodes. Both are put back the right way up
+    // first, so that each toggle below moves both of them and the capture
+    // shows the pair in each direction rather than one of them being
+    // already where it was going.
+    bridge.stateChanged(agree.node, agree.setDisabled(&t, &at, false));
+    bridge.stateChanged(ok.node, ok.setDisabled(&t, &at, false));
+    std.debug.print("both enabled again\n", .{});
+
+    bridge.stateChanged(agree.node, agree.toggle(&t, &at));
+    bridge.stateChanged(ok.node, ok.setDisabled(&t, &at, !agree.checked));
+    std.debug.print("unchecked \"T\u{00f4}i \u{0111}\u{1ed3}ng \u{00fd}\", which disables \"\u{0110}\u{1ed3}ng \u{00fd}\"\n", .{});
+
+    bridge.stateChanged(agree.node, agree.toggle(&t, &at));
+    bridge.stateChanged(ok.node, ok.setDisabled(&t, &at, !agree.checked));
+    std.debug.print("checked it again, which enables the button\n", .{});
+
     bridge.pump();
     std.debug.print("{d} signals emitted\n", .{bridge.events_emitted});
 }

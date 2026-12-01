@@ -78,6 +78,12 @@ pub const Look = struct {
     /// The mark inside the indicator when it is checked. An inner square,
     /// because this renderer cannot draw a tick; see the module comment.
     mark: Color = Color.white,
+    /// The mark on a disabled check box, which is *not* `mark`: the box
+    /// dims, the caption dims, and a mark left at full white then reads as
+    /// the brightest thing in a control that is switched off. Nothing in a
+    /// number caught that -- `docs/demo-check-box.png` did, which is why the
+    /// picture exists.
+    mark_disabled: Color = Color.hex(0x9AA0A6),
     /// The caption beside it.
     text: Color = Color.white,
     text_disabled: Color = Color.hex(0x6B7078),
@@ -91,9 +97,20 @@ pub const Look = struct {
     mark_size: f32 = 8,
     gap: f32 = 8,
     corner_radius: f32 = 4,
-    /// Inside the ring, so switching the ring on does not clip the caption:
-    /// a border insets the clip for children by its own width, which
-    /// `paint.zig` is explicit about.
+    /// Inside the ring, so switching the ring on does not move the caption:
+    /// a border insets the clip for children by its own width *per side*,
+    /// which `paint.zig` is explicit about, and layout places children
+    /// `padding` in from each side. Keeping this at least `ring_width` is
+    /// what makes focusing it cost no movement.
+    ///
+    /// **Equal to it, the clip edge and the caption's box coincide.** Glyph
+    /// ink is not bounded by the advance width it is laid out in, so a
+    /// caption whose last glyph overhangs would have that overhang cut by
+    /// the ring and not when unfocused -- a focus ring changing the glyphs.
+    /// The caption in `docs/demo-check-box.png` was measured both ways and
+    /// ends on the same pixel in each, so it is not cut; a caption that
+    /// needs the room raises this, which is why it is a field. Per-side
+    /// padding would make the slack free, and `Style` has one number.
     padding: f32 = 2,
 };
 
@@ -240,8 +257,15 @@ pub const CheckBox = struct {
     fn markPaint(self: CheckBox) Paint {
         return .{
             // Transparent rather than zero-sized: a colour is not a layout
-            // input, so toggling costs no layout at all.
-            .background = if (self.checked) self.look.mark else Color.transparent,
+            // input, so toggling costs no layout at all. Disabled dims it
+            // instead of hiding it: the value is still the value, and a
+            // screen reader still says "checked" -- see `setDisabled`.
+            .background = if (!self.checked)
+                Color.transparent
+            else if (self.state.disabled)
+                self.look.mark_disabled
+            else
+                self.look.mark,
             .corner_radius = self.look.corner_radius / 2,
         };
     }
@@ -527,9 +551,29 @@ test "the focus ring is on the whole control, not on the square" {
     try testing.expectEqual(c.look.border_width, h.t.paint(c.indicator).border_width);
     try testing.expectEqual(c.look.border, h.t.paint(c.indicator).border_color);
 
-    // The ring is inside the padding, so it cannot clip the caption: a border
-    // insets the clip for children by its own width.
-    try testing.expect(c.look.ring_width <= c.look.padding * 2);
+    // The ring is inside the padding, so it cannot clip the caption: a
+    // border insets the clip for children by its own width *per side*
+    // (`scene.zig` intersects the clip with the bounds inset by
+    // `border_width`), and layout places children `padding` in from each
+    // side. So the invariant is per side, and this used to be written
+    // `ring_width <= padding * 2`, which also passes for a padding of 1 and
+    // a ring of 2 -- a ring that clips.
+    try testing.expect(c.look.ring_width <= c.look.padding);
+
+    // And the property itself, rather than the arithmetic behind it: the
+    // caption sits inside the clip the ring leaves, and switching the ring
+    // on does not move it. A focus ring that nudged the caption would be
+    // visible as text jumping whenever Tab arrived.
+    const ringed_at = h.t.bounds(c.label);
+    const frame = h.t.bounds(c.box);
+    try testing.expect(ringed_at.x >= frame.x + c.look.ring_width);
+    try testing.expect(ringed_at.x + ringed_at.w <= frame.x + frame.w - c.look.ring_width);
+
+    c.setFocused(false);
+    _ = c.refresh(&h.t);
+    h.t.layout(.{ .w = 300, .h = 80 });
+    try testing.expectEqual(ringed_at, h.t.bounds(c.label));
+    try testing.expectEqual(@as(f32, 0), h.t.paint(c.box).border_width);
 }
 
 test "a disabled check box keeps its value and does not toggle" {
@@ -545,6 +589,11 @@ test "a disabled check box keeps its value and does not toggle" {
     try testing.expect(!was.disabled and was.checked);
     try testing.expectEqual(c.look.box_disabled, h.t.paint(c.indicator).background);
     try testing.expectEqual(c.look.text_disabled, h.t.paint(c.label).text_color);
+    // The mark dims with the rest of it. This went unasserted until a
+    // picture of the six states showed a disabled box with the brightest
+    // mark in the window; see `docs/demo-check-box.png`.
+    try testing.expectEqual(c.look.mark_disabled, h.t.paint(c.mark).background);
+    try testing.expect(!std.meta.eql(c.look.mark, c.look.mark_disabled));
     // Still checked, which a screen reader has to be able to say.
     try testing.expect(h.at.get(c.node).?.state.checked and h.at.get(c.node).?.state.disabled);
     try testing.expectEqual(access.no_node, h.at.focus);
@@ -559,6 +608,7 @@ test "a disabled check box keeps its value and does not toggle" {
     _ = c.setDisabled(&h.t, &h.at, false);
     try testing.expect(c.checked);
     try testing.expectEqual(c.look.box_checked, h.t.paint(c.indicator).background);
+    try testing.expectEqual(c.look.mark, h.t.paint(c.mark).background);
     try testing.expectEqual(@as(?NodeId, c.node), focus.next(&h.at, access.no_node, false, .{}));
 }
 
