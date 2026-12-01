@@ -29,6 +29,7 @@ const wl = @import("zig-uikit-wayland");
 const atspi = @import("zig-uikit-atspi");
 const rfb = @import("rfb.zig");
 const screencopy = @import("screencopy.zig");
+const VirtualPointer = @import("virtual_pointer.zig").VirtualPointer;
 const demo = @import("demo.zig");
 
 const bg = ui.Color.hex(0x1E1F22);
@@ -487,6 +488,62 @@ const cursor_steps = [_]CursorStep{
     .{ .what = "back over the field", .expect = .text, .hover_in = .field },
 };
 
+/// The cursor as the compositor paints it: the output captured with the
+/// pointer and without, back to back, and the pixels that differ. `box` is
+/// their bounding box in output pixels and `px` the picture with the pointer
+/// inside it, so two footprints are the same cursor at the same place when
+/// both are equal.
+const Footprint = struct {
+    x0: u32 = 0,
+    y0: u32 = 0,
+    x1: u32 = 0,
+    y1: u32 = 0,
+    differ: u32 = 0,
+    px: []u8 = &.{},
+
+    fn take(gpa: std.mem.Allocator) !Footprint {
+        const a = try screencopy.captureFirstOutputWith(gpa, .{});
+        defer gpa.free(a.rgba);
+        const b = try screencopy.captureFirstOutputWith(gpa, .{ .cursor = true });
+        defer gpa.free(b.rgba);
+        if (a.width != b.width or a.height != b.height) return error.OutputChangedSize;
+        var f: Footprint = .{ .x0 = a.width, .y0 = a.height };
+        for (0..a.height) |y| for (0..a.width) |x| {
+            const at = (y * a.width + x) * 4;
+            if (std.mem.eql(u8, a.rgba[at..][0..3], b.rgba[at..][0..3])) continue;
+            f.differ += 1;
+            f.x0 = @min(f.x0, @as(u32, @intCast(x)));
+            f.y0 = @min(f.y0, @as(u32, @intCast(y)));
+            f.x1 = @max(f.x1, @as(u32, @intCast(x)) + 1);
+            f.y1 = @max(f.y1, @as(u32, @intCast(y)) + 1);
+        };
+        if (f.differ == 0) return f;
+        const w = f.x1 - f.x0;
+        const h = f.y1 - f.y0;
+        f.px = try gpa.alloc(u8, @as(usize, w) * h * 4);
+        for (0..h) |dy| {
+            const from = ((f.y0 + dy) * a.width + f.x0) * 4;
+            @memcpy(f.px[dy * w * 4 ..][0 .. w * 4], b.rgba[from..][0 .. w * 4]);
+        }
+        return f;
+    }
+
+    fn deinit(self: *Footprint, gpa: std.mem.Allocator) void {
+        gpa.free(self.px);
+        self.* = .{};
+    }
+
+    fn same(self: Footprint, other: Footprint) bool {
+        return self.differ > 0 and self.x0 == other.x0 and self.y0 == other.y0 and
+            self.x1 == other.x1 and self.y1 == other.y1 and std.mem.eql(u8, self.px, other.px);
+    }
+
+    fn print(self: Footprint) void {
+        if (self.differ == 0) return std.debug.print("no cursor", .{});
+        std.debug.print("{d}x{d} at ({d},{d}), {d} pixels", .{ self.x1 - self.x0, self.y1 - self.y0, self.x0, self.y0, self.differ });
+    }
+};
+
 /// Through the compositor, the pointer's position is the output's, so the
 /// window has to be where layout is: at the origin, filling it, which is
 /// what kiosk-shell does.
@@ -531,6 +588,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var cursor_test = false;
     var vnc = false;
     var screencopy_check = false;
+    var cursor_shape_test = false;
+    var cursor_shape = true;
     var fractional = true;
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
@@ -563,13 +622,20 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // Declines a fractional scale, so a 1.5 display is drawn at 2 and
         // shrunk by the compositor, which `--screencopy` then sees.
         if (std.mem.eql(u8, a, "--no-fractional")) fractional = false;
+        // The pointer over the field and off it, on a compositor with
+        // `wp_cursor_shape_v1`, a virtual pointer and screen capture (sway):
+        // the cursor the compositor draws for the shape named, against the
+        // theme's image attached by the window, as the compositor shows each.
+        if (std.mem.eql(u8, a, "--cursor-shape")) cursor_shape_test = true;
+        // Attach the theme's images even where the shape could be named.
+        if (std.mem.eql(u8, a, "--no-cursor-shape")) cursor_shape = false;
     }
     if (cursor_test and !vnc) {
         std.debug.print("--cursor needs --vnc: without a compositor's seat there is no pointer to have an image\n", .{});
         return error.CursorNeedsVnc;
     }
 
-    var win = try wl.Window.openWith(gpa, "zig-uikit", 900, 560, .{ .fractional_scale = fractional });
+    var win = try wl.Window.openWith(gpa, "zig-uikit", 900, 560, .{ .fractional_scale = fractional, .cursor_shape = cursor_shape });
     defer win.close();
 
     var gpu = try vk.Gpu.init(gpa, .{ .present_to = win.display });
@@ -771,6 +837,21 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // The image the compositor showed for each shape the first time, which
     // every later time has to match.
     var cursor_seen = std.EnumArray(ui.Cursor, ?u64).initFill(null);
+    // `--cursor-shape`: the pointer, the step, and for each shape the cursor
+    // as the compositor drew it named and as the window attached it.
+    var vp: ?*VirtualPointer = null;
+    defer if (vp) |p| p.close(gpa);
+    if (cursor_shape_test) {
+        if (win.cursor_shape_manager == null) {
+            std.debug.print("--cursor-shape: this compositor offers no wp_cursor_shape_manager_v1\n", .{});
+            return error.NoCursorShape;
+        }
+        vp = try VirtualPointer.open(gpa);
+    }
+    var shape_at: usize = 0;
+    var shape_wrong: u32 = 0;
+    var named = std.EnumArray(ui.Cursor, Footprint).initFill(.{});
+    defer for (&named.values) |*f| f.deinit(gpa);
 
     var frames: u64 = 0;
     var frames_with_layout: u64 = 0;
@@ -1156,6 +1237,84 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     if (two) "one for each shape" else "NOT one for each shape",
                 });
                 if (cursor_wrong > 0) return error.CursorScriptDiverged;
+                break;
+            }
+        }
+
+        // `--cursor-shape`: a step every twelve frames from the twentieth.
+        // Over the field, then off it; at each, the footprint of the cursor
+        // the compositor drew for the shape named, then the window switched
+        // to attaching the theme's image and the footprint again. On one
+        // compositor with one theme the two have to be the same cursor.
+        if (cursor_shape_test and frames >= 20 and frames % 12 == 8) {
+            const p = vp.?;
+            const f = t.bounds(field.box);
+            const in_field: ui.Point = .{ .x = f.x + f.w / 2, .y = f.y + f.h / 2 };
+            const label = demo.labelAboveField(&t);
+            const want: ui.Cursor = if (shape_at < 3) .text else .arrow;
+            switch (shape_at) {
+                0 => p.moveTo(in_field.x, in_field.y, win.width, win.height),
+                3 => {
+                    // Back to what the window was opened with, so that
+                    // `--no-cursor-shape` is seen to fail both named steps.
+                    win.useCursorShape(cursor_shape);
+                    p.moveTo(label.x, label.y, win.width, win.height);
+                },
+                1, 4 => {
+                    // Named.
+                    const ok = win.cursor == want and win.cursor_shown == want and win.cursor_by_shape;
+                    named.getPtr(want).* = try Footprint.take(gpa);
+                    const fp = named.get(want);
+                    std.debug.print("  {s}: {s}, {s} \"{s}\"; the compositor draws ", .{
+                        if (want == .text) "over the field" else "off it",                                      @tagName(win.cursor),
+                        if (win.cursor_by_shape) "named through wp_cursor_shape_v1" else "NOT named, attached", win.cursor_image.name,
+                    });
+                    fp.print();
+                    std.debug.print(" -- {s}\n", .{if (ok and fp.differ > 0) "ok" else "WRONG"});
+                    if (!(ok and fp.differ > 0)) shape_wrong += 1;
+                    win.useCursorShape(false);
+                },
+                2, 5 => {
+                    // Attached, and the same as named.
+                    var fp = try Footprint.take(gpa);
+                    defer fp.deinit(gpa);
+                    const img = win.cursor_image;
+                    const n = named.get(want);
+                    const attached = win.cursor_shown == want and !win.cursor_by_shape and fp.differ > 0;
+                    // At a whole-number scale the theme's image at that scale
+                    // is what the compositor draws for the name, so the two
+                    // are one cursor. At 1.5 they cannot be: the window can
+                    // only attach at a whole buffer scale, so its 2x image is
+                    // shrunk, and its hot spot, in whole surface units, lands
+                    // up to a unit off. That difference is the reason to name
+                    // the shape, and it is reported rather than failed.
+                    const whole = win.scale == @round(win.scale);
+                    const ok = attached and (!whole or fp.same(n));
+                    std.debug.print("  the same, attached: \"{s}\" {d}x{d} at buffer scale {d}; the compositor draws ", .{
+                        img.name, img.width, img.height, img.scale,
+                    });
+                    fp.print();
+                    if (whole) {
+                        std.debug.print(" -- {s}\n", .{if (ok) "the same cursor, ok" else "WRONG"});
+                    } else {
+                        const dx = @as(i64, fp.x0) - n.x0;
+                        const dy = @as(i64, fp.y0) - n.y0;
+                        std.debug.print(" -- at scale {d} not the named one: moved ({d},{d}), {s}{s}\n", .{
+                            win.scale, dx, dy, if (fp.same(n)) "the same pixels" else "resampled", if (attached) "" else " -- WRONG",
+                        });
+                    }
+                    if (!ok) shape_wrong += 1;
+                },
+                else => {},
+            }
+            shape_at += 1;
+            if (shape_at == 6) {
+                const two = !named.get(.text).same(named.get(.arrow));
+                if (!two) shape_wrong += 1;
+                std.debug.print("6 steps, {d} wrong; the text and arrow cursors are {s}\n", .{
+                    shape_wrong, if (two) "different" else "THE SAME",
+                });
+                if (shape_wrong > 0) return error.CursorShapeDiverged;
                 break;
             }
         }

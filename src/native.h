@@ -13,9 +13,11 @@
 #include <wayland-client.h>
 // The pointer's image is the client's to supply, as a buffer on a surface of
 // its own, and this library reads an Xcursor theme into such buffers. Every
-// compositor accepts the result; `wp_cursor_shape_v1`, which names a shape
-// instead, is not in Weston 14.
+// compositor accepts the result. Where `wp_cursor_shape_v1` is offered (sway,
+// not Weston 14) the window names the shape instead and the compositor draws
+// it.
 #include <wayland-cursor.h>
+#include "cursor-shape-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 #include "text-input-unstable-v3-client-protocol.h"
 // A scale that is not a whole number: the compositor says it in 120ths
@@ -27,6 +29,8 @@
 // Declarations only; their tables are compiled into the demo, not the window.
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
+// And `tools/virtual_pointer.zig`, a pointer for a compositor with no devices.
+#include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 
 // The keymap a compositor sends is a string in xkb's own text format, and
 // turning a keycode into a character means compiling it. There is no way to

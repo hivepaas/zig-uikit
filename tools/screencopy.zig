@@ -8,7 +8,9 @@
 //! here.
 //!
 //! A connection of its own, so that nothing it reads or dispatches is in the
-//! window's queue. The cursor is not painted into the picture (options 0).
+//! window's queue. The pointer is painted into the picture only when asked
+//! (`Options.cursor`), which is how a test sees the cursor the compositor
+//! draws: the same output with and without it.
 
 const std = @import("std");
 const c = @import("vk");
@@ -54,8 +56,17 @@ const XRGB8888: u32 = 1;
 const ABGR8888: u32 = 0x34324241;
 const XBGR8888: u32 = 0x34324258;
 
+pub const Options = struct {
+    /// Paint the pointer into the picture, as on screen.
+    cursor: bool = false,
+};
+
 /// The first output, as the compositor paints it now.
 pub fn captureFirstOutput(gpa: std.mem.Allocator) Error!Picture {
+    return captureFirstOutputWith(gpa, .{});
+}
+
+pub fn captureFirstOutputWith(gpa: std.mem.Allocator, opts: Options) Error!Picture {
     const display = c.wl_display_connect(null) orelse return Error.NoWaylandDisplay;
     defer c.wl_display_disconnect(display);
 
@@ -77,7 +88,8 @@ pub fn captureFirstOutput(gpa: std.mem.Allocator) Error!Picture {
 
     const source = c.ext_output_image_capture_source_manager_v1_create_source(sources, output);
     defer c.ext_image_capture_source_v1_destroy(source);
-    const session = c.ext_image_copy_capture_manager_v1_create_session(capture, source, 0);
+    const flags: u32 = if (opts.cursor) c.EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS else 0;
+    const session = c.ext_image_copy_capture_manager_v1_create_session(capture, source, flags);
     defer c.ext_image_copy_capture_session_v1_destroy(session);
     _ = c.ext_image_copy_capture_session_v1_add_listener(session, &session_listener, &st);
     while (!st.session_done and !st.stopped) {

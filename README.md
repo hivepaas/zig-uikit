@@ -16,7 +16,7 @@ zig build test                           # 307 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 28 tests, needs a font installed
-zig build test-input                     # 20 tests, needs xkbcommon and a layout
+zig build test-input                     # 21 tests, needs xkbcommon and a layout
 zig build check-macos                    # type-checks the macOS sources, from Linux
 zig build test-gpu                       # Vulkan: 11 tests; Metal: 11 tests
 zig build gpu-demo                       # renders on the GPU, diffs against the reference
@@ -2850,6 +2850,69 @@ row that f32 cannot hold exactly (1.3333334 units, device row 2), and that
 glyph is bit-exact. `zig build test-input` covers which source wins, the
 rounding, and a fractional scale arriving through the listener.
 
+### The cursor shape, by name
+
+Where the compositor offers `wp_cursor_shape_v1`, the window now names the
+shape (`default`, `text`) and the compositor draws it from the user's theme,
+at the user's size and at the output's scale. The window reads no theme, and
+nothing it attaches can be the wrong size. Weston 14 does not offer the
+protocol, so the window there still attaches the theme's image, as before.
+`Options.cursor_shape = false` makes it attach everywhere, and
+`useCursorShape` switches between the two while the window is up.
+
+Checking it needed two things this VM did not have. A headless sway has no
+input devices, so its seat has no capabilities at all, and a window there
+never gets a `wl_pointer`. `tools/virtual_pointer.zig` creates one with
+wlroots' `zwlr_virtual_pointer_v1`. Its XML is not in wayland-protocols, so
+the file is in `tools/protocols/` (MIT, from wlr-protocols). The seat gains a
+pointer, the window gets one, and the compositor delivers the motion this
+sends as it would a mouse's. Seeing the cursor uses `screencopy.zig` again,
+capturing the output twice back to back: once as is, and once with the
+pointer painted in. The pixels that differ are the cursor as the compositor
+drew it.
+
+`--cursor-shape` puts the pointer over the field and then off it. At each
+place it takes the cursor named, then switches the window to attaching the
+theme's image and takes the cursor again. On one compositor with one theme,
+at a whole-number scale, the two have to be the same cursor, pixel for pixel
+and at the same place:
+
+```
+  over the field: text, named through wp_cursor_shape_v1 "text"; the compositor draws 13x23 at (1053,299), 219 pixels -- ok
+  the same, attached: "text" 24x24 at buffer scale 1; the compositor draws 13x23 at (1053,299), 219 pixels -- the same cursor, ok
+  off it: arrow, named through wp_cursor_shape_v1 "default"; the compositor draws 16x23 at (305,253), 251 pixels -- ok
+  the same, attached: "default" 24x24 at buffer scale 1; the compositor draws 16x23 at (305,253), 251 pixels -- the same cursor, ok
+6 steps, 0 wrong; the text and arrow cursors are different
+```
+
+At scale 2 the result is the same, with a 26x47 I-beam. At a fractional
+scale the two cannot match, and the difference is the reason to name the
+shape. The window can only attach at a whole buffer scale, so at 1.5 its 2x
+image is shrunk by the compositor, and its hot spot, given in whole surface
+units, lands off:
+
+```
+  over the field: text, named through wp_cursor_shape_v1 "text"; the compositor draws 19x34 at (1101,447), 472 pixels -- ok
+  the same, attached: "text" 48x48 at buffer scale 2; the compositor draws 19x34 at (1099,447), 467 pixels -- at scale 1.5 not the named one: moved (-2,0), resampled
+  off it: arrow, named through wp_cursor_shape_v1 "default"; the compositor draws 23x35 at (459,378), 550 pixels -- ok
+  the same, attached: "default" 48x48 at buffer scale 2; the compositor draws 23x35 at (457,376), 523 pixels -- at scale 1.5 not the named one: moved (-2,-2), resampled
+```
+
+At 1.25 the attached cursor is a pixel off in one direction or the other.
+That is reported, not failed.
+
+Three ways of breaking it:
+
+- `text` mapped to the protocol's `default`: over the field the compositor
+  draws the arrow, which is not the theme's I-beam, and that step fails.
+- `set_shape` never sent: the compositor keeps the arrow it showed on entry,
+  and three steps fail.
+- `--no-cursor-shape`: the two named steps fail, because nothing was named.
+
+`zig build test-input` checks the protocol's numbers for the two shapes
+against the theme names the window tries first. Weston is unchanged: under
+it, `--cursor --vnc` is 6 of 6 with the attached images, as before.
+
 ## A check that was not checking
 
 Commits from the Linux machine kept saying "every Zig source compiles; only
@@ -3669,14 +3732,11 @@ clients.
   path is covered by `zig build test` and not by a live input method. Japanese
   or Chinese input would exercise it, and the candidate window would then be
   the first real test of `firstRectForCharacterRange:`.
-- Cursor shapes beyond the two the toolkit asks for. On Wayland,
-  `wp_cursor_shape_v1`, which lets the compositor draw a named shape at the
-  user's size and scale: Weston 14 does not offer it, so it would be a path
-  this VM cannot run. Attaching again on a second `enter` is written and not
-  exercised: kiosk-shell's window fills the output, so the pointer never
-  leaves it.
-- The cursor at a fractional scale. It is read at the scale rounded up, and
-  the headless sway here has no pointer device, so nothing has shown it.
+- Cursor shapes beyond the two the toolkit asks for. Attaching again on a
+  second `enter` is written and not exercised: the window fills the output
+  under both compositors here, so the pointer never leaves it.
+- The pointer's buttons and the wheel under sway. The virtual pointer can send
+  both, and `--focus` still goes through Weston's VNC only.
 - A first frame at the fractional scale. sway sends the scale only once the
   surface is on an output, so the first frame is drawn at the integer guess
   and the tree is rebuilt once.

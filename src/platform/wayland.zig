@@ -48,6 +48,15 @@ pub const CursorError = enum {
     not_in_theme,
 };
 
+/// The `wp_cursor_shape_v1` shape for a cursor: the CSS cursor names, which
+/// are the names `cursorNames` tries first.
+pub fn shapeOf(shape: ui.Cursor) u32 {
+    return switch (shape) {
+        .arrow => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
+        .text => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT,
+    };
+}
+
 /// The names a theme may know a shape by, most current first: the CSS name
 /// that `wp_cursor_shape_v1` and freedesktop themes use, then the X11 core
 /// font name that older themes have instead.
@@ -147,6 +156,10 @@ pub const Options = struct {
     /// scaled down by the compositor -- what every client did before the
     /// protocol, and the way to see the difference.
     fractional_scale: bool = true,
+    /// Whether to name the pointer's shape and let the compositor draw it,
+    /// when it offers `wp_cursor_shape_v1`. Off, the window reads the theme
+    /// itself and attaches the image, as on a compositor without it.
+    cursor_shape: bool = true,
 };
 
 pub const Window = struct {
@@ -328,6 +341,14 @@ pub const Window = struct {
     cursor_image: CursorImage = .{},
     /// Why the last cursor could not be shown, if it could not.
     cursor_error: ?CursorError = null,
+    /// `wp_cursor_shape_v1`: the compositor draws a named shape at the
+    /// user's theme, size and scale, which the window then never reads.
+    cursor_shape_manager: ?*c.struct_wp_cursor_shape_manager_v1 = null,
+    cursor_shape_device: ?*c.struct_wp_cursor_shape_device_v1 = null,
+    /// Whether to use it when it is there. See `useCursorShape`.
+    cursor_shape_enabled: bool = true,
+    /// Whether what is showing was named rather than attached.
+    cursor_by_shape: bool = false,
 
     // --- scale ---
     //
@@ -380,7 +401,7 @@ pub const Window = struct {
         const display = c.wl_display_connect(null) orelse return Error.NoWaylandDisplay;
         const self = try gpa.create(Window);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .display = display, .width = w, .height = h };
+        self.* = .{ .gpa = gpa, .display = display, .width = w, .height = h, .cursor_shape_enabled = opts.cursor_shape };
 
         // Before the roundtrip, because the keymap arrives as a consequence of
         // binding the seat and the handler for it needs somewhere to compile
@@ -461,6 +482,8 @@ pub const Window = struct {
         if (self.cursor_surface) |s| c.wl_surface_destroy(s);
         if (self.cursor_theme) |t| c.wl_cursor_theme_destroy(t);
         if (self.shm) |s| c.wl_shm_destroy(s);
+        if (self.cursor_shape_device) |d| c.wp_cursor_shape_device_v1_destroy(d);
+        if (self.cursor_shape_manager) |m| c.wp_cursor_shape_manager_v1_destroy(m);
         if (self.pointer) |p| c.wl_pointer_destroy(p);
         if (self.keyboard) |k| c.wl_keyboard_release(k);
         if (self.text_input) |t| c.zwp_text_input_v3_destroy(t);
@@ -596,10 +619,41 @@ pub const Window = struct {
         self.applyCursor();
     }
 
+    /// Names the shape when the compositor can draw it (`wp_cursor_shape_v1`),
+    /// and attaches the theme's image otherwise. Switchable while the window
+    /// is up, which is how a test compares the two on one compositor; the
+    /// two requests replace each other's cursor, so nothing has to be undone.
+    pub fn useCursorShape(self: *Window, on: bool) void {
+        self.cursor_shape_enabled = on;
+        self.cursor_shown = null;
+        self.applyCursor();
+    }
+
     fn applyCursor(self: *Window) void {
         const ptr = self.pointer orelse return;
         if (!self.pointer_inside) return;
         if (self.cursor_shown == self.cursor) return;
+        if (self.cursor_shape_enabled) if (self.cursor_shape_manager) |m| {
+            // Made on first use rather than with the pointer: the seat's
+            // pointer can arrive before the manager is bound, or later than
+            // the window opened (a device plugged in).
+            const dev = self.cursor_shape_device orelse blk: {
+                const d = c.wp_cursor_shape_manager_v1_get_pointer(m, ptr) orelse break :blk null;
+                self.cursor_shape_device = d;
+                break :blk d;
+            };
+            if (dev) |d| {
+                c.wp_cursor_shape_device_v1_set_shape(d, self.enter_serial, shapeOf(self.cursor));
+                _ = c.wl_display_flush(self.display);
+                self.cursor_shown = self.cursor;
+                self.cursor_sets += 1;
+                self.cursor_error = null;
+                self.cursor_by_shape = true;
+                // The name the compositor will look up; the image is its own.
+                self.cursor_image = .{ .name = std.mem.span(cursorNames(self.cursor)[0]) };
+                return;
+            }
+        };
         const found = self.themeCursor(self.cursor) orelse return;
         const img = found.image;
         const buf = c.wl_cursor_image_get_buffer(img) orelse return;
@@ -623,6 +677,7 @@ pub const Window = struct {
         self.cursor_shown = self.cursor;
         self.cursor_sets += 1;
         self.cursor_error = null;
+        self.cursor_by_shape = false;
         self.cursor_image = .{
             .name = found.name,
             .width = img.*.width,
@@ -974,6 +1029,9 @@ fn regGlobal(
         self.outputs[self.output_count] = .{ .proxy = o, .global = name };
         _ = c.wl_output_add_listener(o, &output_listener, self);
         self.output_count += 1;
+    } else if (std.mem.eql(u8, s, "wp_cursor_shape_manager_v1")) {
+        // Version 1: the shapes this window names are all in it.
+        self.cursor_shape_manager = @ptrCast(c.wl_registry_bind(reg, name, &c.wp_cursor_shape_manager_v1_interface, 1));
     } else if (std.mem.eql(u8, s, "wp_viewporter")) {
         self.viewporter = @ptrCast(c.wl_registry_bind(reg, name, &c.wp_viewporter_interface, 1));
     } else if (std.mem.eql(u8, s, "wp_fractional_scale_manager_v1")) {
@@ -1718,6 +1776,16 @@ test "a double-click arrives counted, and a drag between press and release" {
     try testing.expectEqual(@as(u32, 2), second.clicks);
     try testing.expectEqual(ui.pointer.Kind.up, w.buttons.pop().?.kind);
     try testing.expectEqual(@as(?ui.PointerEvent, null), w.buttons.pop());
+}
+
+test "a cursor is named by the CSS name a theme is asked for first" {
+    // The protocol's numbers, from cursor-shape-v1.xml, and the names it
+    // gives them: what the compositor looks up for a named shape is what
+    // the window reads from the theme when it attaches the image instead.
+    try testing.expectEqual(@as(u32, 1), shapeOf(.arrow));
+    try testing.expectEqualStrings("default", std.mem.span(cursorNames(.arrow)[0]));
+    try testing.expectEqual(@as(u32, 9), shapeOf(.text));
+    try testing.expectEqualStrings("text", std.mem.span(cursorNames(.text)[0]));
 }
 
 test "the buffer scale is the largest of the outputs the surface is on" {
