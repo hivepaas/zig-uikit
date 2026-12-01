@@ -171,11 +171,11 @@ const Focus = struct {
     activated: u32 = 0,
     /// Tab stops at buttons even without the system setting: `--focus`
     /// tests the order, not this Mac's settings.
-    force_tab_to_buttons: bool = false,
+    force_tab_to_controls: bool = false,
 
     fn options(self: *const Focus) ui.focus.Options {
         var o = ui.focus.Options.mac;
-        o.tab_to_buttons = self.force_tab_to_buttons or self.win.keyboardNavigation();
+        o.tab_to_controls = self.force_tab_to_controls or self.win.keyboardNavigation();
         return o;
     }
 
@@ -861,7 +861,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     at.setFocus(demo.editable_node);
     win.setAccessTarget(.{ .tree = &at, .layout = &t });
     defer win.setAccessTarget(null);
-    var focus: Focus = .{ .win = win, .t = &t, .at = &at, .field = &field, .scene = &scene, .node = demo.editable_node, .force_tab_to_buttons = focus_test };
+    var focus: Focus = .{ .win = win, .t = &t, .at = &at, .field = &field, .scene = &scene, .node = demo.editable_node, .force_tab_to_controls = focus_test };
     win.setPointerHook(.{ .ctx = &focus, .event = Focus.pointer });
     defer win.setPointerHook(null);
     // Whether the text changed or only the caret moved, for the notification

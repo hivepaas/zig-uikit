@@ -344,6 +344,10 @@ fn role(self: id, _: objc.SEL) callconv(.c) ?id {
         .static_text => "AXStaticText",
         .text_field => "AXTextField",
         .button => "AXButton",
+        // `NSAccessibilityCheckBoxRole`. Written from Linux and compiled by
+        // `check-macos`; not yet watched with VoiceOver, unlike the four
+        // above it.
+        .check_box => "AXCheckBox",
     });
 }
 
@@ -509,7 +513,10 @@ fn setSelectedTextRange(self: id, _: objc.SEL, range: ic.Utf16Range) callconv(.c
 
 fn performPress(self: id, _: objc.SEL) callconv(.c) objc.BOOL {
     const r = resolve(self, .perform_press) orelse return objc.NO;
-    if (r.n.role != .button) return objc.NO;
+    // A check box is pressed through accessibility the same way a button is,
+    // and what the press *means* is the application's: VO-Space on a check
+    // box toggles it. `access.isPressable` is the one place that list lives.
+    if (!ui.access.isPressable(r.n.role)) return objc.NO;
     r.w.access_presses.push(r.n.id);
     return objc.YES;
 }

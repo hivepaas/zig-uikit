@@ -29,19 +29,27 @@ const LayoutTree = tree_mod.Tree;
 const Index = tree_mod.Index;
 
 pub const Options = struct {
-    /// Whether Tab stops at buttons. Always, except on a Mac without
-    /// keyboard navigation turned on.
-    tab_to_buttons: bool = true,
-    /// Whether a click on a button focuses it. Yes on Windows and in GTK; no
-    /// on a Mac.
-    click_focuses_buttons: bool = true,
+    /// Whether Tab stops at a control you press -- a button, a check box.
+    /// Always, except on a Mac without keyboard navigation turned on.
+    ///
+    /// Named for controls and not for buttons since there are two of them.
+    /// It is one System Settings switch on a Mac and AppKit applies it per
+    /// control, so the two roles are treated alike here; **only the button
+    /// half of that was watched on a Mac**, and a check box is assumed to
+    /// follow it rather than measured doing so.
+    tab_to_controls: bool = true,
+    /// Whether a click on such a control focuses it as well as pressing it.
+    /// Yes on Windows and in GTK; no on a Mac, where a user who clicks "OK"
+    /// and then types expects the text to go where it went before. The same
+    /// note about the check box applies.
+    click_focuses_controls: bool = true,
 
-    pub const mac: Options = .{ .tab_to_buttons = false, .click_focuses_buttons = false };
+    pub const mac: Options = .{ .tab_to_controls = false, .click_focuses_controls = false };
 };
 
 fn takesTab(n: *const access.Node, opt: Options) bool {
     if (!n.state.focusable or n.state.disabled) return false;
-    return n.role != .button or opt.tab_to_buttons;
+    return !access.isPressable(n.role) or opt.tab_to_controls;
 }
 
 /// Where Tab moves focus from `from` -- Shift+Tab with `backward` -- in tree
@@ -106,32 +114,37 @@ pub fn onPress(at: *const access.Tree, node: NodeId, opt: Options) ?NodeId {
     while (true) {
         const n = at.get(id) orelse return null;
         if (n.state.focusable and !n.state.disabled) {
-            if (n.role == .button and !opt.click_focuses_buttons) return null;
+            if (access.isPressable(n.role) and !opt.click_focuses_controls) return null;
             return id;
         }
         id = at.parent(id) orelse return null;
     }
 }
 
-/// Whether a key activates the focused node: Space on a button. Not Enter,
-/// which in a dialog means the default button wherever focus is, and is the
-/// dialog's to decide.
+/// Whether a key activates the focused node: Space on a button or a check
+/// box. Not Enter, which in a dialog means the default button wherever focus
+/// is, and is the dialog's to decide.
+///
+/// What activation *means* is the caller's: a button fires, a check box
+/// toggles. This answers only whether the key did it.
 pub fn activates(at: *const access.Tree, focused: NodeId, ev: keys.KeyEvent) bool {
     const n = at.get(focused) orelse return false;
-    if (n.role != .button or n.state.disabled) return false;
+    if (!access.isPressable(n.role) or n.state.disabled) return false;
     return std.mem.eql(u8, ev.text(), " ") and !ev.mods.anyAccel();
 }
 
-fn buttonOf(at: *const access.Tree, node: NodeId) ?NodeId {
+/// The pressable control `node` is, or is inside. A press on a button's
+/// caption is a press on the button, because the caption is not a node.
+fn pressableOf(at: *const access.Tree, node: NodeId) ?NodeId {
     var id = node;
     while (true) {
         const n = at.get(id) orelse return null;
-        if (n.role == .button) return if (n.state.disabled) null else id;
+        if (access.isPressable(n.role)) return if (n.state.disabled) null else id;
         id = at.parent(id) orelse return null;
     }
 }
 
-/// A button pressed with the pointer.
+/// A button or a check box pressed with the pointer.
 ///
 /// Armed on the press and activated on a release *over the same button*; a
 /// release anywhere else cancels it. That is how a user backs out of a click
@@ -144,14 +157,14 @@ pub const Press = struct {
 
     /// Returns whether a button was armed.
     pub fn down(self: *Press, at: *const access.Tree, node: NodeId) bool {
-        self.armed = buttonOf(at, node) orelse no_node;
+        self.armed = pressableOf(at, node) orelse no_node;
         self.over = self.armed != no_node;
         return self.over;
     }
 
     pub fn moved(self: *Press, at: *const access.Tree, node: NodeId) void {
         if (self.armed == no_node) return;
-        self.over = buttonOf(at, node) == self.armed;
+        self.over = pressableOf(at, node) == self.armed;
     }
 
     /// The button activated, if the release was over the one that was armed.
@@ -160,7 +173,7 @@ pub const Press = struct {
         if (self.armed == no_node) return null;
         // Removed while it was held: nothing to activate.
         if (at.get(self.armed) == null) return null;
-        return if (buttonOf(at, node) == self.armed) self.armed else null;
+        return if (pressableOf(at, node) == self.armed) self.armed else null;
     }
 };
 

@@ -39,6 +39,8 @@ pub const bidi = @import("bidi.zig");
 pub const linebreak = @import("linebreak.zig");
 pub const text_layout = @import("text_layout.zig");
 pub const button = @import("button.zig");
+pub const check_box = @import("check_box.zig");
+pub const control = @import("control.zig");
 pub const text_field = @import("text_field.zig");
 pub const scene = @import("scene.zig");
 pub const raster = @import("raster.zig");
@@ -60,6 +62,7 @@ pub const Layer = paint.Layer;
 pub const layers = paint.layers;
 
 pub const Button = button.Button;
+pub const CheckBox = check_box.CheckBox;
 pub const TextField = text_field.Field;
 
 pub const Document = document.Document;
@@ -113,6 +116,8 @@ test {
     _ = linebreak;
     _ = text_layout;
     _ = button;
+    _ = check_box;
+    _ = control;
     _ = text_field;
     _ = scene;
     _ = raster;

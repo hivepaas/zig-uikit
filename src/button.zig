@@ -61,6 +61,7 @@
 const std = @import("std");
 
 const access = @import("access.zig");
+const control = @import("control.zig");
 const focus = @import("focus.zig");
 const glyph = @import("glyph.zig");
 const paint = @import("paint.zig");
@@ -96,13 +97,9 @@ pub const Look = struct {
     /// answers per platform, so it is a colour here and not an operation.
     hovered: Color = Color.hex(0x3D4450),
     /// Held down with the pointer still on it, which is the state in which
-    /// letting go fires it. Beats `hovered`, because it is strictly more
-    /// specific: a button cannot be armed by the pointer without being under
-    /// it.
+    /// letting go fires it.
     armed: Color = Color.hex(0x3A62C0),
-    /// Disabled, which beats everything. A disabled button under the pointer
-    /// does not light up, and one that held focus when it was disabled does
-    /// not keep the ring.
+    /// Disabled. Which of these four a state asks for is `control.fillFor`.
     disabled: Color = Color.hex(0x2A2D33),
     /// The caption.
     text: Color = Color.white,
@@ -126,25 +123,10 @@ pub const Look = struct {
     height: ?f32 = 24,
 };
 
-/// What the button is doing, as four bits the application sets.
-///
-/// Not an enum of five looks, because they are not exclusive: a button can
-/// be focused and hovered and armed at once, and which of those wins is
-/// `paintFor`'s single rule rather than something each call site decides.
-pub const State = packed struct(u8) {
-    hovered: bool = false,
-    focused: bool = false,
-    /// Held, with the pointer still over it. `focus.Press` reports this as
-    /// `armed == node and over`.
-    armed: bool = false,
-    /// Set at `init`. Changing it later is not offered yet; see `Button`.
-    disabled: bool = false,
-    _rest: u4 = 0,
-
-    pub fn eql(a: State, b: State) bool {
-        return @as(u8, @bitCast(a)) == @as(u8, @bitCast(b));
-    }
-};
+/// What the button is doing. Shared with every other control you press, so
+/// that the order in which these bits win cannot differ between two widgets
+/// in one window; see `control.zig`.
+pub const State = control.State;
 
 /// The whole policy: which state wins, and what each one paints.
 ///
@@ -152,20 +134,17 @@ pub const State = packed struct(u8) {
 /// a tree and so the tests below are about the rule rather than about
 /// plumbing.
 pub fn paintFor(look: Look, st: State) Paint {
-    const fill = if (st.disabled)
-        look.disabled
-    else if (st.armed)
-        look.armed
-    else if (st.hovered)
-        look.hovered
-    else
-        look.background;
-    const ringed = st.focused and !st.disabled;
+    const ring = control.ringed(st);
     return .{
-        .background = fill,
+        .background = control.fillFor(.{
+            .resting = look.background,
+            .hovered = look.hovered,
+            .armed = look.armed,
+            .disabled = look.disabled,
+        }, st),
         .corner_radius = look.corner_radius,
-        .border_color = if (ringed) look.ring else Color.transparent,
-        .border_width = if (ringed) look.ring_width else 0,
+        .border_color = if (ring) look.ring else Color.transparent,
+        .border_width = if (ring) look.ring_width else 0,
     };
 }
 

@@ -58,13 +58,37 @@ pub const Role = enum {
     /// Editable text, backed by a `Document`.
     text_field,
     button,
+    /// A two-state control whose state is `State.checked`. Pressed like a
+    /// button and reported as a different role, which is the whole reason it
+    /// is in this list: a screen reader says "check box, checked" and not
+    /// "button".
+    check_box,
 };
+
+/// The roles that are pressed: armed on a press and fired on a release over
+/// the same one.
+///
+/// This exists because `focus.zig` asked `role == .button` in four places,
+/// each a different question -- does Tab stop here, does a click focus it,
+/// does Space activate it, is this what a press armed -- and every one of
+/// them meant "a control you press" rather than "a button". With one
+/// pressable role the two were the same sentence. With two they are not.
+pub fn isPressable(r: Role) bool {
+    return switch (r) {
+        .button, .check_box => true,
+        .window, .group, .static_text, .text_field => false,
+    };
+}
 
 pub const State = packed struct(u8) {
     focusable: bool = false,
     editable: bool = false,
     disabled: bool = false,
-    _rest: u5 = 0,
+    /// A `check_box`'s state. Meaningless on any other role, and `statesOf`
+    /// reports it only for a role that can be checked, so a stray bit on a
+    /// label cannot reach the bus.
+    checked: bool = false,
+    _rest: u4 = 0,
 };
 
 pub const Node = struct {

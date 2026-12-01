@@ -7,12 +7,12 @@ A declarative GPU UI toolkit for Zig.
 > stack, a keyboard and input methods on both platforms that type into one
 > document, and an AT-SPI accessibility tree, exist and are tested. Both
 > backends draw text; accessibility is Linux-only so far.
-> There are **two** widgets, a text field and a push button, and nothing
-> else — no checkbox, no list, no scroll bar. Expect the API to change
-> without notice.
+> There are **three** widgets — a text field, a push button and a check box —
+> and nothing else: no list, no scroll bar, no radio group. Expect the API to
+> change without notice.
 
 ```sh
-zig build test                           # 279 tests, no platform dependencies
+zig build test                           # 289 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png in software
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 28 tests, needs a font installed
@@ -1648,9 +1648,9 @@ path cannot be run on the machine the work was done on.
 
 ### What one widget is not
 
-A widget set. There is a button now, below; there is still no checkbox, no
-list, and no scroll view with a bar you can drag — the demo's scrolling list
-is a clipped column.
+A widget set. There is a button and a check box now, below; there is still no
+list, no radio group, and no scroll view with a bar you can drag — the demo's
+scrolling list is a clipped column.
 
 And one road into the field does not go through it yet. On macOS the text
 system does not say "Option and Left were pressed"; it runs the key through
@@ -1786,6 +1786,131 @@ because that is the tree's own invariant, but where focus should go instead is
 policy — GTK moves it to the next stop, a dialog may keep it nowhere — so
 `focus.next` from the disabled node is what a caller that wants GTK's
 behaviour calls.
+
+## The third widget, and where "one widget" was hiding
+
+A check box is the first widget here that carries a *value*. A button has
+nothing to remember between presses; this has one bit, and that bit is why it
+is a different accessibility role rather than a button that looks odd — a
+screen reader says "check box, checked", and the two AT-SPI states behind
+that, `checkable` and `checked`, did not exist in this toolkit until
+`access.State.checked` did.
+
+### `focus.zig` asked `role == .button` four times, and meant four things
+
+With one pressable role, "a button" and "a control you press" are the same
+sentence. With two they are not, and the four places turned out to be four
+separate questions:
+
+| site | the question |
+| --- | --- |
+| `takesTab` | does Tab stop here? |
+| `onPress` | does a click focus it as well as pressing it? |
+| `activates` | does Space activate it? |
+| `pressableOf` | is this what the press armed? |
+
+Every one of them meant the second sentence. They are now
+`access.isPressable(role)`, which is the one place that list lives — and the
+macOS adapter's `performPress` asks the same function, so VO-Space reaches a
+check box without that file knowing one exists.
+
+Two `focus.Options` were named for buttons and are now named for controls:
+`tab_to_controls` and `click_focuses_controls`. It is one System Settings
+switch on a Mac and AppKit applies it per control, so the two roles are
+treated alike — but **only the button half of that was ever watched on a
+Mac**. A check box following it is an assumption, written down as one.
+
+### What the four interaction bits are, and why they are shared
+
+`control.zig` holds `State` — hovered, focused, armed, disabled — and the
+order they win in: disabled, then armed, then hovered, then resting. Both
+widgets use it, and not for tidiness. The precedence is a *policy*. Two
+widgets that each wrote it out would be two places it could diverge, and a
+disabled check box that still lit up under the pointer beside a disabled
+button that correctly did not is a visible inconsistency that **neither
+widget's own tests would catch**, because each would be self-consistent.
+
+`checked` is deliberately not in there. It is a value, not an interaction, and
+it belongs to the widget that has one.
+
+### It cannot draw a tick, and does not pretend to
+
+The renderer has two primitives: a rounded rectangle and a glyph. No paths, no
+rotation, so the two strokes of a tick cannot be drawn.
+
+The obvious way out is to set U+2713 through the `Shaper`, and it is a trap.
+On this machine `NotoSans-Regular` has no glyph for it. `fc-list
+:charset=2713` finds DejaVu, Inter, `NotoSansSymbols2` and `NotoSansCJK` —
+that last one *is* a face the demo already opens as a fallback, so the tick
+would in fact appear here, at CJK metrics, which is the part that makes this
+tempting. It would arrive from whichever of those happened to be installed,
+and on a machine with none of them the check box would have no mark at all. A core
+control that renders differently depending on a user's installed fonts is
+worse than a plainer one that always renders.
+
+So the mark is an inner filled square. That is a limitation of the renderer
+stated plainly, and the thing that fixes it is path rendering, which is a
+renderer change and not a widget.
+
+### A toggle is a colour
+
+The mark is hidden by being painted transparent, not by being resized, so
+flipping the value writes three `Paint`s and runs no layout — the test asserts
+`Stats.total() == 0` across a toggle and back, and that the mark's size never
+moved. The same trick the field uses for its caret, for the same reason.
+
+The hover colour is one colour for both values, not two. A highlight that
+changed with the value would read as the value changing; the mark is what
+tells the two apart, and a test holds the indicator's hovered fill equal
+across a `setChecked`.
+
+### Two measurements that corrected what was written here
+
+**`checked` is state 4 and `checkable` is 41**, counted as enum ordinals from
+`ATSPI_STATE_INVALID = 0` in `atspi-constants.h`. Counting rather than
+trusting: the derivation reproduces every value already in the file —
+`editable` 7, `enabled` 8, `focusable` 11, `single_line` 26, `read_only` 43 —
+which is what makes two new ones believable from the same source. The role
+number came out the same way and then from the library itself:
+`Atspi.Role.CHECK_BOX` is 7.
+
+**And a role name in that table was wrong.** It said `button` is
+`"push button"`. Asked directly, both `Atk.role_get_name(PUSH_BUTTON)` and
+`Atspi.role_get_name(PUSH_BUTTON)` answer `"button"` on this machine, from two
+independent tables, and six other entries in the switch match them exactly. So
+the one that did not match was the one that was wrong. ATK did return
+"push button" once; it does not now. The role *number* is unchanged at 43 and
+is what a client switches on — `GetRoleName` is answered by the application,
+so matching what GTK answers is the whole of its job.
+
+### The signals, on the wire
+
+`tools/a11y_probe.zig` gained a check box, so the capture covers its bit in
+both directions:
+
+```
+member=StateChanged  detail=checked    detail1=1
+member=StateChanged  detail=checked    detail1=0
+member=StateChanged  detail=checked    detail1=1
+member=StateChanged  detail=enabled    detail1=0
+member=StateChanged  detail=sensitive  detail1=0
+```
+
+One signal per toggle and **no `checkable`**, because `checkable` is reported
+once in the state set and never moves. Then the box is disabled while checked
+and only the two enabled states go: `checked` stays, which is exactly what a
+screen reader has to be able to say about it. A toggle on the disabled one
+sent nothing, which the absence of a fourth `checked` line is the evidence
+for.
+
+### Not in any picture yet
+
+Nothing in the demos builds one, so `docs/demo.png` is unchanged and no
+rendered image in this repository shows a check box. That is the next step and
+it gets its own commit, because wiring it in touches the hover routing and the
+press handling of both window demos and the Tab order the `--focus` script
+walks — and the Wayland window does not run on this machine. Those are
+judgements worth making on their own rather than inside this one.
 
 ## The Vulkan backend
 

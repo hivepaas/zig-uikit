@@ -58,6 +58,8 @@ pub fn main() !void {
     };
     try later.attach(&t, &at, row, null, "Để sau", .{ .flex_shrink = 0 });
 
+    var agree: ui.CheckBox = try .init(&t, &at, row, null, "Tôi đồng ý", false, .{}, .{});
+
     t.layout(.{ .w = 400, .h = 60 });
     _ = t.flush();
 
@@ -103,6 +105,23 @@ pub fn main() !void {
     // bit and not only `disabled`.
     bridge.stateChanged(field, at.setState(field, .{ .focusable = true, .editable = false }));
     std.debug.print("made the field read-only\n", .{});
+
+    // The third widget's one bit, both ways. `checked` is the state AT-SPI
+    // names, and `checkable` is reported once and never moves, so a toggle
+    // is exactly one signal.
+    bridge.stateChanged(agree.node, agree.toggle(&t, &at));
+    std.debug.print("checked \"Tôi đồng ý\"\n", .{});
+    bridge.stateChanged(agree.node, agree.toggle(&t, &at));
+    std.debug.print("unchecked it\n", .{});
+
+    // Disabled with the value kept: a screen reader still has to be able to
+    // say "checked", so only the two enabled states move.
+    bridge.stateChanged(agree.node, agree.setChecked(&t, &at, true));
+    bridge.stateChanged(agree.node, agree.setDisabled(&t, &at, true));
+    std.debug.print("checked it, then disabled it\n", .{});
+    // And a toggle on a disabled one changes nothing and sends nothing.
+    bridge.stateChanged(agree.node, agree.toggle(&t, &at));
+    std.debug.print("toggled the disabled one: nothing moved\n", .{});
 
     bridge.pump();
     std.debug.print("{d} signals emitted\n", .{bridge.events_emitted});

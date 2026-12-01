@@ -55,6 +55,9 @@ pub const Role = enum(u32) {
     list = 31,
     list_item = 32,
     panel = 39,
+    /// A choice that can be checked or unchecked, with an indicator of its
+    /// own. `State.checked` is the state; `checkable` says it has one.
+    check_box = 7,
     button = 43,
     separator = 50,
     /// A multi-line text view. A single-line field is `entry`.
@@ -66,8 +69,17 @@ pub const Role = enum(u32) {
     /// Text that is not a label for anything else.
     static = 116,
 
-    /// What `Accessible.GetRoleName` returns: AT-SPI's own lowercase spelling,
-    /// which is not derivable from the enum name -- `button` is "push button".
+    /// What `Accessible.GetRoleName` answers: AT-SPI's own lowercase spelling,
+    /// the enum name with its underscores turned into spaces.
+    ///
+    /// Read out of the libraries rather than from memory. `button` was
+    /// "push button" here until this was checked: on this machine both
+    /// `Atk.role_get_name(PUSH_BUTTON)` and `Atspi.role_get_name` answer
+    /// `"button"`, and the two tables are independent. Six other entries in
+    /// this switch match them exactly, so the one that did not was the one
+    /// that was wrong. The role *number* is unchanged (43) and is what a
+    /// client switches on; `GetRoleName` is answered by the application, so
+    /// matching what GTK answers is the whole of its job.
     pub fn atspiName(self: Role) [:0]const u8 {
         return switch (self) {
             .unknown => "unknown",
@@ -77,7 +89,8 @@ pub const Role = enum(u32) {
             .list => "list",
             .list_item => "list item",
             .panel => "panel",
-            .button => "push button",
+            .button => "button",
+            .check_box => "check box",
             .separator => "separator",
             .text => "text",
             .window => "window",
@@ -89,9 +102,16 @@ pub const Role = enum(u32) {
     }
 };
 
-/// A bit position in AT-SPI's state set. The numbers are the header's.
+/// A bit position in AT-SPI's state set.
+///
+/// The numbers are the header's enum ordinals, counted from
+/// `ATSPI_STATE_INVALID = 0`. Counting rather than trusting: the derivation
+/// reproduces every value that was already here -- `editable` 7, `enabled` 8,
+/// `focusable` 11, `single_line` 26, `read_only` 43 -- which is what makes
+/// `checked` 4 and `checkable` 41 believable from the same source.
 pub const State = enum(u6) {
     active = 1,
+    checked = 4,
     editable = 7,
     enabled = 8,
     focusable = 11,
@@ -102,6 +122,7 @@ pub const State = enum(u6) {
     showing = 25,
     single_line = 26,
     visible = 30,
+    checkable = 41,
     read_only = 43,
 
     /// The `detail` string an `object:state-changed` signal carries.
@@ -116,6 +137,7 @@ pub const State = enum(u6) {
     /// is a bug caught here rather than a wrong string on the wire.
     pub fn changeName(self: State) [:0]const u8 {
         return switch (self) {
+            .checked => "checked",
             .editable => "editable",
             .enabled => "enabled",
             .focusable => "focusable",
@@ -138,7 +160,7 @@ pub const StateChange = struct {
 /// The states this toolkit will announce a change to. Every one has a
 /// `changeName`; a state outside this list is reported inside a `StateSet`
 /// and never as a change, because nothing here can move it.
-pub const announced = [_]State{ .editable, .enabled, .focusable, .focused, .sensitive };
+pub const announced = [_]State{ .checked, .editable, .enabled, .focusable, .focused, .sensitive };
 
 /// The signals that take a listener from the state set `statesOf` described
 /// **before** a change to the one it describes **after** it.
@@ -226,6 +248,7 @@ pub fn roleOf(r: access.Role) Role {
         .static_text => .label,
         .text_field => .entry,
         .button => .button,
+        .check_box => .check_box,
     };
 }
 
@@ -241,7 +264,14 @@ pub fn statesOf(node: *const access.Node, focused: bool) StateSet {
     if (node.state.focusable) s = s.with(.focusable);
     if (node.state.editable) s = s.with(.editable);
     if (node.role == .text_field) s = s.with(.single_line);
-    if (node.role == .button) s = s.with(.focusable);
+    if (access.isPressable(node.role)) s = s.with(.focusable);
+    // `checked` is reported only for a role that has an indicator, so a
+    // stray bit on a label cannot reach the bus; `checkable` says the
+    // indicator exists at all, which is what a screen reader needs to say
+    // "check box, not checked" rather than nothing.
+    if (node.role == .check_box) {
+        s = s.with(.checkable).set(.checked, node.state.checked);
+    }
     return s.set(.focused, focused);
 }
 
@@ -547,7 +577,9 @@ test "roles carry AT-SPI's numbers and AT-SPI's names" {
     try testing.expectEqual(@as(u32, 23), @backingInt(Role.frame));
     try testing.expectEqual(@as(u32, 75), @backingInt(Role.application));
     // The name is not the enum name, and this is the one that catches it.
-    try testing.expectEqualStrings("push button", Role.button.atspiName());
+    try testing.expectEqualStrings("button", Role.button.atspiName());
+    try testing.expectEqualStrings("check box", Role.check_box.atspiName());
+    try testing.expectEqual(Role.check_box, roleOf(.check_box));
     try testing.expectEqualStrings("list item", Role.list_item.atspiName());
 }
 
