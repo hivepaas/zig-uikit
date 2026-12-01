@@ -95,20 +95,25 @@ pub const Library = struct {
     /// This is the answer `Quad.scaled` points at. A 13-point label on a 2x
     /// display is a 26-pixel font, hinted and rasterised at 26 pixels, not a
     /// 13-pixel bitmap stretched over twice the area -- which could not be
-    /// sampled one texel per pixel and would be blurry if it could. Layout
-    /// still sees a 13-point label, so a tree laid out for one display does not
-    /// change shape on another; only the bitmaps differ.
+    /// sampled one texel per pixel and would be blurry if it could.
     ///
-    /// Positions in the run are whole device pixels divided by `scale`, so they
-    /// are exact in binary for a scale of 2 but not, say, 1.5. The scene
-    /// builder therefore snaps to the device grid itself (`Scene.pixel_scale`)
-    /// rather than trusting the division to round-trip.
+    /// **Layout sees the 13-pixel font at every scale**, which is what makes a
+    /// tree laid out for one display the same shape on another. The run is
+    /// shaped, and the ascent, descent and line height are read, from a second
+    /// face of the same file at `size` pixels -- exactly what scale 1 uses --
+    /// and only the bitmaps come from the face at `size * scale`. It used to
+    /// be all one face at `round(size * scale)` pixels, and a face at 20
+    /// pixels is not a face at 19.5: the demo's list was 423 units long at 1
+    /// and 436 at 2, a line of text 2.6% wider at 1.5 than at 1, and the line
+    /// height (read in device pixels and used as units) twice what it should
+    /// have been at 2.
+    ///
+    /// Glyph positions in the run are whole device pixels divided by `scale`,
+    /// so they are exact in binary for a scale of 2 but not, say, 1.5. The
+    /// scene builder therefore snaps to the device grid itself
+    /// (`Scene.pixel_scale`) rather than trusting the division to round-trip.
     pub fn openScaled(self: *Library, gpa: Allocator, family: [:0]const u8, size: u16, scale: f32) Error!Font {
         std.debug.assert(scale > 0);
-        const px_f = @round(@as(f32, @floatFromInt(size)) * scale);
-        if (px_f < 1 or px_f > std.math.maxInt(u16)) return Error.BadSize;
-        const px: u16 = @intFromFloat(px_f);
-
         const pat = c.FcNameParse(family.ptr) orelse return Error.NoSuchFont;
         defer c.FcPatternDestroy(pat);
         _ = c.FcConfigSubstitute(null, pat, c.FcMatchPattern);
@@ -124,36 +129,7 @@ pub const Library = struct {
             return Error.NoSuchFont;
         }
 
-        var face: c.FT_Face = undefined;
-        if (c.FT_New_Face(self.ft, @ptrCast(file), 0, &face) != 0) return Error.BadFont;
-        errdefer _ = c.FT_Done_Face(face);
-
-        if (c.FT_Set_Pixel_Sizes(face, 0, px) != 0) return Error.BadSize;
-
-        // Created after the size is set: hb-ft reads the face's current size,
-        // and a font created before would report metrics for the wrong one.
-        const hb = c.hb_ft_font_create_referenced(face) orelse return Error.BadFont;
-
-        const path = std.mem.span(@as([*:0]const u8, @ptrCast(file)));
-        const owned_path = try gpa.dupe(u8, path);
-
-        // 26.6 fixed point. Descender is negative, pointing below the
-        // baseline, and is stored positive here because every caller wants a
-        // magnitude.
-        const m = face.*.size.*.metrics;
-        return .{
-            .gpa = gpa,
-            .ft = self.ft,
-            .face = face,
-            .hb = hb,
-            .buf = c.hb_buffer_create() orelse return Error.OutOfMemory,
-            .px = px,
-            .scale = scale,
-            .path = owned_path,
-            .ascent = f26dot6(m.ascender),
-            .descent = -f26dot6(m.descender),
-            .line_height = f26dot6(m.height),
-        };
+        return build(gpa, self.ft, @ptrCast(file), size, scale);
     }
 };
 
@@ -170,6 +146,63 @@ fn f26dot6(v: c_long) f32 {
     return @as(f32, @floatFromInt(v)) / 64.0;
 }
 
+/// A font from the file at `file`: rasterised at `size * scale` pixels, and
+/// shaped and measured at `size`, which is layout units. What `openScaled`
+/// and a fallback both open.
+fn build(gpa: Allocator, ft: c.FT_Library, file: [*:0]const u8, size: u16, scale: f32) Error!Font {
+    const px_f = @round(@as(f32, @floatFromInt(size)) * scale);
+    if (size < 1 or px_f < 1 or px_f > std.math.maxInt(u16)) return Error.BadSize;
+    const px: u16 = @intFromFloat(px_f);
+
+    var face: c.FT_Face = undefined;
+    if (c.FT_New_Face(ft, file, 0, &face) != 0) return Error.BadFont;
+    errdefer _ = c.FT_Done_Face(face);
+    if (c.FT_Set_Pixel_Sizes(face, 0, px) != 0) return Error.BadSize;
+
+    // The same file again at the layout size, unless that is the size the
+    // bitmaps are already at. One `FT_Face` has one active size, and hb-ft
+    // reads it at every call, so two sizes are two faces.
+    var layout: ?c.FT_Face = null;
+    errdefer if (layout) |l| {
+        _ = c.FT_Done_Face(l);
+    };
+    if (px != size) {
+        var lf: c.FT_Face = undefined;
+        if (c.FT_New_Face(ft, file, 0, &lf) != 0) return Error.BadFont;
+        layout = lf;
+        if (c.FT_Set_Pixel_Sizes(lf, 0, size) != 0) return Error.BadSize;
+    }
+    const lf = layout orelse face;
+
+    // Created after the size is set: hb-ft reads the face's current size,
+    // and a font created before would report metrics for the wrong one.
+    const hb = c.hb_ft_font_create_referenced(lf) orelse return Error.BadFont;
+    errdefer c.hb_font_destroy(hb);
+    const buf = c.hb_buffer_create() orelse return Error.OutOfMemory;
+    errdefer c.hb_buffer_destroy(buf);
+    const owned_path = try gpa.dupe(u8, std.mem.span(file));
+
+    // 26.6 fixed point, at `size` pixels, so layout units. Descender is
+    // negative, pointing below the baseline, and is stored positive here
+    // because every caller wants a magnitude.
+    const m = lf.*.size.*.metrics;
+    return .{
+        .gpa = gpa,
+        .ft = ft,
+        .face = face,
+        .layout_face = layout,
+        .hb = hb,
+        .buf = buf,
+        .px = px,
+        .size = size,
+        .scale = scale,
+        .path = owned_path,
+        .ascent = f26dot6(m.ascender),
+        .descent = -f26dot6(m.descender),
+        .line_height = f26dot6(m.height),
+    };
+}
+
 /// One font at one pixel size, with its rasterised glyphs cached.
 ///
 /// Size is part of the identity rather than an argument, because the glyph
@@ -182,19 +215,27 @@ pub const Font = struct {
     /// reference to the `Library` struct -- which is returned by value and
     /// therefore moves, where this pointer does not.
     ft: c.FT_Library,
+    /// The face the bitmaps come from, at `px`.
     face: c.FT_Face,
+    /// The face at `size` that the run is shaped with and the metrics are read
+    /// from, or null where that is `face`: at scale 1, or a scale that rounds
+    /// to the same size.
+    layout_face: ?c.FT_Face = null,
+    /// HarfBuzz over the layout face.
     hb: *c.hb_font_t,
     /// Reused across calls. A HarfBuzz buffer holds the scratch arrays shaping
     /// needs, and recreating it per string would allocate on every keystroke.
     buf: *c.hb_buffer_t,
     /// The size the face is rasterised at, in device pixels.
     px: u16,
+    /// The size it is laid out at, in layout units.
+    size: u16,
     /// Device pixels per layout unit; 1 unless opened with `openScaled`.
     scale: f32 = 1,
     path: []u8,
 
-    /// These three are in device pixels, like everything FreeType and HarfBuzz
-    /// report. `height()` and the runs `shape` returns are in layout units.
+    /// These three are in layout units, as FreeType reports them for the face
+    /// at `size`: the same numbers at every scale.
     ascent: f32,
     descent: f32,
     /// The font's own preferred line spacing. Not used by a single-line run,
@@ -249,13 +290,14 @@ pub const Font = struct {
         self.gpa.free(self.path);
         c.hb_buffer_destroy(self.buf);
         c.hb_font_destroy(self.hb);
+        if (self.layout_face) |l| _ = c.FT_Done_Face(l);
         _ = c.FT_Done_Face(self.face);
         self.* = undefined;
     }
 
     /// Ascent plus descent, in layout units.
     pub fn height(self: *const Font) f32 {
-        return (self.ascent + self.descent) / self.scale;
+        return self.ascent + self.descent;
     }
 
     /// Shapes one line of UTF-8 and rasterises whatever is not already cached.
@@ -335,28 +377,13 @@ pub const Font = struct {
             for (self.scratch.items) |*g| g.dy += d;
         }
 
-        // Everything above is device pixels. The run leaves in layout units,
-        // texel coordinates aside: those address the atlas, which is pixels by
-        // definition, and the scene builder relies on `w * scale` recovering
-        // the texel extent.
-        if (self.scale != 1) {
-            const inv = 1 / self.scale;
-            for (self.scratch.items) |*g| {
-                g.dx *= inv;
-                g.dy *= inv;
-                g.w *= inv;
-                g.h *= inv;
-                g.pen_x *= inv;
-            }
-        }
-
         return .{
             .glyphs = self.scratch.items,
             .spans = self.spans.items,
             .base_level = base_level,
-            .width = pen_x / self.scale,
-            .ascent = max_ascent / self.scale,
-            .descent = max_descent / self.scale,
+            .width = pen_x,
+            .ascent = max_ascent,
+            .descent = max_descent,
         };
     }
 
@@ -492,8 +519,17 @@ pub const Font = struct {
             // else is what makes text blurry. The pen itself is NOT rounded:
             // accumulating rounded advances drifts, and over a long line the
             // drift is visible as uneven spacing.
-            const gx = @round(pen_x.* + f26dot6(pos.x_offset));
-            const gy = @round(pen_y - f26dot6(pos.y_offset));
+            //
+            // The pen is in layout units, from the face at `size`; the bitmap
+            // is in device pixels, from the face at `px`. So the glyph is
+            // placed on the device grid -- the pen times the scale, rounded,
+            // plus FreeType's whole-pixel bearing -- and the result is divided
+            // back into units, as are the quad's extents: the scene builder
+            // relies on `w * scale` recovering the texel extent.
+            const sc = self.scale;
+            const gx = @round((pen_x.* + f26dot6(pos.x_offset)) * sc);
+            const gy = @round((pen_y - f26dot6(pos.y_offset)) * sc);
+            const base = @round(baseline * sc);
 
             // Every shaped glyph goes in the run, including the ones with no
             // ink. A space advances the pen and draws nothing, and dropping it
@@ -501,10 +537,10 @@ pub const Font = struct {
             // has to be able to sit. The scene builder skips the ones with no
             // ink, so this costs entries in the run and no quads in the scene.
             try out_owner.scratch.append(out_owner.gpa, .{
-                .dx = gx + @as(f32, @floatFromInt(entry.left)),
-                .dy = baseline + gy - @as(f32, @floatFromInt(entry.top)),
-                .w = @floatFromInt(entry.slot.width()),
-                .h = @floatFromInt(entry.slot.height()),
+                .dx = (gx + @as(f32, @floatFromInt(entry.left))) / sc,
+                .dy = (base + gy - @as(f32, @floatFromInt(entry.top))) / sc,
+                .w = @as(f32, @floatFromInt(entry.slot.width())) / sc,
+                .h = @as(f32, @floatFromInt(entry.slot.height())) / sc,
                 .u0 = entry.slot.u0,
                 .v0 = entry.slot.v0,
                 .u1 = entry.slot.u1,
@@ -541,7 +577,9 @@ pub const Font = struct {
         const pat = c.FcPatternCreate() orelse return null;
         defer c.FcPatternDestroy(pat);
         if (c.FcPatternAddCharSet(pat, "charset", cs) == 0) return null;
-        _ = c.FcPatternAddDouble(pat, "pixelsize", @floatFromInt(self.px));
+        // The layout size, so that which font fills in does not depend on
+        // the display either.
+        _ = c.FcPatternAddDouble(pat, "pixelsize", @floatFromInt(self.size));
         _ = c.FcConfigSubstitute(null, pat, c.FcMatchPattern);
         c.FcDefaultSubstitute(pat);
 
@@ -553,48 +591,18 @@ pub const Font = struct {
         var file: [*c]c.FcChar8 = undefined;
         if (c.FcPatternGetString(matched, "file", 0, &file) != c.FcResultMatch) return null;
 
-        var face: c.FT_Face = undefined;
-        if (c.FT_New_Face(self.ft, @ptrCast(file), 0, &face) != 0) return null;
-        var ok = false;
-        defer if (!ok) {
-            _ = c.FT_Done_Face(face);
-        };
-        if (c.FT_Get_Char_Index(face, cp) == 0) return null;
-        if (c.FT_Set_Pixel_Sizes(face, 0, self.px) != 0) return null;
-        const hb = c.hb_ft_font_create_referenced(face) orelse return null;
-        const buf = c.hb_buffer_create() orelse {
-            c.hb_font_destroy(hb);
+        // At this font's size and scale: a fallback converts its own glyphs
+        // to layout units, as this one does, so a mixed line is one run in
+        // one coordinate space.
+        var fb = build(self.gpa, self.ft, @ptrCast(file), self.size, self.scale) catch return null;
+        if (c.FT_Get_Char_Index(fb.face, cp) == 0) {
+            fb.deinit();
+            return null;
+        }
+        self.fallbacks.append(self.gpa, fb) catch {
+            fb.deinit();
             return null;
         };
-        const path = std.mem.span(@as([*:0]const u8, @ptrCast(file)));
-        const owned = self.gpa.dupe(u8, path) catch {
-            c.hb_buffer_destroy(buf);
-            c.hb_font_destroy(hb);
-            return null;
-        };
-
-        const m = face.*.size.*.metrics;
-        self.fallbacks.append(self.gpa, .{
-            .gpa = self.gpa,
-            .ft = self.ft,
-            .face = face,
-            .hb = hb,
-            .buf = buf,
-            .px = self.px,
-            // One: the outer font converts the whole run to layout units once,
-            // and doing it twice would halve these glyphs again.
-            .scale = 1,
-            .path = owned,
-            .ascent = f26dot6(m.ascender),
-            .descent = -f26dot6(m.descender),
-            .line_height = f26dot6(m.height),
-        }) catch {
-            self.gpa.free(owned);
-            c.hb_buffer_destroy(buf);
-            c.hb_font_destroy(hb);
-            return null;
-        };
-        ok = true;
         return &self.fallbacks.items[self.fallbacks.items.len - 1];
     }
 
@@ -798,42 +806,57 @@ test "shaping produces glyphs, an advance, and an atlas that fills up" {
     try testing.expect(atlas.used > 0);
 }
 
-test "a font opened for a 2x display is the device-size font, measured in layout units" {
+test "a font opened for a 2x display draws the 26-pixel bitmaps where the 13-pixel font lays them out" {
     var lib = try Library.init();
     defer lib.deinit();
     var device = try lib.open(testing.allocator, "sans", 26);
     defer device.deinit();
+    var nominal = try lib.open(testing.allocator, "sans", 13);
+    defer nominal.deinit();
     var scaled = try lib.openScaled(testing.allocator, "sans", 13, 2);
     defer scaled.deinit();
     try testing.expectEqual(@as(u16, 26), scaled.px);
-    try testing.expectEqual(device.height() / 2, scaled.height());
+    try testing.expectEqual(@as(u16, 13), scaled.size);
+    // Measured as the 13-pixel font is, not as the 26-pixel one halved:
+    // FreeType rounds each size's metrics to its own whole pixels.
+    try testing.expectEqual(nominal.height(), scaled.height());
+    try testing.expectEqual(nominal.line_height, scaled.line_height);
 
     var a1 = try Atlas.init(testing.allocator, 512, 512);
     defer a1.deinit();
     var a2 = try Atlas.init(testing.allocator, 512, 512);
     defer a2.deinit();
+    var a3 = try Atlas.init(testing.allocator, 512, 512);
+    defer a3.deinit();
 
     const s = "tiếng Việt";
-    // Two fonts, two scratch buffers, so both runs stay valid together.
-    const want = try device.shape(&a1, s);
+    // Three fonts, three scratch buffers, so the runs stay valid together.
+    const big = try device.shape(&a1, s);
     const got = try scaled.shape(&a2, s);
-    try testing.expectEqual(want.glyphs.len, got.glyphs.len);
-    try testing.expectEqual(want.width / 2, got.width);
-    try testing.expectEqual(want.ascent / 2, got.ascent);
-    try testing.expectEqual(want.descent / 2, got.descent);
-    for (want.glyphs, got.glyphs) |w, g| {
+    const lay = try nominal.shape(&a3, s);
+    try testing.expectEqual(big.glyphs.len, got.glyphs.len);
+    try testing.expectEqual(lay.width, got.width);
+    try testing.expectEqual(lay.ascent, got.ascent);
+    try testing.expectEqual(lay.descent, got.descent);
+    for (big.glyphs, got.glyphs, lay.glyphs) |w, g, l| {
         // The same bitmap, hinted at 26 pixels, in the same atlas place...
         try testing.expectEqual(w.u0, g.u0);
         try testing.expectEqual(w.v0, g.v0);
         try testing.expectEqual(w.u1, g.u1);
         try testing.expectEqual(w.v1, g.v1);
         try testing.expectEqual(w.cluster, g.cluster);
-        // ...at half the distance, so that layout sees a 13-point label.
-        try testing.expectEqual(w.dx / 2, g.dx);
-        try testing.expectEqual(w.dy / 2, g.dy);
         try testing.expectEqual(w.w / 2, g.w);
         try testing.expectEqual(w.h / 2, g.h);
-        try testing.expectEqual(w.pen_x / 2, g.pen_x);
+        // ...on the device grid, where the 13-pixel pen puts it, which is
+        // within a device pixel of where the 26-pixel pen did: hb-ft's
+        // advances are unhinted, so the two pens differ only by 26.6
+        // rounding.
+        try testing.expectEqual(l.pen_x, g.pen_x);
+        try testing.expectEqual(@round(g.dx * 2), g.dx * 2);
+        try testing.expect(@abs(w.dx - g.dx * 2) <= 1);
+        // And on the 13-pixel font's baseline, doubled, which need not be
+        // the 26-pixel font's: each size rounds its ascent on its own.
+        try testing.expectEqual(w.dy + (@round(scaled.ascent * 2) - device.ascent), g.dy * 2);
     }
     try testing.expectEqualSlices(u8, a1.pixels, a2.pixels);
 }
@@ -1287,8 +1310,53 @@ test "a fallback keeps the baseline and the byte offsets" {
     try testing.expectEqual(run.glyphs[2].pen_x, run.caretX(4));
 
     // The box grew to hold the taller face rather than clipping it.
-    try testing.expect(run.ascent >= font.ascent / font.scale);
+    try testing.expect(run.ascent >= font.ascent);
     try testing.expect(run.height() >= font.height());
+}
+
+test "a run is the same in layout units at every scale, and only its bitmaps differ" {
+    var lib = try Library.init();
+    defer lib.deinit();
+    var atlas = try Atlas.init(testing.allocator, 1024, 1024);
+    defer atlas.deinit();
+    const s = "Pack my box with five dozen liquor jugs, tiếng Việt 0123";
+
+    var one = lib.openScaled(testing.allocator, "sans", 13, 1) catch |err| switch (err) {
+        Error.NoSuchFont => return error.SkipZigTest,
+        else => return err,
+    };
+    defer one.deinit();
+    const want = try one.shape(&atlas, s);
+    const pens = try testing.allocator.alloc(f32, want.glyphs.len);
+    defer testing.allocator.free(pens);
+    for (want.glyphs, pens) |g, *p| p.* = g.pen_x;
+    const width = want.width;
+    const ascent = want.ascent;
+    const descent = want.descent;
+
+    // 1.5 is where the face at `round(13 * 1.5)` = 20 pixels made a line 2.6%
+    // wider than at 1, and 2 is where the line height came out doubled.
+    for ([_]f32{ 1.25, 1.5, 1.75, 2 }) |sc| {
+        var f = try lib.openScaled(testing.allocator, "sans", 13, sc);
+        defer f.deinit();
+        try testing.expectEqual(one.ascent, f.ascent);
+        try testing.expectEqual(one.descent, f.descent);
+        try testing.expectEqual(one.line_height, f.line_height);
+        var fs: FontShaper = .{ .font = &f, .atlas = &atlas };
+        try testing.expectEqual(one.line_height, fs.shaper().line_height);
+
+        const run = try f.shape(&atlas, s);
+        try testing.expectEqual(width, run.width);
+        try testing.expectEqual(ascent, run.ascent);
+        try testing.expectEqual(descent, run.descent);
+        try testing.expectEqual(pens.len, run.glyphs.len);
+        for (run.glyphs, pens) |g, p| {
+            try testing.expectEqual(p, g.pen_x);
+            // The bitmap is the scaled face's, a whole number of texels.
+            try testing.expectEqual(@round(g.w * sc), g.w * sc);
+            try testing.expectEqual(@as(f32, @floatFromInt(g.u1 - g.u0)), @round(g.w * sc));
+        }
+    }
 }
 
 test "a character no font has is counted, not hidden" {

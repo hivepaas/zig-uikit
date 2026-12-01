@@ -87,7 +87,6 @@ pub var list_bar: ?ui.ScrollBar = null;
 pub var sort_items: [3]ui.radio.Radio = .{ .{}, .{}, .{} };
 pub var sort_by: ?ui.RadioGroup = null;
 
-
 /// The accessibility tree `buildUi` registers its nodes in, when the caller
 /// wants one: a screen reader's view of the same interface. Null for the
 /// software and GPU demos, which have no screen reader to talk to.
@@ -1229,7 +1228,6 @@ pub fn main() !void {
     });
     if (!reversed) return error.FocusOrderDiverged;
 
-
     try writeCheckBoxStates(gpa, io, &fonts);
 
     std.debug.print(
@@ -1285,10 +1283,76 @@ pub fn main() !void {
     std.debug.print("the scroll bar, over the list this interface has:\n", .{});
     wrong += walkScroll(&t, &sc);
 
+    std.debug.print("the same interface built for displays of other scales:\n", .{});
+    wrong += try sameLayoutAtEveryScale(gpa);
+
     if (wrong > 0) {
         std.debug.print("{d} steps diverged\n", .{wrong});
         return error.FocusOrderDiverged;
     }
+}
+
+/// The interface built from scratch at 1, 1.25, 1.5, 1.75 and 2, laid out at
+/// the same size in layout units, and every element's bounds compared with
+/// scale 1's.
+///
+/// A display's scale changes the bitmaps and nothing else: a window moved to
+/// another display keeps its shape, line breaks and all. It did not, before
+/// the fonts were shaped at the layout size -- the list was 13 units longer
+/// at 2 than at 1, and wrapped text was double-spaced at 2 because a line
+/// height in device pixels was used as units -- and nothing here could say
+/// so, because everything here ran at 1.
+///
+/// Last, because each build reattaches the editable field to a tree this
+/// frees on return; the document, which is all it keeps, is the same for
+/// every build.
+fn sameLayoutAtEveryScale(gpa: std.mem.Allocator) !u32 {
+    var want: std.ArrayList(ui.Rect) = .empty;
+    defer want.deinit(gpa);
+    var got: std.ArrayList(ui.Rect) = .empty;
+    defer got.deinit(gpa);
+    try layoutAt(gpa, 1, &want);
+    var wrong: u32 = 0;
+    for ([_]f32{ 1.25, 1.5, 1.75, 2 }) |scale| {
+        got.clearRetainingCapacity();
+        try layoutAt(gpa, scale, &got);
+        var differ: usize = 0;
+        var first: ?usize = null;
+        if (got.items.len == want.items.len) {
+            for (want.items, got.items, 0..) |a, b, i| {
+                if (a.x != b.x or a.y != b.y or a.w != b.w or a.h != b.h) {
+                    differ += 1;
+                    if (first == null) first = i;
+                }
+            }
+        }
+        const ok = got.items.len == want.items.len and differ == 0;
+        if (!ok) wrong += 1;
+        std.debug.print("  at {d}: {d} elements, {d} placed differently from scale 1 -- {s}\n", .{
+            scale, got.items.len, differ, if (ok) "ok" else "WRONG",
+        });
+        if (first) |i| std.debug.print("    the first is element {d}: {any} at 1, {any} here\n", .{ i, want.items[i], got.items[i] });
+    }
+    return wrong;
+}
+
+fn layoutAt(gpa: std.mem.Allocator, scale: f32, out: *std.ArrayList(ui.Rect)) !void {
+    var fonts = try Fonts.initScaled(gpa, scale);
+    defer fonts.deinit();
+    var t = try Tree.init(gpa);
+    defer t.deinit();
+    var at = try ui.access.Tree.init(gpa, "zig-uikit demo");
+    defer at.deinit();
+    const was = access_tree;
+    access_tree = &at;
+    defer access_tree = was;
+    try buildUi(&t, &fonts);
+    t.layout(.{ .w = width, .h = height });
+    try refreshEditable(&t);
+    try refreshBars(&t);
+    _ = t.flush();
+    var i: Index = 0;
+    while (i < t.count()) : (i += 1) try out.append(gpa, t.bounds(i));
 }
 
 /// The keyboard half of what the window demos' `--focus` scripts assert,

@@ -15,7 +15,7 @@ A declarative GPU UI toolkit for Zig.
 zig build test                           # 307 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
-zig build test-text                      # 28 tests, needs a font installed
+zig build test-text                      # 29 tests, needs a font installed
 zig build test-input                     # 22 tests, needs xkbcommon and a layout
 zig build check-macos                    # type-checks the macOS sources, from Linux
 zig build test-gpu                       # Vulkan: 11 tests; Metal: 11 tests
@@ -265,7 +265,7 @@ discovered later.
 
 ## Text
 
-`zig build test-text` — 28 tests, and they need a font installed, which is why
+`zig build test-text` — 29 tests, and they need a font installed, which is why
 they are not in `zig build test`.
 
 **HarfBuzz is in the first slice of text, not a later one.** The tempting
@@ -668,9 +668,8 @@ not a 13-pixel one drawn twice as large.
 come back in **layout units**: every offset, size and advance is divided by
 the scale, while the texel coordinates stay in the atlas's own pixels. Layout
 therefore sees the same 13-point label on any display, and only the bitmaps
-differ. The test for it opens `sans` at 26 pixels beside `sans` at 13 points
-on a 2× display and finds the same glyphs, the same atlas bytes, and every
-measurement halved.
+differ. That was the intent. It was not quite what happened: see "The same
+layout at every scale" below.
 
 The other half is the grid. The scene builder snaps a glyph to whole pixels
 so that pixel and texel line up, and on a 2× display a whole pixel is half a
@@ -692,6 +691,71 @@ presented frame vs software reference, 1800x1120 pixels at scale 2, 569 glyphs:
 Snapping to the device grid instead of the layout grid costs nothing that can
 be measured: a full rebuild of the bench's 7 344-glyph scene is 38.5 µs before
 and after.
+
+### The same layout at every scale
+
+"Layout sees the same 13-point label on any display" was true only at
+whole-number scales, and not exactly even there. Opening the font at
+`size * scale` pixels and dividing by the scale is not the same as opening it
+at `size`:
+
+- At 1.5 the face was `round(19.5)` = 20 pixels, so a line of text came out
+  2.6% wider than at 1.
+- FreeType rounds a size's ascent, descent and line height to its own whole
+  pixels. At 2, the ascent came out 13.5 units instead of 14.
+- `line_height` was kept in device pixels and handed to the line breaker as
+  units, so wrapped text was **double-spaced at 2**. Retina captures showed
+  it: the popover's paragraphs had a blank line between lines, the field's two
+  lines sat a line apart, and the taller popover pushed "Tôi đồng ý" out of
+  sight.
+
+Measured on one 13-pixel `sans` and one line of text:
+
+| scale | face | width | ascent | descent | line height used |
+|---|---|---|---|---|---|
+| 1 | 13 px | 351.77 | 14 | 3 | 16 |
+| 1.25 | 16 px | 346.35 | 13.6 | 3.2 | 19 |
+| 1.5 | 20 px | 360.83 | 14 | 3.33 | 24 |
+| 1.75 | 23 px | 355.63 | 13.71 | 2.86 | 28 |
+| 2 | 26 px | 351.73 | 13.5 | 3 | 32 |
+
+A font now has two faces of the same file whenever the scale changes the
+size:
+
+- One at `size` pixels, exactly what scale 1 uses. HarfBuzz shapes with it,
+  and the ascent, descent and line height are read from it. All of these are
+  layout units.
+- One at `round(size * scale)` pixels, which only rasterises.
+
+Each glyph is placed on the device grid at the layout pen times the scale,
+rounded, plus FreeType's whole-pixel bearing. The result is divided back into
+units, so the scene builder's snapping finds it already on the grid. A
+fallback font is opened the same way, at the same size and scale.
+Fontconfig is asked for it at the layout size, so which font fills in no
+longer depends on the display either.
+
+At 2 the bitmaps are the 26-pixel font's, byte for byte, as before. They are
+placed where the 13-pixel font lays them out, which is within a device pixel
+of where the 26-pixel pen put them: hb-ft's advances are unhinted, so the two
+pens differ only in 26.6 rounding. The baseline is the 13-pixel font's ascent
+doubled (28 px), where the 26-pixel font rounds its own ascent to 27.
+
+Checked three ways:
+
+- `zig build test-text` shapes a line at 1.25, 1.5, 1.75 and 2. It requires
+  the width, ascent, descent, line height and every glyph's pen to be equal
+  to scale 1's, and every quad to be a whole number of texels.
+- `zig build demo` builds the whole interface from scratch at each scale and
+  compares every element's bounds with scale 1's: 205 elements, none placed
+  differently, on the Mac and on Linux. Against the old `text.zig` the same
+  check finds 176 to 178 of the 205 out of place at each scale.
+- `--scroll --virtual` under sway finds the end of the list at 423 units at
+  all five scales, where it was 423, 423.4, 429, 433 and 436.
+
+Scale 1 does not change at all. On both machines, every image `zig build
+demo` and `zig build gpu-demo` write is byte-identical before and after. The
+Retina capture (`docs/demo-window-macos.png`) now has the same layout as
+`docs/demo.png`, and still differs from the reference by 1.
 
 ### Font fallback, and what a missing glyph looked like before it
 
@@ -3018,13 +3082,11 @@ tree in the same way when it moves to another display, and now keeps the
 offset in the same way. That change compiles, but has not been run: the Mac
 here has only one display.
 
-The list's end is not the same at every scale: 423 units at 1, 429 at 1.5,
-436 at 2, in the same 900x560 window. A font is opened at `round(13 x
-scale)` pixels and FreeType rounds its metrics to whole pixels. A line's
-height in units therefore differs a little from scale to scale, and the
-difference adds up over the rows. The script works out the end from the tree,
-so this does not affect it, but the layout in units depends slightly on the
-scale.
+When this script was written, the list's end was not the same at every
+scale: 423 units at 1, 429 at 1.5 and 436 at 2, in the same 900x560 window.
+The script works out the end from the tree, so it passed anyway. The fonts
+were the cause, and the end is now 423 at every scale (see "The same layout
+at every scale").
 
 ## A check that was not checking
 
@@ -3850,9 +3912,11 @@ clients.
   under both compositors here, so the pointer never leaves it.
 - Kinetic scrolling. `axis_stop` is counted and nothing starts from it. The
   wheel through VNC (buttons 4 and 5) is not scripted either.
-- Layout in units that is the same at every scale. Font metrics are rounded
-  to whole pixels at the scaled size, so the demo's list is 13 units longer
-  at 2 than at 1 (see "The wheel through sway").
+- Glyph images at fractional scales are the next whole pixel size's. At 1.5
+  the bitmaps come from a 20-pixel face, placed at the spacing of a
+  19.5-pixel one, so each glyph is 2.6% larger than its advance. FreeType
+  rounds the size for TrueType fonts that ask for whole sizes, which may
+  include the fonts here; that has not been checked.
 - A first frame at the fractional scale. sway sends the scale only once the
   surface is on an output, so the first frame is drawn at the integer guess
   and the tree is rebuilt once.
