@@ -231,6 +231,20 @@ const Focus = struct {
     /// places the caret.
     fn pointer(ctx: ?*anyopaque, _: *mac.Window, ev: mac.Window.PointerEvent) void {
         const self: *Focus = @ptrCast(@alignCast(ctx.?));
+        // The scroll bar first. If it took the event, nothing here does.
+        //
+        // The hook returns nothing, so the text target still sees the press
+        // afterwards -- and that turns out to be harmless rather than a
+        // reason to change the platform API: `mouseDown` asks the field
+        // where the point is *unclamped* and returns early when it is
+        // outside, so a press on the bar sets no gesture, and
+        // `mouseDragged` does nothing without one. The field declines it on
+        // its own.
+        if (demo.pointerToBar(self.t, self.scene, switch (ev.kind) {
+            .down => .down,
+            .dragged => .dragged,
+            .up => .up,
+        }, ev.p) catch false) return;
         // What was painted at the point, popover included -- not the tree's
         // descent, which cannot see a layer (`Scene.hitTest`).
         const el = self.scene.hitTest(ev.p) orelse self.t.root();

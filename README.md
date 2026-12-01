@@ -2130,10 +2130,9 @@ reads `offsetAt(0)` and throws the content to the top.
 
 ### The check that did not check, and what fixed it
 
-`zig build demo` walks the bar over the list this interface actually has:
-twelve steps, including that at the bottom of the list the thumb's far edge is
-the track's far edge, in the metrics *and* in the element bounds layout
-produced.
+`zig build demo` walks the bar over the list this interface actually has,
+including that at the bottom of the list the thumb's far edge is the track's
+far edge, in the metrics *and* in the element bounds layout produced.
 
 Then I wrote the naive formula into `metricsOf` to see the walk fail, and
 **every line still said ok**. The reason is worth keeping: twenty rows give a
@@ -2159,15 +2158,61 @@ role and nothing behind it would be worse than none — announced, and then
 silent when asked anything. What a screen reader needs here it already gets
 from the scrolled box's extents. The value interface is its own piece of work.
 
-### What this commit does not do
+### Pointer capture, which turned out to be a shape this code already had
 
-Route a drag through either window demo's pointer loop. The walk calls
-`press`, `drag` and `release` directly, which checks the arithmetic and the
-grab but not the thing an event loop has to get right: **once the thumb is
-taken hold of, moves and the release belong to it even when the pointer has
-left the bar.** That is pointer capture, it is a design question rather than a
-wiring job, and it gets its own commit. Both window demos do call
-`demo.refreshBars` every frame, so their thumb follows the wheel.
+Once the thumb is taken hold of, every move and the release belong to the bar
+even when the pointer has wandered off it, out of the list and over the text
+field. The obvious design is a capture target the event loop owns and routes
+to. This codebase already answers it differently and better: **the widget
+keeps the gesture and the loop offers it everything.** `TextField.drag`
+returns an empty result when it holds no gesture; `ScrollBar.drag` returns
+zero when it holds no grab. Two widgets can be mid-gesture without the loop
+arbitrating, and neither has to be told it lost.
+
+So a `.dragged` is routed by asking the bar whether it is holding something,
+and only a `.down` is routed by asking the scene what is underneath. Routing
+drags by the hit test is the bug this prevents, and it is the one-line change
+that makes three steps of the walk say `WRONG`.
+
+The routing itself is in `demo.zig`, not in the two window demos, so that both
+of them and the walk drive the *same function*. That is the gap named in
+[the focus chapter](#the-pointer-half-and-both-platforms-rules-also-with-no-window)
+— that a walk checks the behaviour a script claims but not the script's own
+driving code — closed for this piece at least:
+
+```
+  a press on the thumb is taken by the bar               -- ok
+  and the bar is now holding it                          -- ok
+  the point dragged to is not on the bar at all          -- ok
+  but the drag still belongs to the bar                  -- ok
+  the list scrolled while the pointer was off the bar    -- ok
+  and the field under the pointer selected nothing       -- ok
+  the release off the bar is the bar's too               -- ok
+  which lets go                                          -- ok
+  and the next move is no longer the bar's               -- ok
+  a press on the groove is the bar's as well             -- ok
+  it grabs nothing                                       -- ok
+  and pages down by one viewport, clamped to the end     -- ok
+  a press nowhere near it is not the bar's               -- ok
+```
+
+The fifth and sixth lines are the pair worth having: the pointer is over the
+text field, the list scrolls anyway, and the field selects nothing. Getting
+the first of those needed the list scrolled to the end first — the only thing
+far from the bar and still in the window is the field, which is *above* the
+list, so the drag goes up and a list already at the top has nowhere to go.
+That cost one `WRONG` line before it was noticed, which is the walk earning
+its place.
+
+### And on a Mac, no platform change was needed
+
+The macOS pointer hook returns nothing, so the text target still sees a press
+after the application has. That looked like a reason to give the hook a
+"consumed" return — an API change written blind for a platform this machine
+cannot run. Reading what already happens says otherwise: `mouseDown` asks the
+field where the point is **unclamped** and returns early when it is outside,
+so a press on the bar sets no gesture, and `mouseDragged` does nothing without
+one. The field declines it by itself. The hook stays as it is.
 
 ## The Vulkan backend
 

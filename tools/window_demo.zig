@@ -1069,6 +1069,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // same eight milliseconds happen click first. A person cannot do both
         // that fast; the script gives each its own step.
         while (win.buttons.pop()) |ev| {
+            // The scroll bar first, and if it took the event nothing else
+            // sees it. A drag belongs to the bar once the thumb is held,
+            // wherever the pointer has got to, which is why this is asked
+            // before the hit test below and not decided by it.
+            if (try demo.pointerToBar(&t, &scene, switch (ev.kind) {
+                .down => .down,
+                .dragged => .dragged,
+                .up => .up,
+            }, ev.p)) continue;
             const el = scene.hitTest(ev.p) orelse t.root();
             const node = ui.focus.nodeAt(&ax, &t, el);
             switch (ev.kind) {

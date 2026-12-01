@@ -241,7 +241,71 @@ pub fn hoverControl(t: *Tree, el: Index) bool {
         _ = c.refresh(t);
         on = on or in;
     }
+    if (list_bar) |*b| {
+        // The *thumb*, not the bar: pointing at the groove is not pointing
+        // at the thing you can drag, and lighting the thumb for it would
+        // say it was. A drag keeps it lit wherever the pointer has got to,
+        // which is the widget's own rule and not this one's.
+        b.setHovered(b.onThumb(t, el));
+        _ = b.refresh(t) catch {};
+        // The whole bar, though: the groove is painted by the widget too,
+        // so the generic tint must keep off all of it.
+        on = on or b.contains(t, el);
+    }
     return on;
+}
+
+/// What a pointer event is: the three the window demos pop off their queues.
+pub const PointerKind = enum { down, dragged, up };
+
+/// Offers a pointer event to the scroll bar, and says whether it took it.
+///
+/// **This is the capture.** Once the thumb is held, every move and the
+/// release belong to the bar even when the pointer has wandered off it, out
+/// of the list, and over the text field. A `.dragged` is routed by asking
+/// the bar whether it is holding something -- not by asking the scene what
+/// is under the pointer, which is the version that drops the drag the moment
+/// the pointer leaves the thumb.
+///
+/// It is the shape `TextField` already uses: the widget keeps the gesture and
+/// the loop offers it everything, rather than the loop keeping a capture
+/// target and routing to it. Two widgets can then be mid-gesture without the
+/// loop arbitrating, and neither of them has to be told it lost.
+///
+/// A `true` means the caller does nothing else with the event: no focus
+/// change, no press arming, no selection. It lives here rather than in the
+/// window demos so that both of them and the walk in `main` drive the same
+/// code, which is the thing the `--focus` scripts cannot say of themselves.
+pub fn pointerToBar(t: *Tree, sc: *const ui.Scene, kind: PointerKind, p: ui.Point) !bool {
+    const bar = if (list_bar) |*b| b else return false;
+    switch (kind) {
+        .down => {
+            // A press *is* routed by the scene, because a press is how a
+            // gesture starts and there is nothing yet to belong to.
+            const el = sc.hitTest(p) orelse return false;
+            if (!bar.contains(t, el)) return false;
+            if (bar.press(t, p)) return true;
+            // On the groove: a page towards the pointer. Which of a page and
+            // a jump to the point a platform does by default is a real
+            // disagreement and one this repository has not measured, so the
+            // widget offers both and this picks the conservative one.
+            const page = bar.pageFrom(t, p);
+            if (page != 0) _ = try t.scrollBy(list_panel, 0, page);
+            // Taken either way: a press on the groove is not a press on
+            // whatever the bar happens to be drawn over.
+            return true;
+        },
+        .dragged => {
+            if (!bar.dragging()) return false;
+            _ = try bar.drag(t, p);
+            return true;
+        },
+        .up => {
+            if (!bar.dragging()) return false;
+            bar.release();
+            return true;
+        },
+    }
 }
 
 /// The accessibility states the nodes a press changed had **before** it, for
@@ -1419,6 +1483,57 @@ fn walkScroll(t: *Tree, sc: *const ui.Scene) u32 {
     bar.release();
     const after = bar.drag(t, .{ .x = grab_at.x, .y = grab_at.y }) catch return wrong + 1;
     check.is(after == 0 and t.style(list_panel).scroll_y < 0.01, "and a pointer that keeps moving after release scrolls nothing", &wrong);
+
+    // --- the same drag, routed the way a window routes it ---
+    //
+    // Everything above called `press`, `drag` and `release` directly, which
+    // checks the arithmetic and leaves out what an event loop has to get
+    // right. These go through `pointerToBar`, which is the function both
+    // window demos call, so this is the routing itself and not a second
+    // copy of it.
+    const sel_before = if (editable) |*e| e.doc.selection() else ui.Range{ .start = 0, .end = 0 };
+    // Put the list at the end first. The only thing far from the bar and
+    // still inside the window is the text field, which is *above* the list,
+    // so the drag below goes up -- and a list already at the top has nowhere
+    // to go. This cost one WRONG line before it was noticed, which is the
+    // walk being worth having.
+    _ = t.scrollBy(list_panel, 0, 10_000) catch return wrong + 1;
+    _ = t.flush();
+    _ = bar.refresh(t) catch return wrong + 1;
+    _ = t.flush();
+    const scroll_before = t.style(list_panel).scroll_y;
+    const m0 = bar.metrics(t);
+    const thumb_mid: ui.Point = .{ .x = track.x + track.w / 2, .y = track.y + bar.look.padding + m0.pos + m0.thumb / 2 };
+    check.is(pointerToBar(t, sc, .down, thumb_mid) catch false, "a press on the thumb is taken by the bar", &wrong);
+    check.is(bar.dragging(), "and the bar is now holding it", &wrong);
+
+    // Dragged onto the text field, which is nowhere near the bar: the scene
+    // under this point is the field's text, and the bar must get it anyway.
+    const away: ui.Point = .{ .x = t.bounds(editable.?.box).x + 30, .y = t.bounds(editable.?.box).y + 10 };
+    check.is(!bar.contains(t, sc.hitTest(away) orelse 0), "the point dragged to is not on the bar at all", &wrong);
+    check.is(pointerToBar(t, sc, .dragged, away) catch false, "but the drag still belongs to the bar", &wrong);
+    _ = t.flush();
+    _ = bar.refresh(t) catch {};
+    _ = t.flush();
+    check.is(t.style(list_panel).scroll_y < scroll_before - 0.01, "the list scrolled while the pointer was off the bar", &wrong);
+    const sel_now = if (editable) |*e| e.doc.selection() else ui.Range{ .start = 0, .end = 0 };
+    check.is(sel_now.start == sel_before.start and sel_now.end == sel_before.end, "and the field under the pointer selected nothing", &wrong);
+
+    check.is(pointerToBar(t, sc, .up, away) catch false, "the release off the bar is the bar's too", &wrong);
+    check.is(!bar.dragging(), "which lets go", &wrong);
+    check.is(!(pointerToBar(t, sc, .dragged, away) catch true), "and the next move is no longer the bar's", &wrong);
+
+    // A press on the groove below the thumb pages down by a viewport.
+    const was = t.style(list_panel).scroll_y;
+    const m1 = bar.metrics(t);
+    const groove: ui.Point = .{ .x = track.x + track.w / 2, .y = track.y + bar.look.padding + m1.pos + m1.thumb + 4 };
+    check.is(pointerToBar(t, sc, .down, groove) catch false, "a press on the groove is the bar's as well", &wrong);
+    _ = t.flush();
+    check.is(!bar.dragging(), "it grabs nothing", &wrong);
+    const page = t.bounds(list_panel).h - t.style(list_panel).padding * 2;
+    check.is(@abs(t.style(list_panel).scroll_y - @min(m1.range, was + page)) < 0.01, "and pages down by one viewport, clamped to the end", &wrong);
+
+    check.is(!(pointerToBar(t, sc, .down, away) catch true), "a press nowhere near it is not the bar's", &wrong);
 
     // The same track, with content long enough to push the thumb down onto
     // `min_thumb`, because **this list cannot tell two formulas apart**.
