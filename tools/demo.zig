@@ -72,6 +72,10 @@ pub var ui_shaper: text.FontShaper = undefined;
 
 /// The clipped list, for the demo tools that scroll it without a pointer.
 pub var list_panel: Index = std.math.maxInt(Index);
+/// Its scroll bar. It keeps no scroll position of its own -- it is a view of
+/// `list_panel`'s -- so the tools that scroll with the wheel or with a key
+/// need only call `refresh` and the thumb follows.
+pub var list_bar: ?ui.ScrollBar = null;
 
 
 /// The accessibility tree `buildUi` registers its nodes in, when the caller
@@ -156,6 +160,20 @@ pub fn selectForPicture() !void {
 /// Reshapes the field if a keystroke, a click or a relayout has made it stale.
 pub fn refreshEditable(t: *Tree) !void {
     if (editable) |*e| try e.refreshIfNeeded(t);
+}
+
+/// Moves the scroll bar's thumb to wherever the list is scrolled to now.
+///
+/// Called after layout and after anything that scrolls, by every tool that
+/// builds this interface. Its own call and not folded into
+/// `refreshEditable`, because the two are not the same thing: that one
+/// reshapes text, this one reads a scroll offset, and a function that did
+/// both would be named after neither.
+///
+/// Cheap to call every frame: `ScrollBar.refresh` writes only when the thumb
+/// would actually land somewhere else.
+pub fn refreshBars(t: *Tree) !void {
+    if (list_bar) |*b| _ = try b.refresh(t);
 }
 
 pub fn editableWrapWidth(t: *const Tree) f32 {
@@ -922,8 +940,21 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
     }
 
     // --- the scrolling list: more rows than fit, clipped and culled ---
-    const list = try t.appendChild(content, .{
+    //
+    // The box and its bar in a row. The bar is a *sibling* and not a child:
+    // `tree.zig` scrolls an out-of-flow child along with the content, as CSS
+    // does, so a bar parented to the box would slide away as the list moved.
+    // `.align_items = .stretch` because this engine defaults it to `.start`,
+    // and without it the bar has no height to be a track in.
+    const list_row = try t.appendChild(content, .{
+        .axis = .row,
+        .height = .{ .grow = 1 },
+        .gap = 6,
+        .align_items = .stretch,
+    });
+    const list = try t.appendChild(list_row, .{
         .axis = .col,
+        .width = .{ .grow = 1 },
         .height = .{ .grow = 1 },
         .padding = 8,
         .gap = 4,
@@ -967,6 +998,16 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         const size = try std.fmt.bufPrint(&size_buf, "{d} KB", .{(i + 1) * 37});
         _ = try label(t, row, ui_font, atlas, size, dim);
     }
+
+    // Built after the rows, because its thumb is worked out from how much
+    // content there is -- though not *read* until something lays out, which
+    // is why `init` is happy before that and `refresh` is what writes.
+    list_bar = try ui.ScrollBar.init(t, list_row, list, .vertical, .{
+        .track = Color.hex(0x24262B),
+        .thumb = Color.hex(0x4A4F58),
+        .thumb_hovered = hover_tint,
+        .thumb_dragged = Color.hex(0x7A818E),
+    }, .{});
 }
 
 pub const viewport: ui.Size = .{ .w = width, .h = height };
@@ -998,6 +1039,7 @@ pub fn main() !void {
     defer if (editable) |*e| e.deinit();
     try selectForPicture();
     try refreshEditable(&t);
+    try refreshBars(&t);
     _ = t.flush();
 
     var sc = ui.Scene.init(gpa);
@@ -1114,6 +1156,9 @@ pub fn main() !void {
     wrong += walkPointer(&t, &at, &sc, .{}, editable_node);
     std.debug.print("the pointer half, a Mac's rules (a click presses without focusing):\n", .{});
     wrong += walkPointer(&t, &at, &sc, ui.focus.Options.mac, editable_node);
+
+    std.debug.print("the scroll bar, over the list this interface has:\n", .{});
+    wrong += walkScroll(&t, &sc);
 
     if (wrong > 0) {
         std.debug.print("{d} steps diverged\n", .{wrong});
@@ -1315,6 +1360,81 @@ fn walkPointer(
 
 fn mid(r: ui.Rect) ui.Point {
     return .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 };
+}
+
+/// The scroll bar over the list this interface actually has, rather than
+/// over a tree built for a test.
+///
+/// The unit tests in `scroll_bar.zig` check the arithmetic on numbers chosen
+/// to make it come out round. This checks the same properties where the
+/// track's length, the row heights and the viewport are whatever layout
+/// happened to produce -- which is the situation an off-by-a-thumb-length
+/// bug survives in, because it is only visible at the very end of the
+/// scroll.
+fn walkScroll(t: *Tree, sc: *const ui.Scene) u32 {
+    const bar = if (list_bar) |*b| b else return 0;
+    var wrong: u32 = 0;
+    const check = struct {
+        fn is(ok: bool, what: []const u8, w: *u32) void {
+            if (!ok) w.* += 1;
+            std.debug.print("  {s:<54} -- {s}\n", .{ what, if (ok) "ok" else "WRONG" });
+        }
+    };
+
+    const top = bar.metrics(t);
+    check.is(top.needed() and top.pos == 0, "at the top: there is range, and the thumb is at 0", &wrong);
+    check.is(top.thumb >= bar.look.min_thumb and top.thumb < top.track, "the thumb is shorter than its track and not tiny", &wrong);
+
+    // A point in the middle of the thumb must hit the thumb, so that a
+    // window asking the scene what is under the pointer gets this widget.
+    const tb = t.bounds(bar.thumb);
+    check.is(bar.onThumb(t, sc.hitTest(.{ .x = tb.x + tb.w / 2, .y = tb.y + tb.h / 2 }) orelse 0), "a point in the thumb hit-tests to the thumb", &wrong);
+
+    // Scrolled to the end by something that is not the bar, as a wheel
+    // would. The bar keeps no copy, so it simply knows.
+    _ = t.scrollBy(list_panel, 0, 10_000) catch return wrong + 1;
+    _ = t.flush();
+    _ = bar.refresh(t) catch return wrong + 1;
+    _ = t.flush();
+    const end = bar.metrics(t);
+    // The property the whole widget is about: at the bottom of the content
+    // the thumb's far edge is the track's far edge and not a thumb-length
+    // past it, which is what `offset / content * track` would give.
+    check.is(@abs(end.pos + end.thumb - end.track) < 0.01, "at the end: the thumb's far edge is the track's far edge", &wrong);
+    check.is(@abs(t.bounds(bar.thumb).y + t.bounds(bar.thumb).h - (t.bounds(bar.track).y + t.bounds(bar.track).h - bar.look.padding)) < 0.01, "and the element layout put it there too, not just the metrics", &wrong);
+
+    // Grabbed at its far end and dragged all the way back: the content
+    // follows, and the grabbed point stays under the pointer.
+    const track = t.bounds(bar.track);
+    const grab_at: ui.Point = .{ .x = track.x + track.w / 2, .y = track.y + bar.look.padding + end.pos + end.thumb - 2 };
+    check.is(bar.press(t, grab_at), "the thumb can be taken hold of at its far end", &wrong);
+    const moved = bar.drag(t, .{ .x = grab_at.x, .y = grab_at.y - end.travel() }) catch return wrong + 1;
+    _ = t.flush();
+    _ = bar.refresh(t) catch return wrong + 1;
+    _ = t.flush();
+    const back = bar.metrics(t);
+    check.is(@abs(moved + end.range) < 0.01, "dragging it the length of the travel scrolls the whole range", &wrong);
+    check.is(back.pos < 0.01 and t.style(list_panel).scroll_y < 0.01, "which puts the list back at the top", &wrong);
+
+    bar.release();
+    const after = bar.drag(t, .{ .x = grab_at.x, .y = grab_at.y }) catch return wrong + 1;
+    check.is(after == 0 and t.style(list_panel).scroll_y < 0.01, "and a pointer that keeps moving after release scrolls nothing", &wrong);
+
+    // The same track, with content long enough to push the thumb down onto
+    // `min_thumb`, because **this list cannot tell two formulas apart**.
+    //
+    // Twenty rows give a thumb about a third of the track, well clear of the
+    // minimum -- and while the minimum is not binding, `travel * offset /
+    // range` and the naive `track * offset / content` are algebraically the
+    // same number. Writing the naive one changes nothing above: every line
+    // of this walk still says ok, which I checked rather than assumed. The
+    // two part company only once the thumb has been held up at its minimum,
+    // and then the naive one runs out of the bottom of its own groove.
+    const long = ui.scroll_bar.metricsOf(bar.look, top.track, t.bounds(list_panel).h, 20_000, 19_000);
+    check.is(long.thumb == bar.look.min_thumb, "a 20 000-unit list holds the thumb at its minimum", &wrong);
+    check.is(@abs(long.offsetAt(long.pos) - 19_000) < 0.01, "and the position still round-trips to the offset", &wrong);
+    check.is(long.pos + long.thumb <= long.track + 0.01, "and the thumb still fits inside the track", &wrong);
+    return wrong;
 }
 
 /// A picture of the check box in the four states `docs/demo.png` cannot

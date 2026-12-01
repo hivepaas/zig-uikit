@@ -1510,6 +1510,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
             if (want_cursor != win.cursor) win.setCursor(want_cursor);
         }
 
+        // The thumb follows whatever scrolled the list -- a wheel, a key,
+        // or nothing -- because the bar keeps no copy of the offset. It
+        // writes only when the thumb would land somewhere else, so this
+        // costs an unchanged frame nothing.
+        try demo.refreshBars(&t);
         const layout = t.flush();
         const built = try scene.build(&t);
         const cpu = nowNs() - t0;

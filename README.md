@@ -7,12 +7,12 @@ A declarative GPU UI toolkit for Zig.
 > stack, a keyboard and input methods on both platforms that type into one
 > document, and an AT-SPI accessibility tree, exist and are tested. Both
 > backends draw text; accessibility is Linux-only so far.
-> There are **three** widgets — a text field, a push button and a check box —
-> and nothing else: no list, no scroll bar, no radio group. Expect the API to
-> change without notice.
+> There are **four** widgets — a text field, a push button, a check box and a
+> scroll bar — and nothing else: no list, no radio group, no menu. Expect the
+> API to change without notice.
 
 ```sh
-zig build test                           # 289 tests, no platform dependencies
+zig build test                           # 298 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 28 tests, needs a font installed
@@ -2084,6 +2084,90 @@ a third into a single one, and the pixels. `zig build window --focus` grew
 from 13 steps to 23 and the macOS one from 11 to 20, and neither has been run;
 what the two walks above cover is every step of both that is a question about
 the trees rather than about the compositor.
+
+## A scroll bar, and the arithmetic scroll bars get wrong
+
+The fourth widget, and the first one that is a **view of something else**. A
+button has no value, a check box has its own bit, a text field owns its
+document. This owns nothing: where the content is scrolled to lives in
+`Style.scroll_y` of the element that clips, because that is what layout reads
+when it places the children, and a bar that kept a second copy would be the
+two-owners bug this repository already has a scar from. So `metrics` is read
+out of the tree every time it is asked, and dragging the thumb calls
+`Tree.scrollBy`. A wheel, a key and the bar all move the same number, and
+only one of them is the bar.
+
+![the demo's list with a scroll bar down its right edge](docs/demo.png)
+
+### A sibling of the box it scrolls, never a child
+
+`tree.zig` places an out-of-flow child of a scroll box *with* the content, as
+CSS does, so that a popover anchored to a row follows the row — and it says
+so in a comment that ends "an overlay that should stay put is a sibling of the
+scroll box, not a child of it". A bar parented to the box it scrolls would
+slide away as the list moved. So `attach` takes the element it scrolls as a
+separate argument, and the demo puts the box and the bar in a row together.
+
+That row needs `.align_items = .stretch`, because this engine defaults it to
+`.start` where CSS defaults it to `stretch`. Without it the bar comes out with
+no length at all, and a track of zero makes every number downstream of it
+zero. It was the first thing that went wrong when the tests were written, so
+it is in the widget's own doc comment.
+
+### The thumb is not `offset / content` of the way down
+
+It is `offset / range` of the way down **the travel**, where the travel is the
+track minus the thumb's own length. Getting that wrong gives a thumb that runs
+out of the bottom of its own groove at the end of the document — the classic
+version of this bug, and one that only shows at the very end of a scroll,
+where a casual test does not look. `Metrics.offsetAt` is the exact inverse, so
+a drag and the redraw after it agree.
+
+A minimum thumb length is what stops those two being simple proportions of
+each other, and in the limit it eats the whole track. `travel == 0` is then a
+drag that must do *nothing* — not one that divides by zero, and not one that
+reads `offsetAt(0)` and throws the content to the top.
+
+### The check that did not check, and what fixed it
+
+`zig build demo` walks the bar over the list this interface actually has:
+twelve steps, including that at the bottom of the list the thumb's far edge is
+the track's far edge, in the metrics *and* in the element bounds layout
+produced.
+
+Then I wrote the naive formula into `metricsOf` to see the walk fail, and
+**every line still said ok**. The reason is worth keeping: twenty rows give a
+thumb about a third of the track, well clear of the minimum — and while the
+minimum is not binding, `travel * offset / range` and `track * offset /
+content` are algebraically the same number. The walk was not wrong, it just
+could not tell them apart on this list. The unit tests caught it, because one
+of them scrolls a 5 000-unit document.
+
+So the walk gained a last step that uses the real track length from layout
+with content long enough to hold the thumb at its minimum. With that, the
+naive formula makes two lines say `WRONG` and `zig build demo` exit with an
+error. That is checked, not assumed, and it is the second time in this
+repository that an assertion needed to be watched failing before it was worth
+anything.
+
+### Deliberately not an accessibility node
+
+AT-SPI's `scroll bar` role is only useful with the value interface behind it:
+a screen reader asks a scroll bar for its minimum, maximum and current value,
+and this toolkit has no notion of a value interface at all. A node with the
+role and nothing behind it would be worse than none — announced, and then
+silent when asked anything. What a screen reader needs here it already gets
+from the scrolled box's extents. The value interface is its own piece of work.
+
+### What this commit does not do
+
+Route a drag through either window demo's pointer loop. The walk calls
+`press`, `drag` and `release` directly, which checks the arithmetic and the
+grab but not the thing an event loop has to get right: **once the thumb is
+taken hold of, moves and the release belong to it even when the pointer has
+left the bar.** That is pointer capture, it is a design question rather than a
+wiring job, and it gets its own commit. Both window demos do call
+`demo.refreshBars` every frame, so their thumb follows the wheel.
 
 ## The Vulkan backend
 

@@ -74,6 +74,7 @@ pub fn main() !void {
     defer if (demo.editable) |*e| e.deinit();
     try demo.selectForPicture();
     try demo.refreshEditable(&t);
+    try demo.refreshBars(&t);
     _ = t.flush();
 
     var scene = ui.Scene.init(gpa);

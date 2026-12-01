@@ -34,6 +34,7 @@ pub const access = @import("access.zig");
 pub const cursor = @import("cursor.zig");
 pub const pointer = @import("pointer.zig");
 pub const focus = @import("focus.zig");
+pub const scroll_bar = @import("scroll_bar.zig");
 pub const a11y = @import("a11y.zig");
 pub const bidi = @import("bidi.zig");
 pub const linebreak = @import("linebreak.zig");
@@ -63,6 +64,7 @@ pub const layers = paint.layers;
 
 pub const Button = button.Button;
 pub const CheckBox = check_box.CheckBox;
+pub const ScrollBar = scroll_bar.ScrollBar;
 pub const TextField = text_field.Field;
 
 pub const Document = document.Document;
@@ -111,6 +113,7 @@ test {
     _ = cursor;
     _ = pointer;
     _ = focus;
+    _ = scroll_bar;
     _ = a11y;
     _ = bidi;
     _ = linebreak;
