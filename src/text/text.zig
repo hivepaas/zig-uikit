@@ -154,10 +154,28 @@ fn build(gpa: Allocator, ft: c.FT_Library, file: [*:0]const u8, size: u16, scale
     if (size < 1 or px_f < 1 or px_f > std.math.maxInt(u16)) return Error.BadSize;
     const px: u16 = @intFromFloat(px_f);
 
+    // The device size in 26.6, which is whole pixels only at a whole scale.
+    //
+    // At a fractional one the bitmaps are made at that exact size with light
+    // hinting. Full TrueType hinting runs at whole sizes only -- for Verdana
+    // and DejaVu Sans, 19.5 pixels gives byte for byte the bitmaps of 20 --
+    // so with it a glyph at 1.5 is the 20-pixel glyph, 2.6% wider than the
+    // place layout gave it. Light hinting snaps only vertical positions and
+    // draws the outline at the size asked for. Whole scales keep full
+    // hinting, so their images do not change. The README has the numbers.
+    const want_26_6: c_long = @intFromFloat(@round(@as(f32, @floatFromInt(size)) * scale * 64));
+    const whole = @mod(want_26_6, 64) == 0;
+
     var face: c.FT_Face = undefined;
     if (c.FT_New_Face(ft, file, 0, &face) != 0) return Error.BadFont;
     errdefer _ = c.FT_Done_Face(face);
-    if (c.FT_Set_Pixel_Sizes(face, 0, px) != 0) return Error.BadSize;
+    if (whole) {
+        if (c.FT_Set_Pixel_Sizes(face, 0, px) != 0) return Error.BadSize;
+    } else {
+        // 72 dpi makes points pixels, so this is 19.5 pixels at 1.5 -- not
+        // `px`, which is what a whole-pixel size would round it to.
+        if (c.FT_Set_Char_Size(face, 0, want_26_6, 72, 72) != 0) return Error.BadSize;
+    }
 
     // The same file again at the layout size, unless that is the size the
     // bitmaps are already at. One `FT_Face` has one active size, and hb-ft
@@ -166,7 +184,7 @@ fn build(gpa: Allocator, ft: c.FT_Library, file: [*:0]const u8, size: u16, scale
     errdefer if (layout) |l| {
         _ = c.FT_Done_Face(l);
     };
-    if (px != size) {
+    if (want_26_6 != @as(c_long, size) * 64) {
         var lf: c.FT_Face = undefined;
         if (c.FT_New_Face(ft, file, 0, &lf) != 0) return Error.BadFont;
         layout = lf;
@@ -196,6 +214,7 @@ fn build(gpa: Allocator, ft: c.FT_Library, file: [*:0]const u8, size: u16, scale
         .px = px,
         .size = size,
         .scale = scale,
+        .load_flags = if (whole) c.FT_LOAD_RENDER else c.FT_LOAD_RENDER | c.FT_LOAD_TARGET_LIGHT,
         .path = owned_path,
         .ascent = f26dot6(m.ascender),
         .descent = -f26dot6(m.descender),
@@ -232,6 +251,8 @@ pub const Font = struct {
     size: u16,
     /// Device pixels per layout unit; 1 unless opened with `openScaled`.
     scale: f32 = 1,
+    /// How glyphs are loaded and rasterised; see `build`.
+    load_flags: i32 = c.FT_LOAD_RENDER,
     path: []u8,
 
     /// These three are in layout units, as FreeType reports them for the face
@@ -647,7 +668,7 @@ pub const Font = struct {
         // `FT_LOAD_RENDER` loads and rasterises in one call. Default hinting
         // and default (horizontal, 8-bit) antialiasing: matching what a desktop
         // expects matters more here than any of the alternatives.
-        if (c.FT_Load_Glyph(self.face, gid, c.FT_LOAD_RENDER) != 0) {
+        if (c.FT_Load_Glyph(self.face, gid, self.load_flags) != 0) {
             return Error.UnsupportedGlyphFormat;
         }
         const g = self.face.*.glyph;
@@ -1356,6 +1377,69 @@ test "a run is the same in layout units at every scale, and only its bitmaps dif
             try testing.expectEqual(@round(g.w * sc), g.w * sc);
             try testing.expectEqual(@as(f32, @floatFromInt(g.u1 - g.u0)), @round(g.w * sc));
         }
+    }
+}
+
+/// A line's ink, column by column: each glyph's texels summed down its
+/// columns and added at the device column the glyph was placed at.
+fn columnInk(run: ui.TextRun, atlas: *const Atlas, scale: f32, out: []f64) void {
+    @memset(out, 0);
+    for (run.glyphs) |g| {
+        const x0: i32 = @intFromFloat(@round(g.dx * scale));
+        var v: usize = g.v0;
+        while (v < g.v1) : (v += 1) {
+            var u: usize = g.u0;
+            while (u < g.u1) : (u += 1) {
+                const col = x0 + @as(i32, @intCast(u - g.u0)) + 8;
+                if (col < 0 or col >= out.len) continue;
+                out[@intCast(col)] += @as(f64, @floatFromInt(atlas.pixels[v * atlas.w + u])) / 255;
+            }
+        }
+    }
+}
+
+test "at a fractional scale a glyph is drawn at its true size, where layout spaces it" {
+    var lib = try Library.init();
+    defer lib.deinit();
+    const s = "Hàng thứ 1 — tiếng Việt đã được tạo hình, minimum illumination";
+    var buf: [1400]f64 = undefined;
+    var ideal: [1400]f64 = undefined;
+    for ([_]f32{ 1.25, 1.5, 1.75 }) |sc| {
+        var f = lib.openScaled(testing.allocator, "sans", 13, sc) catch |err| switch (err) {
+            Error.NoSuchFont => return error.SkipZigTest,
+            else => return err,
+        };
+        defer f.deinit();
+        var atlas = try Atlas.init(testing.allocator, 1024, 1024);
+        defer atlas.deinit();
+        const run = try f.shape(&atlas, s);
+        columnInk(run, &atlas, sc, &buf);
+
+        // What the glyph would be with no hinting at exactly 13 * scale
+        // pixels, placed by the same pens: the shape layout assumed.
+        var want = try lib.openScaled(testing.allocator, "sans", 13, sc);
+        defer want.deinit();
+        // Sized here and not by `openScaled`, so that the reference does
+        // not depend on the code it checks.
+        const ideal_26_6: c_long = @intFromFloat(@round(13 * sc * 64));
+        try testing.expectEqual(@as(c_int, 0), c.FT_Set_Char_Size(want.face, 0, ideal_26_6, 72, 72));
+        want.load_flags = c.FT_LOAD_RENDER | c.FT_LOAD_NO_HINTING;
+        var a2 = try Atlas.init(testing.allocator, 1024, 1024);
+        defer a2.deinit();
+        const ref = try want.shape(&a2, s);
+        columnInk(ref, &a2, sc, &ideal);
+
+        var l1: f64 = 0;
+        var total: f64 = 0;
+        for (buf, ideal) |a, b| {
+            l1 += @abs(a - b);
+            total += b;
+        }
+        // 16-18% with the bitmaps of the next whole size, full hinting, and
+        // about 1.5% now; the rest is the light hinting's snapping of
+        // horizontal edges to the pixel rows.
+        if (std.c.getenv("ZUK_PRINT_INK") != null or l1 / total >= 0.05) std.debug.print("at {d}: {d:.1}% of the ink is in other columns\n", .{ sc, 100 * l1 / total });
+        try testing.expect(l1 / total < 0.05);
     }
 }
 

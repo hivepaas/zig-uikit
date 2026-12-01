@@ -15,7 +15,7 @@ A declarative GPU UI toolkit for Zig.
 zig build test                           # 307 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
-zig build test-text                      # 29 tests, needs a font installed
+zig build test-text                      # 30 tests, needs a font installed
 zig build test-input                     # 22 tests, needs xkbcommon and a layout
 zig build check-macos                    # type-checks the macOS sources, from Linux
 zig build test-gpu                       # Vulkan: 11 tests; Metal: 11 tests
@@ -265,7 +265,7 @@ discovered later.
 
 ## Text
 
-`zig build test-text` — 29 tests, and they need a font installed, which is why
+`zig build test-text` — 30 tests, and they need a font installed, which is why
 they are not in `zig build test`.
 
 **HarfBuzz is in the first slice of text, not a later one.** The tempting
@@ -756,6 +756,50 @@ Scale 1 does not change at all. On both machines, every image `zig build
 demo` and `zig build gpu-demo` write is byte-identical before and after. The
 Retina capture (`docs/demo-window-macos.png`) now has the same layout as
 `docs/demo.png`, and still differs from the reference by 1.
+
+### Glyphs at their true size, at fractional scales
+
+After the change above, layout at 1.5 spaced glyphs as a 19.5-pixel font,
+but the bitmaps were still those of a 20-pixel one. Asking FreeType for
+19.5 pixels did not help by itself. Both fonts in use here set bit 3 of
+their `head` table ("whole sizes only"): Verdana, which fontconfig gives
+for `sans` on the Mac, and DejaVu Sans on Linux. Measured on a capital M:
+
+- **Full hinting** (what was used): 19.5 and 20 give byte-identical bitmaps,
+  and 16.25 gives the same as 16. The TrueType hinter runs at whole sizes.
+- **No hinting, or light hinting** (`FT_LOAD_TARGET_LIGHT`, which snaps only
+  vertical positions): the outline really is 19.5 pixels. The flag does not
+  stop that.
+
+So a fractional scale now rasterises at the exact size (`FT_Set_Char_Size`
+in 26.6) with light hinting. Whole scales keep full hinting at whole sizes,
+and their images are byte-identical: `demo`, `gpu-demo`, the Weston
+capture at 2 and the Retina capture on the Mac.
+
+The yardstick is an unhinted outline at exactly `13 x scale` pixels, placed
+at the same pens. One line of text is drawn each way, and the share of its
+ink that lands in different device columns is measured at 1.5:
+
+| Bitmaps at 1.5 | Verdana | DejaVu Sans | ink vs. yardstick | right edges, net, 62 glyphs |
+|---|---|---|---|---|
+| full hinting at 20 px (before) | 16.4% | 17.7% | +10%, +12% | +8 px, +5 px |
+| light hinting at 20 px | 11.1% | 11.5% | +4%, +3% | +8 px, +5 px |
+| light hinting at 19.5 px (now) | 1.5% | 1.4% | +1%, +1% | -1 px, +1 px |
+
+The middle row is there to separate the two causes. The size accounts for
+most of the difference, and for all of the glyphs that overran their
+advance. The yardstick is unhinted, so it favours light hinting over full
+hinting in a way that is partly built in. The size difference is not.
+
+`zig build test-text` runs the same measurement through `openScaled` and
+`shape`, reading the bitmaps back from the atlas, at 1.25, 1.5 and 1.75.
+It requires less than 5% of the ink out of place; now it is 2.8%, 1.5% and
+2.8% with Verdana, and 2.2%, 1.4% and 2.8% with DejaVu. With the old
+rasterising the test fails at 1.25 with 11.5% out of place. There the old
+size was 16 pixels, rounded *down*, so the glyphs were smaller than their
+places rather than larger. Seen at twice the size, a 1.5 capture under sway
+looks no different either way. This is a difference that can be measured,
+not one that is obvious on screen.
 
 ### Font fallback, and what a missing glyph looked like before it
 
@@ -3912,11 +3956,10 @@ clients.
   under both compositors here, so the pointer never leaves it.
 - Kinetic scrolling. `axis_stop` is counted and nothing starts from it. The
   wheel through VNC (buttons 4 and 5) is not scripted either.
-- Glyph images at fractional scales are the next whole pixel size's. At 1.5
-  the bitmaps come from a 20-pixel face, placed at the spacing of a
-  19.5-pixel one, so each glyph is 2.6% larger than its advance. FreeType
-  rounds the size for TrueType fonts that ask for whole sizes, which may
-  include the fonts here; that has not been checked.
+- One hinting at every scale. Whole scales use FreeType's full TrueType
+  hinting and fractional ones its light hinting (see "Glyphs at their true
+  size, at fractional scales"). Neither reads fontconfig's `hintstyle`, which
+  is what the desktop asks for.
 - A first frame at the fractional scale. sway sends the scale only once the
   surface is on an output, so the first frame is drawn at the integer guess
   and the tree is rebuilt once.
