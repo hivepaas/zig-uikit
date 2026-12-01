@@ -2862,7 +2862,7 @@ protocol, so the window there still attaches the theme's image, as before.
 
 Checking it needed two things this VM did not have. A headless sway has no
 input devices, so its seat has no capabilities at all, and a window there
-never gets a `wl_pointer`. `tools/virtual_pointer.zig` creates one with
+never gets a `wl_pointer`. `tools/virtual_input.zig` creates one with
 wlroots' `zwlr_virtual_pointer_v1`. Its XML is not in wayland-protocols, so
 the file is in `tools/protocols/` (MIT, from wlr-protocols). The seat gains a
 pointer, the window gets one, and the compositor delivers the motion this
@@ -2912,6 +2912,46 @@ Three ways of breaking it:
 `zig build test-input` checks the protocol's numbers for the two shapes
 against the theme names the window tries first. Weston is unchanged: under
 it, `--cursor --vnc` is 6 of 6 with the attached images, as before.
+
+### `--focus` under sway, at any scale
+
+Weston's VNC backend was the only way to put input into a window through a
+compositor, and it brought two limits. Its picture covers only a quarter of
+a scale-2 output, so `--focus` ran at scale 1 only. It drops Shift, so
+Shift-Tab needed QEMU key codes. `--virtual` sends the same 29 steps through
+a virtual pointer and a virtual keyboard instead, from a connection of the
+demo's own (`tools/virtual_input.zig`). sway has both protocols. The
+keyboard's XML is not in wayland-protocols either, so it sits in
+`tools/protocols/` beside the pointer's (MIT, from wlroots).
+
+Three things differ from VNC:
+
+- The virtual pointer is mapped onto the output layout, which is already in
+  surface units. A point goes as it is at any scale, with no multiplying by
+  the scale and no quarter picture to stay inside.
+- The client stamps the events, and sway passes the times on to the window.
+  So "two clicks 100 ms apart" and "a click 600 ms later" are the script's
+  own times, as on the direct path, and the run waits for nothing.
+- The keyboard protocol does not work modifiers out from keys. The client
+  sends the keymap (a US layout compiled by xkbcommon, in shared memory) and
+  then the modifier state after the Shift key, as a keyboard driver would.
+
+```
+input through a virtual pointer and keyboard: the window has a pointer and a keyboard
+  ...
+29 steps, 0 wrong; 8 control presses, 0 pointer events dropped
+from the compositor: 24 button events, 46 key events
+```
+
+All 29 steps pass at 1, 1.25, 1.5, 1.75 and 2. Three ways of breaking it:
+
+- The Shift key sent without the modifier state: 19 steps fail. Shift-Tab
+  becomes Tab, and focus is lost from there on.
+- The script's times ignored, with the pointer's own clock ticking a
+  millisecond a click: only "a click 600 ms later is one click again"
+  fails, as it should.
+- The point multiplied by the scale, as VNC needs, at 1.5: all ten steps
+  that click fail.
 
 ## A check that was not checking
 
@@ -3735,15 +3775,15 @@ clients.
 - Cursor shapes beyond the two the toolkit asks for. Attaching again on a
   second `enter` is written and not exercised: the window fills the output
   under both compositors here, so the pointer never leaves it.
-- The pointer's buttons and the wheel under sway. The virtual pointer can send
-  both, and `--focus` still goes through Weston's VNC only.
+- The wheel under sway. The virtual pointer can send it, and `--scroll`
+  still feeds the window directly.
 - A first frame at the fractional scale. sway sends the scale only once the
   surface is on an output, so the first frame is drawn at the integer guess
   and the tree is rebuilt once.
-- The pointer and the keyboard through VNC at a scale above 1. Weston 14's
-  VNC picture covers a quarter of a scale-2 output (see "Scale, on
-  Wayland"), so `--focus` and `--cursor`, whose points are all over the
-  window, run at scale 1 only.
+- `--cursor` through VNC at a scale above 1. Weston 14's VNC picture covers
+  a quarter of a scale-2 output (see "Scale, on Wayland"). `--focus` gets
+  around this with `--virtual` under sway, and `--cursor-shape` checks the
+  cursor at every scale there.
 - Intel Macs. The `objc_msgSend_stret` path for large struct returns compiles
   and has never run.
 - `tools/window_demo_macos.zig` duplicates the loop in `window_demo.zig`. They

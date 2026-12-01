@@ -29,7 +29,8 @@ const wl = @import("zig-uikit-wayland");
 const atspi = @import("zig-uikit-atspi");
 const rfb = @import("rfb.zig");
 const screencopy = @import("screencopy.zig");
-const VirtualPointer = @import("virtual_pointer.zig").VirtualPointer;
+const virtual_input = @import("virtual_input.zig");
+const VirtualInput = virtual_input.VirtualInput;
 const demo = @import("demo.zig");
 
 const bg = ui.Color.hex(0x1E1F22);
@@ -416,22 +417,30 @@ fn charPoint(t: *const ui.Tree, s: []const u8, b: usize, frac: f32) ui.Point {
 }
 
 /// Where `--focus` puts its input: straight into the window's queues, as the
-/// listeners would, or -- with `--vnc` -- into the compositor, which decides
-/// where it goes and sends it back as `wl_pointer` and `wl_keyboard` events.
+/// listeners would, or into the compositor, which decides where it goes and
+/// sends it back as `wl_pointer` and `wl_keyboard` events -- with `--vnc`
+/// through Weston's VNC backend, with `--virtual` through a virtual pointer
+/// and keyboard (sway).
 const Driver = struct {
     win: *wl.Window,
     vnc: ?*rfb.Client = null,
+    virt: ?*VirtualInput = null,
 
     fn move(self: *Driver, p: ui.Point) !void {
         // VNC is in the output's pixels and layout is in surface units; the
-        // compositor divides by the scale on the way back.
+        // compositor divides by the scale on the way back. The virtual
+        // pointer is mapped onto the output layout, which is in surface
+        // units already, so a point goes as it is at any scale.
         const s = self.win.scale;
+        if (self.virt) |v| return v.moveTo(p.x, p.y, self.win.width, self.win.height);
         if (self.vnc) |v| try v.move(p.x * s, p.y * s) else self.win.feedMotion(p.x, p.y);
     }
 
-    /// `ms` is the compositor's clock for the direct path, which has no
-    /// compositor; through VNC the compositor stamps the event itself.
+    /// `ms` is the time the window is given: by the direct path, and by the
+    /// virtual pointer, whose events the client stamps. Through VNC the
+    /// compositor stamps the event itself.
     fn button(self: *Driver, down: bool, ms: u32) !void {
+        if (self.virt) |v| return v.button(down, ms);
         if (self.vnc) |v| try v.button(down) else self.win.feedButton(ms, down);
     }
 
@@ -445,6 +454,17 @@ const Driver = struct {
     /// keysym, or with Shift held the key codes, since Weston drops a Shift
     /// sent as a keysym (see `rfb.Client.key`).
     fn key(self: *Driver, ev: ui.KeyEvent, sym: u32) !void {
+        if (self.virt) |vi| {
+            const code: u32 = switch (sym) {
+                rfb.keysym.tab => virtual_input.key.tab,
+                rfb.keysym.up => virtual_input.key.up,
+                rfb.keysym.down => virtual_input.key.down,
+                ' ' => virtual_input.key.space,
+                'x' => virtual_input.key.x,
+                else => return error.NoKeyCodeForKey,
+            };
+            return vi.tap(code, ev.mods.shift);
+        }
         const v = self.vnc orelse return self.win.keys.push(ev);
         if (!ev.mods.shift) return v.tap(sym);
         const code = rfb.codeFor(sym) orelse return error.NoKeyCodeForShiftedKey;
@@ -588,6 +608,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var cursor_test = false;
     var vnc = false;
     var screencopy_check = false;
+    var virtual = false;
     var cursor_shape_test = false;
     var cursor_shape = true;
     var fractional = true;
@@ -627,6 +648,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // the cursor the compositor draws for the shape named, against the
         // theme's image attached by the window, as the compositor shows each.
         if (std.mem.eql(u8, a, "--cursor-shape")) cursor_shape_test = true;
+        // With `--focus`: the input goes through the compositor from a
+        // virtual pointer and keyboard (wlroots' protocols; sway has them).
+        if (std.mem.eql(u8, a, "--virtual")) virtual = true;
         // Attach the theme's images even where the shape could be named.
         if (std.mem.eql(u8, a, "--no-cursor-shape")) cursor_shape = false;
     }
@@ -819,7 +843,20 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (cursor_test or capture) try vnc_client.?.watchCursor();
         std.debug.print("input through VNC: logged in as {s}, the compositor's output is {d}x{d}\n", .{ user, vnc_client.?.width, vnc_client.?.height });
     }
-    var driver: Driver = .{ .win = win, .vnc = if (vnc_client) |*v| v else null };
+    // A virtual pointer and keyboard, made before the first frame for the
+    // same reason. The seat gains both, and the window is sent them.
+    var virt: ?*VirtualInput = null;
+    defer if (virt) |v| v.close(gpa);
+    if (virtual) {
+        virt = try VirtualInput.open(gpa, .{ .keyboard = true });
+        // The capabilities, the keyboard's enter and its keymap.
+        _ = @import("vk").wl_display_roundtrip(win.display);
+        std.debug.print("input through a virtual pointer and keyboard: the window has {s} and {s}\n", .{
+            if (win.pointer != null) "a pointer" else "NO pointer", if (win.keyboard != null) "a keyboard" else "NO keyboard",
+        });
+        if (win.pointer == null or win.keyboard == null) return error.NoVirtualInput;
+    }
+    var driver: Driver = .{ .win = win, .vnc = if (vnc_client) |*v| v else null, .virt = virt };
     var focus_at: usize = 0;
     var focus_wrong: u32 = 0;
     // Tabs handled with Shift held. Counted because a Shift that never
@@ -839,14 +876,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var cursor_seen = std.EnumArray(ui.Cursor, ?u64).initFill(null);
     // `--cursor-shape`: the pointer, the step, and for each shape the cursor
     // as the compositor drew it named and as the window attached it.
-    var vp: ?*VirtualPointer = null;
+    var vp: ?*VirtualInput = null;
     defer if (vp) |p| p.close(gpa);
     if (cursor_shape_test) {
         if (win.cursor_shape_manager == null) {
             std.debug.print("--cursor-shape: this compositor offers no wp_cursor_shape_manager_v1\n", .{});
             return error.NoCursorShape;
         }
-        vp = try VirtualPointer.open(gpa);
+        vp = try VirtualInput.open(gpa, .{});
     }
     var shape_at: usize = 0;
     var shape_wrong: u32 = 0;

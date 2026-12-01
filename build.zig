@@ -170,6 +170,8 @@ fn addLinux(
     // in wayland-protocols, so the XML is in the repository (MIT, from
     // wlr-protocols).
     const vptr = scan(b, b.path("tools/protocols/wlr-virtual-pointer-unstable-v1.xml"), "wlr-virtual-pointer-unstable-v1");
+    // And a keyboard, likewise (MIT, from wlroots).
+    const vkb = scan(b, b.path("tools/protocols/virtual-keyboard-unstable-v1.xml"), "virtual-keyboard-unstable-v1");
 
     const vk_c = b.addTranslateC(.{
         .root_source_file = b.path("src/native.h"),
@@ -184,6 +186,7 @@ fn addLinux(
     vk_c.addIncludePath(ics.header.dirname());
     vk_c.addIncludePath(icc.header.dirname());
     vk_c.addIncludePath(vptr.header.dirname());
+    vk_c.addIncludePath(vkb.header.dirname());
     const c_mod = vk_c.createModule();
 
     const gpu_mod = b.addModule("zig-uikit-vulkan", .{
@@ -275,6 +278,7 @@ fn addLinux(
     window_demo.root_module.addCSourceFile(.{ .file = icc.code, .flags = &.{"-std=c99"} });
     window_demo.root_module.addCSourceFile(.{ .file = ftl.code, .flags = &.{"-std=c99"} });
     window_demo.root_module.addCSourceFile(.{ .file = vptr.code, .flags = &.{"-std=c99"} });
+    window_demo.root_module.addCSourceFile(.{ .file = vkb.code, .flags = &.{"-std=c99"} });
     // Installed as well as runnable, because `zig build window` cannot forward
     // arguments -- `b.args` was removed in Zig 0.17 -- and the capture mode
     // needs one.

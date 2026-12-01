@@ -29,8 +29,10 @@
 // Declarations only; their tables are compiled into the demo, not the window.
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
-// And `tools/virtual_pointer.zig`, a pointer for a compositor with no devices.
+// And `tools/virtual_input.zig`, a pointer and a keyboard for a compositor
+// with no devices.
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
+#include "virtual-keyboard-unstable-v1-client-protocol.h"
 
 // The keymap a compositor sends is a string in xkb's own text format, and
 // turning a keycode into a character means compiling it. There is no way to
