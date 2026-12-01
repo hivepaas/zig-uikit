@@ -1098,7 +1098,23 @@ pub fn main() !void {
     // Last, because it leaves the interface in whatever state the walk ends
     // in and both images are already written.
     std.debug.print("the keyboard half of `--focus`, with no window:\n", .{});
-    const wrong = walkKeyboard(&t, &at);
+    var wrong = walkKeyboard(&t, &at);
+
+    // The scene is rebuilt because the walk above wrote paint. Nothing it
+    // wrote moves anything -- a colour is not a layout input -- so this is
+    // belt and braces rather than a correction, and `hitTest` reads the
+    // scene and not the tree.
+    _ = t.flush();
+    _ = try sc.build(&t);
+
+    // The walk ends with focus in the field and the box checked, which is
+    // where both passes below start. The second pass needs no reset for the
+    // same reason: its last step puts it back there too.
+    std.debug.print("the pointer half, GTK's rules (a click focuses what it presses):\n", .{});
+    wrong += walkPointer(&t, &at, &sc, .{}, editable_node);
+    std.debug.print("the pointer half, a Mac's rules (a click presses without focusing):\n", .{});
+    wrong += walkPointer(&t, &at, &sc, ui.focus.Options.mac, editable_node);
+
     if (wrong > 0) {
         std.debug.print("{d} steps diverged\n", .{wrong});
         return error.FocusOrderDiverged;
@@ -1165,6 +1181,140 @@ fn walkKeyboard(t: *Tree, at: *ui.access.Tree) u32 {
         });
     }
     return wrong;
+}
+
+/// The pointer half of what the window demos' `--focus` scripts assert, over
+/// this same interface and with no window.
+///
+/// `scene.hitTest` answers from the scene that was built to draw the picture,
+/// and `focus.nodeAt`, `focus.onPress` and `focus.Press` are pure over the
+/// two trees, so every step the scripts take with the pointer can be taken
+/// here -- except the three things that genuinely need one: the compositor
+/// deciding which surface a click belongs to, the timing that turns two
+/// clicks into a double-click, and the pixels that come out.
+///
+/// `opt` is why this is worth running twice. The scripts disagree on purpose:
+/// in GTK a click on a control focuses it, and on a Mac it presses it and
+/// leaves the keyboard where it was. That is one boolean in `focus.Options`
+/// and two scripts that cannot both be run on one machine -- but both can be
+/// *checked* on either.
+fn walkPointer(
+    t: *Tree,
+    at: *ui.access.Tree,
+    sc: *const ui.Scene,
+    opt: ui.focus.Options,
+    start: ui.access.NodeId,
+) u32 {
+    const Where = enum { button, check_box, label, popover_over_field, field_text };
+    const Stop = enum { button, check_box, field };
+    const Step = struct {
+        where: Where,
+        /// Let go somewhere else: the gesture a person uses to back out of a
+        /// click they have started.
+        release_on_label: bool = false,
+        /// The element the point must actually land on. The scripts compute
+        /// the same points this does, so a formula that missed would miss in
+        /// both -- but what the point is *for* is written down in a comment
+        /// beside it, and this is that comment as an assertion.
+        hits: enum { anything, check_box_caption } = .anything,
+        focus: Stop,
+        fired: bool,
+        checked: bool,
+        off: bool,
+    };
+    // Whichever way `opt` has it, a press on a label or on the popover's own
+    // body focuses nothing, and a press in the field focuses the field: those
+    // are not controls, so `click_focuses_controls` does not reach them.
+    const focuses_controls = opt.click_focuses_controls;
+    const steps = [_]Step{
+        .{ .where = .button, .focus = if (focuses_controls) .button else .field, .fired = true, .checked = true, .off = false },
+        // Pressed on the button and let go off it: nothing fires, and focus
+        // is wherever the press already put it.
+        .{ .where = .button, .release_on_label = true, .focus = if (focuses_controls) .button else .field, .fired = false, .checked = true, .off = false },
+        .{ .where = .label, .focus = if (focuses_controls) .button else .field, .fired = false, .checked = true, .off = false },
+        // On the caption, not on the square: the press has to walk up to the
+        // control, because the caption is not a node of its own.
+        .{ .where = .check_box, .hits = .check_box_caption, .focus = if (focuses_controls) .check_box else .field, .fired = true, .checked = false, .off = true },
+        // On the button the step before it disabled: nothing arms, nothing
+        // fires, and focus does not fall through it.
+        .{ .where = .button, .focus = if (focuses_controls) .check_box else .field, .fired = false, .checked = false, .off = true },
+        .{ .where = .check_box, .focus = if (focuses_controls) .check_box else .field, .fired = true, .checked = true, .off = false },
+        // Through the popover's own body onto the field underneath it. The
+        // press is the popover's, so the field does not take focus -- which
+        // is the step that would silently stop testing anything if the
+        // popover ever stopped covering the field, hence the `orelse`.
+        .{ .where = .popover_over_field, .focus = if (focuses_controls) .check_box else .field, .fired = false, .checked = true, .off = false },
+        .{ .where = .field_text, .focus = .field, .fired = false, .checked = true, .off = false },
+    };
+
+    var focused = start;
+    var press: ui.focus.Press = .{};
+    var wrong: u32 = 0;
+    const label_point = labelAboveField(t);
+    for (steps) |st| {
+        const p: ui.Point = switch (st.where) {
+            .button => mid(t.bounds(ok_button.?.box)),
+            .check_box => blk: {
+                const b = t.bounds(agree.?.box);
+                break :blk .{ .x = b.x + b.w * 0.8, .y = b.y + b.h / 2 };
+            },
+            .label => label_point,
+            .popover_over_field => popoverOverField(t) orelse {
+                std.debug.print("  the popover no longer covers the field\n", .{});
+                wrong += 1;
+                continue;
+            },
+            .field_text => blk: {
+                const i = std.mem.indexOf(u8, editable.?.doc.text(), "ngang").?;
+                break :blk mid(editableRangeRect(t, .{ .start = i, .end = i + 1 }));
+            },
+        };
+
+        const el = sc.hitTest(p) orelse t.root();
+        const landed = switch (st.hits) {
+            .anything => true,
+            .check_box_caption => t.isWithin(el, agree.?.label),
+        };
+        const node = ui.focus.nodeAt(at, t, el);
+        if (ui.focus.onPress(at, node, opt)) |n| focused = n;
+        _ = press.down(at, node);
+        var released = node;
+        if (st.release_on_label) {
+            released = ui.focus.nodeAt(at, t, sc.hitTest(label_point) orelse t.root());
+            press.moved(at, released);
+        }
+        var fired = false;
+        if (press.up(at, released)) |b| {
+            fired = true;
+            _ = activate(t, b);
+        }
+
+        const want: ui.access.NodeId = switch (st.focus) {
+            .button => ok_button.?.node,
+            .check_box => agree.?.node,
+            .field => editable_node,
+        };
+        const ok = landed and focused == want and fired == st.fired and
+            agree.?.checked == st.checked and
+            at.get(agree.?.node).?.state.checked == st.checked and
+            ok_button.?.state.disabled == st.off and
+            at.get(ok_button.?.node).?.state.disabled == st.off;
+        if (!ok) wrong += 1;
+        std.debug.print("  {s:<11}{t:<19} -> focus {t:<9} fired={} checked={} button_off={} -- {s}\n", .{
+            if (st.release_on_label) "let go off" else "click",
+            st.where,
+            st.focus,
+            st.fired,
+            st.checked,
+            st.off,
+            if (ok) "ok" else "WRONG",
+        });
+    }
+    return wrong;
+}
+
+fn mid(r: ui.Rect) ui.Point {
+    return .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 };
 }
 
 /// A picture of the check box in the four states `docs/demo.png` cannot

@@ -13,7 +13,7 @@ A declarative GPU UI toolkit for Zig.
 
 ```sh
 zig build test                           # 289 tests, no platform dependencies
-zig build demo                           # renders docs/demo.png in software
+zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 28 tests, needs a font installed
 zig build test-input                     # 17 tests, needs xkbcommon and a layout
@@ -2034,14 +2034,56 @@ Adding the accessibility tree to the still demo changes no pixel — `add`
 records a node and touches neither layout nor paint — and that was measured
 before the check box went in: the same `docs/demo.png`, byte for byte.
 
+### The pointer half, and both platforms' rules, also with no window
+
+`scene.hitTest` answers from the scene that was built to draw the picture
+above, and `focus.nodeAt`, `focus.onPress` and `focus.Press` are pure over the
+two trees. So the pointer steps can be taken here too — and taken **twice**,
+because the two scripts disagree on purpose: in GTK a click on a control
+focuses it, and on a Mac it presses it and leaves the keyboard where it was.
+That is one boolean in `focus.Options`, and two scripts that cannot both run
+on one machine, but both can be checked on either:
+
+```
+the pointer half, GTK's rules (a click focuses what it presses):
+  click      button              -> focus button    fired=true  checked=true  button_off=false -- ok
+  let go off button              -> focus button    fired=false checked=true  button_off=false -- ok
+  click      label               -> focus button    fired=false checked=true  button_off=false -- ok
+  click      check_box           -> focus check_box fired=true  checked=false button_off=true  -- ok
+  click      button              -> focus check_box fired=false checked=false button_off=true  -- ok
+  click      check_box           -> focus check_box fired=true  checked=true  button_off=false -- ok
+  click      popover_over_field  -> focus check_box fired=false checked=true  button_off=false -- ok
+  click      field_text          -> focus field     fired=false checked=true  button_off=false -- ok
+the pointer half, a Mac's rules (a click presses without focusing):
+  click      button              -> focus field     fired=true  checked=true  button_off=false -- ok
+  ...
+  click      check_box           -> focus field     fired=true  checked=false button_off=true  -- ok
+```
+
+The fifth line of each is a click on the button the line before it disabled:
+nothing arms, nothing fires, and **focus does not fall through it** onto
+whatever is behind. The seventh goes through the popover's own body onto the
+field underneath, and the field does not take focus, because the press is the
+popover's.
+
+One honest limit, and one thing done about it. This checks that the interface
+and the focus layer behave as the scripts claim; it does not check the
+scripts' own driving code, so a step that clicked the wrong point would still
+be wrong. The point most likely to be wrong is the one on the check box, whose
+comment in both scripts says it lands on the *caption* and not on the square —
+so the walk asserts that, with the same formula the scripts use. Moving it
+from 0.8 of the width to 0.1 makes two steps report `WRONG` and
+`zig build demo` fail, which is how I know the assertion is not vacuous.
+
 ### What is still not verified
 
-The scripts themselves. `zig build window --focus` grew from 13 steps to 23 and
-the macOS one from 11 to 20, including the pointer half this cannot reach: a
-click on the check box's caption toggling it, a click on the button it
-disabled pressing nothing and moving no focus, and on a Mac both of those
-leaving focus in the field. **Neither script has been run.** The keyboard half
-above is checked; the pointer half is written and compiled and nothing more.
+Four things, all of which need a window: the compositor deciding which surface
+a click belongs to and delivering it, the input method attaching to the field
+and letting go of it, the timing that turns two clicks into a double-click and
+a third into a single one, and the pixels. `zig build window --focus` grew
+from 13 steps to 23 and the macOS one from 11 to 20, and neither has been run;
+what the two walks above cover is every step of both that is a question about
+the trees rather than about the compositor.
 
 ## The Vulkan backend
 
@@ -2222,8 +2264,11 @@ wrap every 49 days is still one.
 
 > **These two captures are of the thirteen-step script**, run when this
 > repository had one control in that popover. Adding a check box took it to
-> twenty-three steps, and that version has not been run — see
-> [The check box in the demo](#the-check-box-in-the-demo-and-a-tab-order-checked-with-no-window).
+> twenty-three steps, and that version has not been run in a window — every
+> step of it that is a question about the trees rather than about the
+> compositor is checked by
+> [the two walks](#the-pointer-half-and-both-platforms-rules-also-with-no-window)
+> that `zig build demo` runs instead.
 
 ```
   Tab moves focus to the button, and the input method lets go of the field -- ok
@@ -2988,7 +3033,10 @@ that composing again after Shift+Tab shows it came back:
 
 > **This capture is of the eleven-step script**, from before the popover had a
 > check box in it. It is twenty steps now, and that version has not been run
-> on a Mac.
+> on a Mac — though its distinctive rule, that a click presses a control
+> without focusing it, is checked on Linux by
+> [the pointer walk](#the-pointer-half-and-both-platforms-rules-also-with-no-window),
+> which runs `focus.Options.mac` over the same interface.
 
 ```
   Tab moves focus to the button -- ok
