@@ -313,7 +313,10 @@ pub const Window = struct {
     /// Left-button and key events the compositor itself sent, as against the
     /// ones a test fed in: how a test that goes through the compositor shows
     /// that it did.
-    from_compositor: struct { buttons: u32 = 0, keys: u32 = 0 } = .{},
+    /// `axes` are the scroll distances, `notches` the `axis_discrete` events
+    /// sent alongside a wheel's (counted and not acted on: see `ptrAxis`),
+    /// and `stops` a touchpad's fingers lifted.
+    from_compositor: struct { buttons: u32 = 0, keys: u32 = 0, axes: u32 = 0, notches: u32 = 0, stops: u32 = 0 } = .{},
 
     // --- the cursor ---
     //
@@ -1257,6 +1260,7 @@ fn ptrAxis(
     value: c.wl_fixed_t,
 ) callconv(.c) void {
     const self: *Window = @ptrCast(@alignCast(data.?));
+    self.from_compositor.axes += 1;
     const v = fixedToFloat(value);
     switch (axis) {
         c.WL_POINTER_AXIS_VERTICAL_SCROLL => self.scroll_y += v,
@@ -1266,8 +1270,16 @@ fn ptrAxis(
 }
 fn ptrFrame(_: ?*anyopaque, _: ?*c.struct_wl_pointer) callconv(.c) void {}
 fn ptrAxisSource(_: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32) callconv(.c) void {}
-fn ptrAxisStop(_: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, _: u32) callconv(.c) void {}
-fn ptrAxisDiscrete(_: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, _: i32) callconv(.c) void {}
+/// Fingers lifted from a touchpad. Where kinetic scrolling would start, which
+/// this does not do: the distance already came as `axis`.
+fn ptrAxisStop(data: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, _: u32) callconv(.c) void {
+    const self: *Window = @ptrCast(@alignCast(data.?));
+    self.from_compositor.stops += 1;
+}
+fn ptrAxisDiscrete(data: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, _: i32) callconv(.c) void {
+    const self: *Window = @ptrCast(@alignCast(data.?));
+    self.from_compositor.notches += 1;
+}
 
 /// Every member is filled, including the ones this window has no use for.
 /// libwayland calls whatever pointer is in the slot when the event arrives, so
@@ -1776,6 +1788,33 @@ test "a double-click arrives counted, and a drag between press and release" {
     try testing.expectEqual(@as(u32, 2), second.clicks);
     try testing.expectEqual(ui.pointer.Kind.up, w.buttons.pop().?.kind);
     try testing.expectEqual(@as(?ui.PointerEvent, null), w.buttons.pop());
+}
+
+test "a wheel's notch scrolls by its distance once, and a touchpad's fractions are kept" {
+    var w: Window = .{ .gpa = testing.allocator, .display = undefined, .width = 100, .height = 100 };
+    const v = c.WL_POINTER_AXIS_VERTICAL_SCROLL;
+    // What a compositor sends for a notch to a version 5 pointer: the source,
+    // the notch counted, and the distance.
+    ptrAxisSource(&w, null, c.WL_POINTER_AXIS_SOURCE_WHEEL);
+    ptrAxisDiscrete(&w, null, v, 1);
+    ptrAxis(&w, null, 0, v, 15 * 256);
+    ptrFrame(&w, null);
+    ptrAxisDiscrete(&w, null, v, -1);
+    ptrAxis(&w, null, 0, v, -15 * 256);
+    ptrAxisDiscrete(&w, null, v, 1);
+    ptrAxis(&w, null, 0, v, 15 * 256);
+    try testing.expectEqual(ui.Point{ .x = 0, .y = 15 }, w.takeScroll());
+    try testing.expectEqual(ui.Point{ .x = 0, .y = 0 }, w.takeScroll());
+    // Two fingers: 2.5, then a 256th of a unit -- the smallest a wl_fixed
+    // holds -- sideways, then lifted.
+    ptrAxisSource(&w, null, c.WL_POINTER_AXIS_SOURCE_FINGER);
+    ptrAxis(&w, null, 0, v, 640);
+    ptrAxis(&w, null, 0, c.WL_POINTER_AXIS_HORIZONTAL_SCROLL, 1);
+    ptrAxisStop(&w, null, 0, v);
+    try testing.expectEqual(ui.Point{ .x = 1.0 / 256.0, .y = 2.5 }, w.takeScroll());
+    try testing.expectEqual(@as(u32, 5), w.from_compositor.axes);
+    try testing.expectEqual(@as(u32, 3), w.from_compositor.notches);
+    try testing.expectEqual(@as(u32, 1), w.from_compositor.stops);
 }
 
 test "a cursor is named by the CSS name a theme is asked for first" {

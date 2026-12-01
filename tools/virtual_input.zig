@@ -5,7 +5,7 @@
 //! gets a `wl_pointer` or a `wl_keyboard` and nothing about input can be
 //! tested through the compositor. Creating the two devices gives the seat
 //! both: the window is sent the capabilities, makes its objects, and from
-//! then on is entered, moved over, clicked and typed into by whatever this
+//! then on is entered, moved over, clicked, scrolled and typed into by whatever this
 //! sends -- delivered by the compositor, as a mouse's and a keyboard's events
 //! would be.
 //!
@@ -42,6 +42,14 @@ pub const key = struct {
     pub const down: u32 = 108;
 };
 const btn_left: u32 = 0x110;
+
+/// `wl_pointer.axis`'s numbers.
+pub const Axis = enum(u32) { vertical = 0, horizontal = 1 };
+
+/// A wl_fixed_t: 24.8, to the nearest 256th.
+fn fixed(v: f32) i32 {
+    return @intFromFloat(@round(v * 256));
+}
 
 pub const Options = struct {
     keyboard: bool = false,
@@ -145,6 +153,40 @@ pub const VirtualInput = struct {
         const p = self.pointer orelse return;
         self.ms = ms;
         c.zwlr_virtual_pointer_v1_button(p, ms, btn_left, if (down) c.WL_POINTER_BUTTON_STATE_PRESSED else c.WL_POINTER_BUTTON_STATE_RELEASED);
+        c.zwlr_virtual_pointer_v1_frame(p);
+        _ = c.wl_display_roundtrip(self.display);
+    }
+
+    /// `notches` turns of a wheel, `step` surface units each, a frame per
+    /// notch as a mouse sends them; negative is up, or left. Sent with
+    /// `axis_discrete`, so the compositor passes on the notch as well as the
+    /// distance -- which is the pair a window must not count twice.
+    pub fn wheel(self: *VirtualInput, axis: Axis, notches: i32, step: f32) void {
+        const p = self.pointer orelse return;
+        const dir: i32 = if (notches < 0) -1 else 1;
+        var n = @abs(notches);
+        while (n > 0) : (n -= 1) {
+            self.ms += 1;
+            c.zwlr_virtual_pointer_v1_axis_source(p, c.WL_POINTER_AXIS_SOURCE_WHEEL);
+            c.zwlr_virtual_pointer_v1_axis_discrete(p, self.ms, @backingInt(axis), fixed(step * @as(f32, @floatFromInt(dir))), dir);
+            c.zwlr_virtual_pointer_v1_frame(p);
+        }
+        _ = c.wl_display_roundtrip(self.display);
+    }
+
+    /// Two fingers on a touchpad: `distances` in surface units, a frame each,
+    /// then the fingers lifted. No notches: a touchpad has none.
+    pub fn swipe(self: *VirtualInput, axis: Axis, distances: []const f32) void {
+        const p = self.pointer orelse return;
+        for (distances) |d| {
+            self.ms += 1;
+            c.zwlr_virtual_pointer_v1_axis_source(p, c.WL_POINTER_AXIS_SOURCE_FINGER);
+            c.zwlr_virtual_pointer_v1_axis(p, self.ms, @backingInt(axis), fixed(d));
+            c.zwlr_virtual_pointer_v1_frame(p);
+        }
+        self.ms += 1;
+        c.zwlr_virtual_pointer_v1_axis_source(p, c.WL_POINTER_AXIS_SOURCE_FINGER);
+        c.zwlr_virtual_pointer_v1_axis_stop(p, self.ms, @backingInt(axis));
         c.zwlr_virtual_pointer_v1_frame(p);
         _ = c.wl_display_roundtrip(self.display);
     }

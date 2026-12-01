@@ -484,6 +484,40 @@ const Driver = struct {
     }
 };
 
+/// `--scroll --virtual`: the wheel and a touchpad through the compositor,
+/// each step checked by where the list is afterwards, by what the window was
+/// sent, and by which box the wheel found under the pointer. The distances
+/// are surface units at every scale, as the protocol says, so the expected
+/// offsets are the same at 1.5 as at 1.
+const WheelStep = struct {
+    what: []const u8,
+    over: enum { list, button } = .list,
+    act: union(enum) {
+        /// Notches down, 15 units each: libinput's figure for a mouse, and
+        /// what sway passes on for one.
+        wheel: i32,
+        /// Notches to the right.
+        sideways: i32,
+        /// A touchpad's distances, then its fingers lifted.
+        swipe: []const f32,
+    },
+    /// The list's offset after the step, or null for the end of it.
+    expect: ?f32,
+};
+
+const notch: f32 = 15;
+const wheel_steps = [_]WheelStep{
+    .{ .what = "a notch of the wheel down, over the list", .act = .{ .wheel = 1 }, .expect = 15 },
+    .{ .what = "three notches between two frames, added up", .act = .{ .wheel = 3 }, .expect = 60 },
+    .{ .what = "a notch back up", .act = .{ .wheel = -1 }, .expect = 45 },
+    // Down to a 256th of a unit, the smallest a wl_fixed holds.
+    .{ .what = "two fingers on a touchpad, in fractions of a unit", .act = .{ .swipe = &.{ 2.5, 3.75, 0.25, 1.0 / 256.0 } }, .expect = 51.5 + 1.0 / 256.0 },
+    .{ .what = "the wheel over the OK button, where nothing scrolls", .over = .button, .act = .{ .wheel = 2 }, .expect = 51.5 + 1.0 / 256.0 },
+    .{ .what = "sideways over the list, which has nothing to the side", .act = .{ .sideways = 2 }, .expect = 51.5 + 1.0 / 256.0 },
+    .{ .what = "far past the end", .act = .{ .wheel = 300 }, .expect = null },
+    .{ .what = "and far back past the top", .act = .{ .wheel = -400 }, .expect = 0 },
+};
+
 /// `--cursor`, through the compositor: the Mac's script, less the step that
 /// sets a cursor behind the window's back -- on Wayland nothing can, the image
 /// is the client's while it has the pointer. Each step is checked three ways:
@@ -648,12 +682,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // the cursor the compositor draws for the shape named, against the
         // theme's image attached by the window, as the compositor shows each.
         if (std.mem.eql(u8, a, "--cursor-shape")) cursor_shape_test = true;
-        // With `--focus`: the input goes through the compositor from a
-        // virtual pointer and keyboard (wlroots' protocols; sway has them).
+        // With `--focus` or `--scroll`: the input goes through the
+        // compositor from a virtual pointer and keyboard (wlroots'
+        // protocols; sway has them).
         if (std.mem.eql(u8, a, "--virtual")) virtual = true;
         // Attach the theme's images even where the shape could be named.
         if (std.mem.eql(u8, a, "--no-cursor-shape")) cursor_shape = false;
     }
+    // With `--virtual`, `--scroll` is a script through the compositor, each
+    // step checked, rather than a count of steps fed to the window.
+    const wheel_test = scroll_test > 0 and virtual;
+    if (wheel_test) scroll_test = 0;
     if (cursor_test and !vnc) {
         std.debug.print("--cursor needs --vnc: without a compositor's seat there is no pointer to have an image\n", .{});
         return error.CursorNeedsVnc;
@@ -869,6 +908,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var focus_before: std.ArrayList(u8) = .empty;
     defer focus_before.deinit(gpa);
     var focus_sel: [2]usize = .{ 0, 0 };
+    var wheel_at: usize = 0;
+    var wheel_wrong: u32 = 0;
+    // The box the last wheel event was given to, 0 for none; `unset` until
+    // one arrives.
+    const unset = std.math.maxInt(ui.Index) - 1;
+    var wheel_target: ui.Index = unset;
+    var wheel_sent: @TypeOf(win.from_compositor) = .{};
     var cursor_at: usize = 0;
     var cursor_wrong: u32 = 0;
     // The image the compositor showed for each shape the first time, which
@@ -924,6 +970,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // changed no text still has to do.
     var rewrap = false;
     var scrolls: u64 = 0;
+    var scroll_sent: u64 = 0;
     var scroll_ns_total: u64 = 0;
 
     while (!win.closed) {
@@ -944,7 +991,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 capture_at = frames + 9;
             }
             scale_changes_seen = win.scale_changes;
+            // Where the list was scrolled to, in layout units, put back after
+            // a rebuild: a new tree starts at the top, and a list that jumps
+            // there when the window moves to another display is a bug a
+            // person sees. Units and not pixels, because units are what the
+            // content is laid out in at either scale -- give or take the
+            // rounding of a font's metrics to the pixel, which the clamp in
+            // `scrollBy` absorbs.
+            var kept_scroll: ?ui.Point = null;
             if (win.scale != fonts_scale) {
+                const ls = t.style(demo.list_panel);
+                kept_scroll = .{ .x = ls.scroll_x, .y = ls.scroll_y };
                 // Onto an output of another scale. The runs in the tree were
                 // shaped for the old one and their bitmaps are the wrong
                 // size, so the fonts, the atlas and the tree all go, as on a
@@ -972,6 +1029,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 rebuilds += 1;
             }
             t.layout(viewport(win));
+            if (kept_scroll) |k| _ = try t.scrollBy(demo.list_panel, k.x, k.y);
             relayouts += 1;
             rewrap = true;
             // The hover highlight belongs to an element that may no longer be
@@ -1203,6 +1261,68 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     win.from_compositor.buttons, win.from_compositor.keys,
                 });
                 if (focus_wrong > 0) return error.FocusScriptDiverged;
+                break;
+            }
+        }
+
+        // `--scroll --virtual`: a step every eight frames from the
+        // twentieth, each checked when the next is due.
+        if (wheel_test and frames >= 20 and frames % 8 == 4) {
+            const lb = t.bounds(demo.list_panel);
+            const list_style = t.style(demo.list_panel);
+            if (wheel_at == 0 and t.scrollTargetAt(.{ .x = lb.x + lb.w * 0.4, .y = lb.y + lb.h / 2 }) != demo.list_panel) {
+                // A window as big as a 1080p output has room for the whole
+                // list: there is nothing to scroll and nothing to test.
+                std.debug.print("--scroll: the list fits in a {d}x{d} window; give the output fewer units (900x560 is the demo's size)\n", .{ win.width, win.height });
+                return error.ListFitsTheWindow;
+            }
+            if (wheel_at > 0) {
+                const st = wheel_steps[wheel_at - 1];
+                const got = win.from_compositor;
+                const want_axes: u32, const want_notches: u32, const want_stops: u32 = switch (st.act) {
+                    .wheel, .sideways => |n| .{ @abs(n), @abs(n), 0 },
+                    .swipe => |d| .{ @intCast(d.len), 0, 1 },
+                };
+                const pad = list_style.padding;
+                const end = t.scrollExtent(demo.list_panel).h - (lb.h - pad * 2);
+                const want_y = st.expect orelse end;
+                const want_target: ui.Index = if (st.over == .list) demo.list_panel else 0;
+                const ok = @abs(list_style.scroll_y - want_y) < 1e-4 and list_style.scroll_x == 0 and
+                    got.axes - wheel_sent.axes == want_axes and
+                    got.notches - wheel_sent.notches == want_notches and
+                    got.stops - wheel_sent.stops == want_stops and
+                    wheel_target == want_target;
+                if (!ok) wheel_wrong += 1;
+                std.debug.print("  {s} -- {s}: at {d}, want {d}; {d} axis, {d} discrete, {d} stop events; given to {s}\n", .{
+                    st.what,                      if (ok) "ok" else "WRONG",
+                    list_style.scroll_y,          want_y,
+                    got.axes - wheel_sent.axes,   got.notches - wheel_sent.notches,
+                    got.stops - wheel_sent.stops, if (wheel_target == demo.list_panel) "the list" else if (wheel_target == 0) "nothing" else if (wheel_target == unset) "(no wheel arrived)" else "another box",
+                });
+            }
+            if (wheel_at < wheel_steps.len) {
+                const st = wheel_steps[wheel_at];
+                const vi = driver.virt.?;
+                const bb = t.bounds(demo.ok_button.?.box);
+                // Left of the middle, clear of the scroll bar on the right.
+                const at: ui.Point = switch (st.over) {
+                    .list => .{ .x = lb.x + lb.w * 0.4, .y = lb.y + lb.h / 2 },
+                    .button => .{ .x = bb.x + bb.w / 2, .y = bb.y + bb.h / 2 },
+                };
+                try driver.move(at);
+                wheel_sent = win.from_compositor;
+                wheel_target = unset;
+                switch (st.act) {
+                    .wheel => |n| vi.wheel(.vertical, n, notch),
+                    .sideways => |n| vi.wheel(.horizontal, n, notch),
+                    .swipe => |d| vi.swipe(.vertical, d),
+                }
+                wheel_at += 1;
+            } else {
+                std.debug.print("{d} steps, {d} wrong; from the compositor: {d} axis, {d} discrete, {d} stop events\n", .{
+                    wheel_steps.len, wheel_wrong, win.from_compositor.axes, win.from_compositor.notches, win.from_compositor.stops,
+                });
+                if (wheel_wrong > 0) return error.WheelScriptDiverged;
                 break;
             }
         }
@@ -1553,8 +1673,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // a touchpad's smooth scrolling arrives as a distance and a wheel's
         // notch as whatever that compositor calls a notch, and neither is
         // this program's business to reinterpret.
-        if (scroll_test > 0 and frames % 2 == 0 and scrolls < scroll_test) {
-            win.scroll_y += if ((scrolls / 20) % 2 == 0) @as(f32, 12) else @as(f32, -12);
+        //
+        // Twenty steps down and twenty up, counted as sent and not as moved:
+        // counted as moved, a step that met the top was never counted, the
+        // direction never turned, and the test ran until it was killed --
+        // which is what a tree rebuilt at another scale, and so put back at
+        // the top, did to it under sway.
+        if (scroll_test > 0 and frames % 2 == 0 and scroll_sent < scroll_test) {
+            win.scroll_y += if ((scroll_sent / 20) % 2 == 0) @as(f32, 12) else @as(f32, -12);
+            scroll_sent += 1;
         }
         const wheel = win.takeScroll();
         if (wheel.x != 0 or wheel.y != 0) {
@@ -1562,6 +1689,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 demo.list_panel
             else
                 t.scrollTargetAt(.{ .x = win.pointer_x, .y = win.pointer_y });
+            wheel_target = target;
             if (target != 0 and target != std.math.maxInt(ui.Index)) {
                 const s0 = nowNs();
                 const moved = try t.scrollBy(target, wheel.x, wheel.y);
@@ -1699,7 +1827,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             }
         }
         if (sweep > 0 and frames >= sweep) break;
-        if (scroll_test > 0 and scrolls >= scroll_test) break;
+        if (scroll_test > 0 and scroll_sent >= scroll_test) break;
         // Long enough after the last scripted keystroke for the frame it
         // produced to have been presented.
         if (type_test and script_at >= script.len and win.keys.len() == 0 and frames >= script.len * 4 + 20) break;

@@ -1042,7 +1042,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 if (e == mtl.Error.SurfaceHasNoArea) continue;
                 return e;
             };
+            // The list's offset, put back after a rebuild, which starts a new
+            // tree at the top: in layout units, clamped by `scrollBy`, as in
+            // `window_demo.zig`, where `--scroll --virtual` checks it.
+            var kept_scroll: ?ui.Point = null;
             if (win.scale != fonts_scale) {
+                const ls = t.style(demo.list_panel);
+                kept_scroll = .{ .x = ls.scroll_x, .y = ls.scroll_y };
                 // A different display. The runs in the tree were shaped for
                 // the old one and their bitmaps are the wrong size, so the
                 // fonts, the atlas and the text all go. The tree is rebuilt
@@ -1074,6 +1080,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 scene.setPixelScale(win.scale);
             }
             t.layout(viewport(win));
+            if (kept_scroll) |k| _ = try t.scrollBy(demo.list_panel, k.x, k.y);
             // A new width is new lines. Wrapped to it and laid out again,
             // before the hover test below reads any bounds.
             try field.refresh();

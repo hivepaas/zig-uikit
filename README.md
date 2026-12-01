@@ -16,7 +16,7 @@ zig build test                           # 307 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 28 tests, needs a font installed
-zig build test-input                     # 21 tests, needs xkbcommon and a layout
+zig build test-input                     # 22 tests, needs xkbcommon and a layout
 zig build check-macos                    # type-checks the macOS sources, from Linux
 zig build test-gpu                       # Vulkan: 11 tests; Metal: 11 tests
 zig build gpu-demo                       # renders on the GPU, diffs against the reference
@@ -27,7 +27,8 @@ zig build a11y-probe                     # drives the accessibility bridge with 
 `window` takes `--capture`, `--sweep`, `--type`, `--scroll` and
 `--a11y-events`; `--type` scripts a sequence of keystrokes through the editable
 field and `--scroll` a run of wheel steps through the list, each reporting what
-it cost. The last two steps follow the target: Vulkan and Wayland on
+it cost (with `--virtual`, under sway, a checked script through the
+compositor instead: see "The wheel through sway"). The last two steps follow the target: Vulkan and Wayland on
 Linux, Metal and AppKit on macOS. `test-input` is Linux-only, and so is the
 AT-SPI bridge, which the window starts if an accessibility bus is there and
 runs without if it is not.
@@ -2953,6 +2954,78 @@ All 29 steps pass at 1, 1.25, 1.5, 1.75 and 2. Three ways of breaking it:
 - The point multiplied by the scale, as VNC needs, at 1.5: all ten steps
   that click fail.
 
+### The wheel through sway
+
+`--scroll` fed the window's scroll total directly and named the list as the
+target, so neither the compositor's events nor the question "what is under
+the pointer" was ever tested. With `--virtual` it is an eight-step script
+through the same virtual pointer, each step checked three ways:
+
+- where the list ended up;
+- how many `axis`, `axis_discrete` and `axis_stop` events the window was sent;
+- which box `Tree.scrollTargetAt` found under the pointer.
+
+A wheel's notch is sent the way a mouse sends it, as 15 units with
+`axis_discrete`, one frame per notch. The compositor then passes on both the
+distance and the notch, and the window must act on only one of them. A
+touchpad sends distances with no notches, down to a 256th of a unit (the
+smallest step a `wl_fixed` holds), and then `axis_stop`. The distances are in
+surface units at every scale, so the expected offsets are the same at 1.5 as
+at 1.
+
+```
+  a notch of the wheel down, over the list -- ok: at 15, want 15; 1 axis, 1 discrete, 0 stop events; given to the list
+  three notches between two frames, added up -- ok: at 60, want 60; 3 axis, 3 discrete, 0 stop events; given to the list
+  a notch back up -- ok: at 45, want 45; 1 axis, 1 discrete, 0 stop events; given to the list
+  two fingers on a touchpad, in fractions of a unit -- ok: at 51.503906, want 51.503906; 4 axis, 0 discrete, 1 stop events; given to the list
+  the wheel over the OK button, where nothing scrolls -- ok: at 51.503906, want 51.503906; 2 axis, 2 discrete, 0 stop events; given to nothing
+  sideways over the list, which has nothing to the side -- ok: at 51.503906, want 51.503906; 2 axis, 2 discrete, 0 stop events; given to the list
+  far past the end -- ok: at 429, want 429; 300 axis, 300 discrete, 0 stop events; given to the list
+  and far back past the top -- ok: at 0, want 0; 400 axis, 400 discrete, 0 stop events; given to the list
+8 steps, 0 wrong; from the compositor: 713 axis, 709 discrete, 1 stop events
+```
+
+The output above is from scale 1.5. All eight steps pass at 1, 1.25, 1.5,
+1.75 and 2. The output has to be 900x560 surface units (`resolution
+1350x840 scale 1.5`, and so on): at 1080p the whole list fits, there is
+nothing to scroll, and the script says so and stops. Each of these ways of
+breaking it fails where it should:
+
+| Broken how | Steps that fail |
+|---|---|
+| `axis_discrete` acted on as well, so a notch counts twice | 6 of 8 (the two that hit the ends still pass) |
+| The distance rounded to whole units | 3: the touchpad step, and the two after it that check the same offset |
+| The distance multiplied by the scale | none at 1; 6 at 1.5 |
+| The list named as the target, as the old `--scroll` did | 2: over the button, the list scrolls anyway |
+
+**Two bugs in the old `--scroll` came out of this.** Run directly under sway
+at 1.5, it never finished:
+
+1. The demo rebuilds the tree when the scale changes, and a new tree starts at
+   the top. The list jumped from 228 to 0 when the window went from the
+   integer guess to the fractional scale.
+2. The script turned its direction every twenty steps that *moved* the list.
+   A step that met the top did not move it, so the count stopped and the
+   script kept scrolling up forever.
+
+The rebuild now puts the list's offset back, in layout units and clamped by
+`scrollBy`. The script counts the steps it sends. To show that the offset is
+kept, the wheel script was run with the scale changed live, from 1.5 to 2,
+with the resolution changed as well so the window stays 900x560 units. All
+eight steps pass. With the offset not put back, 5, 3 or 1 steps fail,
+depending on which step the change landed in. The Mac window rebuilds its
+tree in the same way when it moves to another display, and now keeps the
+offset in the same way. That change compiles, but has not been run: the Mac
+here has only one display.
+
+The list's end is not the same at every scale: 423 units at 1, 429 at 1.5,
+436 at 2, in the same 900x560 window. A font is opened at `round(13 x
+scale)` pixels and FreeType rounds its metrics to whole pixels. A line's
+height in units therefore differs a little from scale to scale, and the
+difference adds up over the rows. The script works out the end from the tree,
+so this does not affect it, but the layout in units depends slightly on the
+scale.
+
 ## A check that was not checking
 
 Commits from the Linux machine kept saying "every Zig source compiles; only
@@ -3775,8 +3848,11 @@ clients.
 - Cursor shapes beyond the two the toolkit asks for. Attaching again on a
   second `enter` is written and not exercised: the window fills the output
   under both compositors here, so the pointer never leaves it.
-- The wheel under sway. The virtual pointer can send it, and `--scroll`
-  still feeds the window directly.
+- Kinetic scrolling. `axis_stop` is counted and nothing starts from it. The
+  wheel through VNC (buttons 4 and 5) is not scripted either.
+- Layout in units that is the same at every scale. Font metrics are rounded
+  to whole pixels at the scaled size, so the demo's list is 13 units longer
+  at 2 than at 1 (see "The wheel through sway").
 - A first frame at the fractional scale. sway sends the scale only once the
   surface is on an output, so the first frame is drawn at the integer guess
   and the tree is rebuilt once.
