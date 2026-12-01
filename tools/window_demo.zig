@@ -430,12 +430,17 @@ const Driver = struct {
         try self.button(false, ms + 40);
     }
 
-    /// A key, as the window's event or as the keysym a VNC viewer sends.
+    /// A key, as the window's event or as what a VNC viewer sends: the
+    /// keysym, or with Shift held the key codes, since Weston drops a Shift
+    /// sent as a keysym (see `rfb.Client.key`).
     fn key(self: *Driver, ev: ui.KeyEvent, sym: u32) !void {
         const v = self.vnc orelse return self.win.keys.push(ev);
-        if (ev.mods.shift) try v.key(rfb.keysym.shift_l, true);
-        try v.tap(sym);
-        if (ev.mods.shift) try v.key(rfb.keysym.shift_l, false);
+        if (!ev.mods.shift) return v.tap(sym);
+        const code = rfb.codeFor(sym) orelse return error.NoKeyCodeForShiftedKey;
+        try v.keyCode(rfb.keycode.left_shift, rfb.keysym.shift_l, true);
+        try v.keyCode(code, sym, true);
+        try v.keyCode(code, sym, false);
+        try v.keyCode(rfb.keycode.left_shift, rfb.keysym.shift_l, false);
     }
 
     /// Lets `ms` go by -- for real through the compositor, whose clock is
@@ -741,6 +746,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var driver: Driver = .{ .win = win, .vnc = if (vnc_client) |*v| v else null };
     var focus_at: usize = 0;
     var focus_wrong: u32 = 0;
+    // Tabs handled with Shift held. Counted because a Shift that never
+    // arrives can still land focus in the right place: from the last control
+    // in the order, a plain Tab wraps round to where Shift-Tab goes. Through
+    // VNC that is what happened, and the step passed.
+    var back_tabs: u32 = 0;
     // The text before a step that must not change it, and the selection
     // before one that must not move it.
     var focus_before: std.ArrayList(u8) = .empty;
@@ -927,13 +937,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     1 => on_check and !checked and btn_off and focus.activated == 1 and same_text,
                     2 => on_field,
                     3 => on_field and typed_one,
-                    4 => on_check,
+                    4 => on_check and back_tabs == 1,
                     5 => on_check and checked and !btn_off and focus.activated == 2 and same_text,
                     6 => on_button,
                     7 => focus.activated == 3 and same_text,
                     8 => same_text,
-                    9 => on_check,
-                    10 => on_field,
+                    9 => on_check and back_tabs == 2,
+                    10 => on_field and back_tabs == 3,
                     11 => on_field and typed_one,
                     12 => focus.activated == 4 and on_button,
                     13 => focus.activated == 4 and on_button,
@@ -1175,6 +1185,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 break;
             }
             if (ev.key == .tab and !ev.mods.anyAccel()) {
+                if (ev.mods.shift) back_tabs += 1;
                 if (ui.focus.next(&ax, focus.node, ev.mods.shift, Focus.options)) |n| focus.set(n);
                 continue;
             }

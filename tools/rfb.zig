@@ -1,8 +1,7 @@
-//! Just enough of an RFB (VNC) client to send a compositor input and see its
-//! pointer: the handshake, Apple Diffie-Hellman authentication, pointer and
-//! key events, and the cursor pseudo-encoding. No framebuffer: the one
-//! picture asked for is a single pixel, as the price of hearing about the
-//! cursor.
+//! Just enough of an RFB (VNC) client to send a compositor input and see what
+//! it shows: the handshake, Apple Diffie-Hellman authentication, pointer and
+//! key events (by keysym, and by key code for Shift), the cursor
+//! pseudo-encoding, and the picture in raw encoding (`readFrame`).
 //!
 //! It exists so that a test can put input into a Wayland window the way a
 //! person does -- through the compositor, which decides which surface it
@@ -59,6 +58,8 @@ pub const Error = error{
     /// A server message this client does not read, which leaves the rest of
     /// the stream unreadable.
     Unexpected,
+    /// `keyCode` on a server that has not said it takes key codes.
+    NoKeyCodes,
 };
 
 /// X keysyms for the keys a test presses.
@@ -68,8 +69,28 @@ pub const keysym = struct {
     pub const escape: u32 = 0xff1b;
 };
 
+/// Key codes, for `keyCode`. The QEMU extended key event carries a "qnum",
+/// which is the PC's XT scan code; below 0x54 that is also the Linux evdev
+/// number, which is what neatvnc turns it into on the way to Weston.
+pub const keycode = struct {
+    pub const tab: u32 = 15;
+    pub const left_shift: u32 = 42;
+};
+
+/// The key code for a keysym, for the keysyms `keycode` has.
+pub fn codeFor(sym: u32) ?u32 {
+    return switch (sym) {
+        keysym.tab => keycode.tab,
+        keysym.shift_l => keycode.left_shift,
+        else => null,
+    };
+}
+
 const encoding_raw: i32 = 0;
 const encoding_cursor: i32 = -239;
+/// The QEMU extended key event: the client may send key codes as well as
+/// keysyms. See `keyCode`.
+const encoding_qemu_key: i32 = -258;
 
 /// How the server packs a pixel: from the handshake, and kept, since this
 /// client never asks for another.
@@ -141,6 +162,12 @@ pub const Client = struct {
     cursor: ?Cursor = null,
     /// Cursor images received.
     cursors: u32 = 0,
+    /// Whether `watchCursor` asked for the cursor, so that announcing the
+    /// encodings again keeps it.
+    cursor_watched: bool = false,
+    /// Whether the server confirmed the QEMU key event, which a client may
+    /// send only once it has.
+    key_codes: bool = false,
 
     /// Connects to `127.0.0.1:port` and logs in.
     pub fn open(port: u16, user: []const u8, password: []const u8) !Client {
@@ -190,6 +217,14 @@ pub const Client = struct {
             try c.recv(skip[0..k]);
             name_left -= @intCast(k);
         }
+        // The server confirms the QEMU key event with an empty rectangle of
+        // that encoding, in the first update it sends -- so one is asked
+        // for and read here, where nothing else is waiting on it. Left to
+        // the first `pollCursor`, it was the update that call read, and the
+        // cursor it was asking about came one update late.
+        try c.setEncodings();
+        try c.request(0, 0, 1, 1);
+        try c.readUpdate();
         return c;
     }
 
@@ -269,9 +304,28 @@ pub const Client = struct {
         try self.send(&msg);
     }
 
+    /// A key by keysym, the standard RFB key event.
+    ///
+    /// **Shift cannot be sent this way to Weston.** Its VNC backend drops the
+    /// Shift keysyms outright, citing RFC 6143 7.5.4, and presses Shift
+    /// itself only for keysyms its table marks as shifted -- capitals and
+    /// punctuation, not Tab. So Shift-Tab by keysym arrives as Tab. Use
+    /// `keyCode` for anything that has to be held with Shift.
     pub fn key(self: *Client, sym: u32, down: bool) !void {
         var msg: [8]u8 = .{ 4, @intFromBool(down), 0, 0, 0, 0, 0, 0 };
         std.mem.writeInt(u32, msg[4..8], sym, .big);
+        try self.send(&msg);
+    }
+
+    /// A key by key code, as the QEMU extended key event (message 255,
+    /// subtype 0). Weston passes it to the seat as a key with its modifier
+    /// state updated, as a keyboard's would be, so a Shift sent this way is
+    /// held. `code` is from `keycode`; `sym` is informational.
+    pub fn keyCode(self: *Client, code: u32, sym: u32, down: bool) !void {
+        if (!self.key_codes) return error.NoKeyCodes;
+        var msg: [12]u8 = .{ 255, 0, 0, @intFromBool(down), 0, 0, 0, 0, 0, 0, 0, 0 };
+        std.mem.writeInt(u32, msg[4..8], sym, .big);
+        std.mem.writeInt(u32, msg[8..12], code, .big);
         try self.send(&msg);
     }
 
@@ -279,10 +333,20 @@ pub const Client = struct {
     /// instead of drawing it into a framebuffer: the cursor pseudo-encoding,
     /// with raw as the one real encoding there has to be.
     pub fn watchCursor(self: *Client) !void {
-        var msg: [12]u8 = .{ 2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0 };
-        std.mem.writeInt(i32, msg[4..8], encoding_raw, .big);
-        std.mem.writeInt(i32, msg[8..12], encoding_cursor, .big);
-        try self.send(&msg);
+        self.cursor_watched = true;
+        try self.setEncodings();
+    }
+
+    /// SetEncodings replaces the list, so it is always sent whole: raw, the
+    /// QEMU key event (the client is to send one only once it has said it
+    /// may), and the cursor if it was asked for.
+    fn setEncodings(self: *Client) !void {
+        var msg: [16]u8 = .{ 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        const list = [_]i32{ encoding_raw, encoding_qemu_key, encoding_cursor };
+        const n: usize = if (self.cursor_watched) 3 else 2;
+        std.mem.writeInt(u16, msg[2..4], @intCast(n), .big);
+        for (list[0..n], 0..) |e, i| std.mem.writeInt(i32, msg[4 + i * 4 ..][0..4], e, .big);
+        try self.send(msg[0 .. 4 + n * 4]);
     }
 
     /// The cursor the server shows now.
@@ -375,6 +439,8 @@ pub const Client = struct {
                 self.cursor = .{ .hotspot_x = x, .hotspot_y = y, .width = w, .height = h, .drawn = drawn, .hash = hash.final() };
                 self.cursors += 1;
             },
+            // The server's yes to the QEMU key event: an empty rectangle.
+            encoding_qemu_key => self.key_codes = true,
             else => return error.Unexpected,
         }
     }

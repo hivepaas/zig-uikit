@@ -2442,8 +2442,9 @@ from the compositor: 18 button events, 10 key events
 The last line is how the run shows it went through the compositor: the
 listeners count what they receive, and the same script without `--vnc`
 reports 0 and 0. Nine clicks are eighteen button events; five keystrokes are
-ten key events, because Weston sends Shift as modifier state and not as a key
-of its own — Shift+Tab arrives as Tab with Shift held. The double-click step
+ten key events. That count was read here as Weston sending Shift as modifier
+state rather than as a key of its own. It was not: Weston dropped the Shift,
+and Shift+Tab arrived as a plain Tab (see "Shift never arrived", below). The double-click step
 now waits 100 ms for real and is counted on the compositor's timestamps, and
 with the interval set to 0 it fails, as the direct run does.
 
@@ -2485,6 +2486,52 @@ client no request that commits the preedit, so moving the caret out from under
 it would split the composition, and the honest options are to refuse or to
 disable and re-enable the input method and see what it does. Nothing here has
 an input method to try the second against.
+
+### Shift never arrived
+
+When the script grew to 23 steps, three of them failed through VNC and
+passed without it. They were the two Shift-Tabs after the button had focus,
+and the letter typed after them. Logging every `wl_keyboard` event showed
+why: the window never received Shift at all. There was no key 50 and no
+`modifiers` event after the first. Weston 14.0.2's VNC backend drops the
+Shift keysyms on purpose:
+
+```c
+/* Generally ignore shift state as per RFC6143 Section 7.5.4 */
+if (keysym == XKB_KEY_Shift_L || keysym == XKB_KEY_Shift_R)
+        return;
+```
+
+It presses Shift itself only for keysyms its table marks as shifted, which
+are capitals and punctuation, and Tab is not one. So no keysym sequence makes
+Shift-Tab. The first Shift-Tab step had always passed by coincidence. The
+field is the last control in Tab order, and from the last control a plain
+Tab wraps round to the check box, which is where Shift-Tab goes. From the
+button, it does not.
+
+The way in is the QEMU extended key event, which carries a key code. neatvnc
+turns its code into an evdev number, and Weston gives it to the seat with
+the modifier state updated, as a keyboard's key would be. `rfb.zig` announces
+the encoding (-258), and `keyCode` sends keys that way. A client may send
+one only after the server has confirmed it. neatvnc 0.9.1 confirms with an
+empty rectangle of that encoding in its first update, so `open` asks for and
+reads that update. When it was left to the first `pollCursor`, the
+confirmation took the update that call was waiting for, and `--cursor`
+reported "no cursor" for its first step. The driver sends a key held with
+Shift as key codes, Shift included:
+
+```
+  Shift-Tab goes back to the check box, past the button Tab skipped -- ok
+  Shift-Tab goes back to the check box -- ok
+  Shift-Tab again reaches the field, and the input method has it again -- ok
+23 steps, 0 wrong; 6 control presses, 0 pointer events dropped
+from the compositor: 24 button events, 30 key events
+```
+
+The six extra key events are three Shifts, each pressed and released. The
+steps now also count Tabs handled with Shift held, so a Tab that wraps round
+can no longer pass for Shift-Tab. With the keysyms put back, four steps
+fail, including the one that used to pass by coincidence.
 
 ### The cursor, on Wayland
 
