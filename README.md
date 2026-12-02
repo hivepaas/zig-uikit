@@ -12,7 +12,7 @@ A declarative GPU UI toolkit for Zig.
 > combo box. Expect the API to change without notice.
 
 ```sh
-zig build test                           # 310 tests, no platform dependencies
+zig build test                           # 314 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 30 tests, needs a font installed
@@ -2259,14 +2259,13 @@ error. That is checked, not assumed, and it is the second time in this
 repository that an assertion needed to be watched failing before it was worth
 anything.
 
-### Deliberately not an accessibility node
+### Deliberately not an accessibility node, until there was something behind it
 
 AT-SPI's `scroll bar` role is only useful with the value interface behind it:
-a screen reader asks a scroll bar for its minimum, maximum and current value,
-and this toolkit has no notion of a value interface at all. A node with the
-role and nothing behind it would be worse than none — announced, and then
-silent when asked anything. What a screen reader needs here it already gets
-from the scrolled box's extents. The value interface is its own piece of work.
+a screen reader asks a scroll bar for its minimum, maximum and current value.
+For as long as this toolkit had no value interface the bar was deliberately
+not a node, because one announced as a scroll bar and then silent when asked
+anything is worse than none. There is one now — see the chapter on it below.
 
 ### Pointer capture, which turned out to be a shape this code already had
 
@@ -2513,18 +2512,140 @@ That is one rule with the filter on for one question and off for the other,
 which is exactly the kind of difference that survives review and fails in
 use, so it has a test of its own.
 
+## The value interface, and a scroll past the end that it found
+
+A value is the one thing a screen reader cannot infer: a role can be guessed
+at from a shape, a group from siblings, but how far down a list is scrolled
+exists nowhere but in the application. `scroll_bar.zig` had said for four
+widgets' worth of history that the bar was *deliberately* not an
+accessibility node, because a node announced as a scroll bar and then silent
+when asked its value is worse than none. It is a node now.
+
+`org.a11y.atspi.Value` is five properties and no methods — `MinimumValue`,
+`MaximumValue`, `MinimumIncrement`, `Text` and a `readwrite` `CurrentValue`
+— read off at-spi2-core's `Value.xml` rather than recalled, and answered in
+`handleProps` with the rest of the properties rather than in a handler of its
+own. What the oracle reads back:
+
+```
+  scroll bar 'Danh sách': min=0.0 max=300.0 cur=120.0 step=1.0
+      value text='120'  percent=40
+```
+
+### The value is an element, not a number
+
+`access.ValueSource` holds the *scrolled element*, and `valueOf` reads the
+offset out of layout on every call. That is the same decision as the bounds
+and the names, and for a sharper reason here: a number copied into the
+accessibility tree is a screen reader told where the list used to be, and
+there is no `setValue` anyone can forget to call because there is nothing to
+set.
+
+`min` is zero, and that is not only because a scroll offset starts there.
+Orca computes a percentage as `value / (max - min)` and **never subtracts the
+minimum** (`ax_value.py`), so a value interface with a non-zero minimum is
+one a screen reader reads wrong. Sent with `min = 50` on a bar at 120 of 300,
+Orca answers 48% — where the honest fraction is 28% and the right answer is
+40%. A slider that needs a real minimum will have to live with that; a scroll
+bar does not.
+
+`MinimumIncrement` is one layout unit, because the offset is a float and the
+bar's arithmetic has no quantum. How far a wheel notch scrolls is the
+application's business, and a bar whose increment claimed otherwise would be
+telling a screen reader something only the caller knows.
+
+`Text` is empty on purpose. Orca speaks a scroll bar's `Text` *and* a
+percentage it works out itself, so anything there is said twice — and the
+only thing worth saying about a scroll bar is that percentage. Empty leaves
+Orca formatting the raw offset, which is what GTK does too: gnome-shell's
+volume slider came back as `'0.2195281982421875'`, which is Orca's own
+fallback formatting of a value with no text.
+
+### Two falsifications, and a signal Orca throws away
+
+Not advertising the interface in `GetInterfaces` makes the whole thing
+invisible — the properties are still answered and nothing ever asks, because
+`AXObject.supports_value` is a lookup in that list. The oracle says
+`0 objects carry the value interface`, which is what the bug would look like.
+
+`valueChanged` emits `PropertyChange` with the detail `accessible-value`,
+ATK's spelling, carrying the new value as a double:
+
+```
+member=PropertyChange
+   string "accessible-value"
+   int32 0
+   int32 0
+   variant       double 120
+```
+
+**Orca will throw that away**, and that is measured rather than feared:
+`scripts/default.py:_on_value_changed` drops a value change whose source is
+not the locus of focus, and a scroll bar is not a Tab stop on any desktop.
+It is sent anyway because it is what the interface specifies and Orca is not
+the only client — and because it is the *interface* and not the signal that
+makes the position readable: Orca re-reads the value every time it presents
+the object.
+
+What a client cannot do is scroll. `CurrentValue` is `readwrite` in the
+interface and this answers `PropertyReadOnly`, because the bridge holds the
+layout tree as `*const` by design, and a client writing through it would be
+the application's own tree mutated from inside a libdbus callback, possibly
+mid-layout. An error is the honest answer; a screen reader told the scroll
+worked while nothing moved is not.
+
+### What it found: two scrolls in one frame could pass the end
+
+Asking the same question twice is how this got interesting. The probe printed
+the bar's range as 300 and the oracle read 420 back off the bus, and only one
+of them could be right.
+
+`scrollExtent` reconstructs the content's length from where the children
+*are*, so it adds back the scroll offset they were placed with. It was
+reading `style.scroll_y` — the offset that has been *asked for*. A scroll
+writes that and marks layout dirty; the children do not move until layout
+runs. So between a scroll and the next layout the content measured one scroll
+too long, and the clamp in `scrollBy` was against a maximum that did not
+exist:
+
+```
+true range after layout: 300
+first scroll moved 50, scroll_y 50
+second scroll moved 300, scroll_y 350  (range says 650)
+after a layout: scroll_y 350, range 300
+```
+
+350 of 300. The box sits 50 units past the end of its own content and stays
+there until something scrolls it again. Two pointer events in one frame are
+enough, and a drag delivers several — so this was reachable by dragging a
+thumb quickly, which is exactly the kind of thing a test that scrolls once
+per layout will never see.
+
+The fix is to record the offset the children were actually placed with,
+`placed_scroll_x`/`placed_scroll_y`, written where layout places them and
+read by `scrollExtent`. The second scroll then moves 250 and stops at 300.
+
+It is a pre-existing bug, and the accessibility work found it only because
+the value interface was the first thing that ever asked the layout engine for
+a scroll range it had already answered elsewhere. That is also why
+`Tree.scrollRange` now exists: the arithmetic was written twice, in
+`scrollBy` and in `metricsOf`, and a third copy was about to be written here.
+A test asserts the two surviving computations give the same number, with
+padding on the box, where an off-by-padding would show.
+
 ### What a screen reader is still not told
 
 The group's *label* goes unsent as a relation: AT-SPI has `labelled-by` and
 this sends none, which the oracle confirms from the outside. Reading
 `_generate_radio_button_group` says Orca falls back to walking up for the
 nearest named panel, and the panel here is named "Sắp xếp" — but that is
-reading the code, not running it, which is the mistake this whole chapter
-exists to correct. It is not measured, and the sentence above it is therefore
-not a claim about what Orca says.
+reading the code, not running it, which is the mistake the chapter above
+exists to correct. It is not measured.
 
-The value interface the scroll bar wants is still missing entirely, and that
-one has no fallback of any kind: a value is not inferrable from the tree.
+The scrolled box is not a `scroll pane` and the bar is not its child: AT-SPI's
+shape for a scrolled view is a pane holding the content and its bars, and
+here the bar's accessibility parent is whatever registered ancestor it
+happens to have. The list is not a node at all. That is the next piece.
 
 ### What is not verified
 

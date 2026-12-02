@@ -135,6 +135,23 @@ pub const Element = struct {
     baseline: f32 = 0,
     /// Final position and size, in the coordinate space of the tree's viewport.
     bounds: Rect = .{},
+    /// The scroll offset the children's `bounds` were actually placed with.
+    ///
+    /// **Not** `style.scroll_y`. A scroll writes the style and marks layout
+    /// dirty; the children do not move until layout runs. `scrollExtent`
+    /// reconstructs the content's length from where the children *are*, so
+    /// it has to add back the offset they were placed with and not the one
+    /// that has been asked for since.
+    ///
+    /// Reading the style there made two scrolls with no layout between them
+    /// scroll past the end: the first wrote `scroll_y`, the second computed
+    /// a content length too long by exactly that much, and clamped against
+    /// a maximum that did not exist. Two pointer events in one frame are
+    /// enough. Found by the accessibility value interface disagreeing with
+    /// the probe about a scroll bar's maximum, which is the first thing that
+    /// ever asked the same question twice.
+    placed_scroll_x: f32 = 0,
+    placed_scroll_y: f32 = 0,
 
     // --- incremental bookkeeping ---
     /// Children's hypothetical outer main sizes plus gaps. Maintained as
@@ -597,8 +614,8 @@ pub const Tree = struct {
     pub fn scrollExtent(self: *const Tree, el: Index) Size {
         const e = &self.els.items[el];
         const pad = e.style.padding;
-        const ox = e.bounds.x + pad - e.style.scroll_x;
-        const oy = e.bounds.y + pad - e.style.scroll_y;
+        const ox = e.bounds.x + pad - e.placed_scroll_x;
+        const oy = e.bounds.y + pad - e.placed_scroll_y;
         var w: f32 = 0;
         var h: f32 = 0;
         var c = e.first_child;
@@ -610,16 +627,35 @@ pub const Tree = struct {
         return .{ .w = w, .h = h };
     }
 
+    /// How far `el` can be scrolled on each axis: its content's length less
+    /// the length that shows, clamped at zero. The largest `scroll_x` and
+    /// `scroll_y` it will accept.
+    ///
+    /// One owner for an arithmetic that was written twice -- `scrollBy`
+    /// clamping a move, and `scroll_bar.metricsOf` sizing a thumb -- and is
+    /// wanted a third time by the accessibility tree, which reports it as a
+    /// scroll bar's maximum value. Three copies of "content minus viewport"
+    /// are three places for the padding to be subtracted once too often, and
+    /// the symptom of that is a thumb that will not reach the bottom.
+    pub fn scrollRange(self: *const Tree, el: Index) Size {
+        const content = self.scrollExtent(el);
+        const e = &self.els.items[el];
+        const pad = e.style.padding;
+        return .{
+            .w = @max(0, content.w - @max(0, e.bounds.w - pad * 2)),
+            .h = @max(0, content.h - @max(0, e.bounds.h - pad * 2)),
+        };
+    }
+
     /// Scrolls `el`'s content by `dx`, `dy`, clamped to what there is.
     ///
     /// Returns the amount actually scrolled, which is how a caller knows the
     /// box is at its end and the wheel should pass to whatever is behind it.
     pub fn scrollBy(self: *Tree, el: Index, dx: f32, dy: f32) Error!Point {
-        const content = self.scrollExtent(el);
+        const range = self.scrollRange(el);
+        const max_x = range.w;
+        const max_y = range.h;
         const e = &self.els.items[el];
-        const pad = e.style.padding;
-        const max_x = @max(0, content.w - @max(0, e.bounds.w - pad * 2));
-        const max_y = @max(0, content.h - @max(0, e.bounds.h - pad * 2));
 
         var s = e.style;
         const want_x = std.math.clamp(s.scroll_x + dx, 0, max_x);
@@ -1176,6 +1212,8 @@ pub const Tree = struct {
         // it does not change how much room there is.
         const inner_x = e.bounds.x + pad - e.style.scroll_x;
         const inner_y = e.bounds.y + pad - e.style.scroll_y;
+        e.placed_scroll_x = e.style.scroll_x;
+        e.placed_scroll_y = e.style.scroll_y;
         const inner_w = @max(0, e.bounds.w - pad * 2);
         const inner_h = @max(0, e.bounds.h - pad * 2);
         const avail_main = switch (e.axis) {
@@ -1420,6 +1458,8 @@ pub const Tree = struct {
 
         const inner_x = e.bounds.x + pad - e.style.scroll_x;
         const inner_y = e.bounds.y + pad - e.style.scroll_y;
+        e.placed_scroll_x = e.style.scroll_x;
+        e.placed_scroll_y = e.style.scroll_y;
         // The fast path only ever runs on a single non-wrapping line, so the
         // line's cross extent is the container's inner cross size; see the
         // same decision in `positionChildren`. This used to read

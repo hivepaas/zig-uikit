@@ -97,7 +97,22 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .{},
     );
 
-    t.layout(.{ .w = 400, .h = 60 });
+    // A scrolled box with more in it than fits, and a bar beside it. The
+    // only widget here with a *value*: everything above is a name and some
+    // bits. The box is 100 units tall and holds 400, so the bar's maximum
+    // value is 300 and its current one is wherever the box is scrolled to.
+    const list_row = try t.appendChild(t.root(), .{ .axis = .row, .align_items = .stretch });
+    const list = try t.appendChild(list_row, .{
+        .width = .{ .fixed = 200 },
+        .height = .{ .fixed = 100 },
+    });
+    for (0..8) |_| _ = try t.appendChild(list, .{
+        .height = .{ .fixed = 50 },
+        .flex_shrink = 0,
+    });
+    var bar: ui.ScrollBar = try .init(&t, &at, list_row, list, .vertical, "Danh sách", .{}, .{});
+
+    t.layout(.{ .w = 400, .h = 200 });
     _ = t.flush();
 
     const bridge = atspi.Bridge.init(gpa, &at, &t, .{
@@ -189,6 +204,34 @@ pub fn main(init: std.process.Init.Minimal) !void {
     std.debug.print("chose it again: nothing moved\n", .{});
     for (sort.choose(&t, &at, 0)) |m| bridge.stateChanged(m.node, m.state);
     std.debug.print("chose \"theo tên\"\n", .{});
+
+    // The value interface, which is the first thing here a client has to
+    // *ask* for rather than be told. `--hold` plus `tools/a11y_oracle.py` is
+    // what asks; the signal below is sent for the sake of the clients that
+    // want it, and the README is blunt about Orca throwing it away.
+    {
+        const v = at.valueOf(bar.node, &t).?;
+        std.debug.print(
+            "scroll bar: {d} of 0..{d}, step {d}\n",
+            .{ v.current, v.max, v.increment },
+        );
+        const was = v.current;
+        _ = try t.scrollBy(list, 0, 120);
+        _ = try bar.refresh(&t);
+        bridge.valueChanged(bar.node, was);
+        std.debug.print(
+            "scrolled the list to {d}\n",
+            .{at.valueOf(bar.node, &t).?.current},
+        );
+        // And a scroll that moves nothing sends nothing, as with a state
+        // that did not change: the gap in the capture is the assertion.
+        const held = at.valueOf(bar.node, &t).?.current;
+        _ = try t.scrollBy(list, 0, 10_000);
+        _ = try t.scrollBy(list, 0, -10_000);
+        _ = try t.scrollBy(list, 0, @floatCast(held));
+        bridge.valueChanged(bar.node, at.valueOf(bar.node, &t).?.current);
+        std.debug.print("put it back: nothing moved\n", .{});
+    }
 
     bridge.pump();
     std.debug.print("{d} signals emitted\n", .{bridge.events_emitted});

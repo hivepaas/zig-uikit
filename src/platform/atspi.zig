@@ -48,6 +48,12 @@ const IF_ACCESSIBLE = "org.a11y.atspi.Accessible";
 const IF_APPLICATION = "org.a11y.atspi.Application";
 const IF_COMPONENT = "org.a11y.atspi.Component";
 const IF_TEXT = "org.a11y.atspi.Text";
+/// Five properties and no methods, which is why it is answered in
+/// `handleProps` and has no handler of its own. Read off at-spi2-core's
+/// `Value.xml` rather than recalled: `MinimumValue`, `MaximumValue`,
+/// `MinimumIncrement` and `Text` are read-only, `CurrentValue` is
+/// `readwrite`.
+const IF_VALUE = "org.a11y.atspi.Value";
 const IF_PROPS = "org.freedesktop.DBus.Properties";
 const IF_INTRO = "org.freedesktop.DBus.Introspectable";
 const IF_CACHE = "org.a11y.atspi.Cache";
@@ -422,6 +428,38 @@ pub const Bridge = struct {
         }
     }
 
+    /// A node's value moved. `was` is what it read before, so a caller may
+    /// hand over a change that turned out to be none, as with `stateChanged`.
+    ///
+    /// **Orca will throw this away for a scroll bar**, and that is measured,
+    /// not feared: `scripts/default.py:_on_value_changed` drops a value
+    /// change whose source is not the locus of focus, and a scroll bar is
+    /// not a Tab stop on any desktop. The event is sent anyway because it is
+    /// what the interface specifies and because Orca is not the only client,
+    /// and it is the *interface* rather than the signal that makes the scroll
+    /// position readable -- Orca re-reads the value every time it presents
+    /// the object, signal or no signal.
+    ///
+    /// `PropertyChange` with the detail `accessible-value` is ATK's spelling,
+    /// which is the one with a decade of clients behind it. AT-SPI also has a
+    /// `ValueChanged` member, and Orca routes both to the same handler;
+    /// nothing here measured which other clients prefer, so this sends one.
+    pub fn valueChanged(self: *Bridge, id: ui.access.NodeId, was: f64) void {
+        if (!self.emitting()) return;
+        const v = self.access.valueOf(id, self.layout) orelse return;
+        if (v.current == was) return;
+        var buf: [64]u8 = undefined;
+        self.emit(
+            self.pathOf(.{ .node = id }, &buf),
+            EV_OBJECT,
+            "PropertyChange",
+            "accessible-value",
+            0,
+            0,
+            .{ .dbl = v.current },
+        );
+    }
+
     pub fn windowActivated(self: *Bridge, active: bool) void {
         if (!self.emitting()) return;
         var buf: [64]u8 = undefined;
@@ -448,6 +486,7 @@ pub const Bridge = struct {
         none,
         int: i32,
         str: [:0]const u8,
+        dbl: f64,
     };
 
     /// The signal is emitted on the **source** object's path -- that is how a
@@ -479,6 +518,7 @@ pub const Bridge = struct {
             .none => appendVariantI32(&it, 0),
             .int => |v| appendVariantI32(&it, v),
             .str => |v| appendVariantStr(&it, v.ptr),
+            .dbl => |v| appendVariantF64(&it, v),
         }
         appendRef(&it, self.unique_name, PATH_ROOT);
         _ = c.dbus_connection_send(self.conn, msg, null);
@@ -614,6 +654,14 @@ pub const Bridge = struct {
         };
     }
 
+    /// The node's value, read out of layout on every call like its bounds.
+    fn valueOf(self: *const Bridge, t: Target) ?ui.access.Value {
+        return switch (t) {
+            .app => null,
+            .node => |id| self.access.valueOf(id, self.layout),
+        };
+    }
+
     /// The bounds a client is told, in screen coordinates. See `origin_x`.
     fn extentsOf(self: *const Bridge, t: Target) ui.Rect {
         return switch (t) {
@@ -656,6 +704,11 @@ fn appendU32(it: *c.DBusMessageIter, v: u32) void {
     _ = c.dbus_message_iter_append_basic(it, c.DBUS_TYPE_UINT32, @ptrCast(&x));
 }
 
+fn appendF64(it: *c.DBusMessageIter, v: f64) void {
+    var x = v;
+    _ = c.dbus_message_iter_append_basic(it, c.DBUS_TYPE_DOUBLE, @ptrCast(&x));
+}
+
 /// An AT-SPI object reference is `(so)`: the owning bus name and the object
 /// path. Every cross-reference in the protocol is one of these.
 fn appendRef(it: *c.DBusMessageIter, bus: [*c]const u8, path: [*c]const u8) void {
@@ -670,6 +723,13 @@ fn appendVariantStr(it: *c.DBusMessageIter, s: [*c]const u8) void {
     var v: c.DBusMessageIter = undefined;
     _ = c.dbus_message_iter_open_container(it, c.DBUS_TYPE_VARIANT, "s", &v);
     appendStr(&v, s);
+    _ = c.dbus_message_iter_close_container(it, &v);
+}
+
+fn appendVariantF64(it: *c.DBusMessageIter, n: f64) void {
+    var v: c.DBusMessageIter = undefined;
+    _ = c.dbus_message_iter_open_container(it, c.DBUS_TYPE_VARIANT, "d", &v);
+    appendF64(&v, n);
     _ = c.dbus_message_iter_close_container(it, &v);
 }
 
@@ -919,6 +979,24 @@ fn handleProps(self: *Bridge, msg: ?*c.DBusMessage, t: Target, member: []const u
         if (std.mem.eql(u8, iface, IF_APPLICATION) and std.mem.eql(u8, prop, "Id")) {
             self.app_id = argVariantI32(msg, 2);
         }
+        if (std.mem.eql(u8, iface, IF_VALUE) and std.mem.eql(u8, prop, "CurrentValue")) {
+            // `CurrentValue` is `readwrite` in the interface and read-only
+            // here, so this answers an error rather than an empty success.
+            // A screen reader that scrolled the view and was told it worked,
+            // while nothing moved, is worse than one that is refused.
+            //
+            // It is not a missing line: the bridge holds the layout tree as
+            // `*const` on purpose, and a client writing through it would be
+            // the application's own tree mutated from inside a libdbus
+            // callback, possibly mid-layout. That is its own piece of work.
+            const err = c.dbus_message_new_error(
+                msg,
+                "org.freedesktop.DBus.Error.PropertyReadOnly",
+                "zig-uikit: the accessibility bridge cannot scroll the view",
+            );
+            send(self.conn, err);
+            return true;
+        }
         // A property Set replies with an empty method return, not a value.
         send(self.conn, c.dbus_message_new_method_return(msg));
         return true;
@@ -958,6 +1036,32 @@ fn handleProps(self: *Bridge, msg: ?*c.DBusMessage, t: Target, member: []const u
             } else {
                 appendVariantStr(&it, "");
             }
+        } else if (std.mem.eql(u8, iface, IF_VALUE)) {
+            const v = self.valueOf(t) orelse ui.access.Value{
+                .current = 0,
+                .min = 0,
+                .max = 0,
+                .increment = 0,
+            };
+            if (std.mem.eql(u8, prop, "CurrentValue")) {
+                appendVariantF64(&it, v.current);
+            } else if (std.mem.eql(u8, prop, "MinimumValue")) {
+                appendVariantF64(&it, v.min);
+            } else if (std.mem.eql(u8, prop, "MaximumValue")) {
+                appendVariantF64(&it, v.max);
+            } else if (std.mem.eql(u8, prop, "MinimumIncrement")) {
+                appendVariantF64(&it, v.increment);
+            } else if (std.mem.eql(u8, prop, "Text")) {
+                // Empty, deliberately. Orca speaks a scroll bar's `Text`
+                // *and* a percentage it works out itself, so anything here
+                // is said twice -- and the only thing worth saying about a
+                // scroll bar, how far down it is, is exactly that
+                // percentage. An empty answer leaves Orca formatting the
+                // raw offset, which is what GTK's scroll bars do too.
+                appendVariantStr(&it, "");
+            } else {
+                appendVariantF64(&it, 0);
+            }
         } else if (std.mem.eql(u8, iface, IF_TEXT)) {
             const doc = self.docOf(t);
             if (std.mem.eql(u8, prop, "CharacterCount")) {
@@ -992,6 +1096,14 @@ fn handleProps(self: *Bridge, msg: ?*c.DBusMessage, t: Target, member: []const u
             appendStr(&d, "Parent");
             appendParentRef(&d, self, t, true);
             _ = c.dbus_message_iter_close_container(&arr, &d);
+        } else if (std.mem.eql(u8, iface, IF_VALUE)) {
+            if (self.valueOf(t)) |v| {
+                dictF64(&arr, "CurrentValue", v.current);
+                dictF64(&arr, "MinimumValue", v.min);
+                dictF64(&arr, "MaximumValue", v.max);
+                dictF64(&arr, "MinimumIncrement", v.increment);
+                dictStr(&arr, "Text", "");
+            }
         } else if (std.mem.eql(u8, iface, IF_TEXT)) {
             const doc = self.docOf(t);
             const s = if (doc) |d| d.text() else "";
@@ -1021,6 +1133,14 @@ fn dictI32(arr: *c.DBusMessageIter, key: [*c]const u8, value: i32) void {
     _ = c.dbus_message_iter_close_container(arr, &d);
 }
 
+fn dictF64(arr: *c.DBusMessageIter, key: [*c]const u8, value: f64) void {
+    var d: c.DBusMessageIter = undefined;
+    _ = c.dbus_message_iter_open_container(arr, c.DBUS_TYPE_DICT_ENTRY, null, &d);
+    appendStr(&d, key);
+    appendVariantF64(&d, value);
+    _ = c.dbus_message_iter_close_container(arr, &d);
+}
+
 /// The interfaces a node implements, which is how a client knows what to ask
 /// it. Everything has Accessible; only the application has Application;
 /// anything with bounds has Component; only a document-backed node has Text.
@@ -1029,6 +1149,10 @@ fn appendInterfaces(arr: *c.DBusMessageIter, self: *Bridge, t: Target) void {
     if (t == .app) appendStr(arr, IF_APPLICATION);
     if (self.extentsOf(t).w > 0) appendStr(arr, IF_COMPONENT);
     if (self.docOf(t) != null) appendStr(arr, IF_TEXT);
+    // A client decides what to ask from this list -- Orca's
+    // `AXObject.supports_value` is a lookup in it -- so a node whose value
+    // is null must not claim the interface, and one whose value is real must.
+    if (self.valueOf(t) != null) appendStr(arr, IF_VALUE);
 }
 
 fn handleAccessible(self: *Bridge, msg: ?*c.DBusMessage, t: Target, member: []const u8) bool {

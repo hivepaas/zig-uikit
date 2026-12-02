@@ -74,6 +74,13 @@ pub const Role = enum {
     /// `RADIO_MENU_ITEM`. So a group is a `group`, and the relations are not
     /// implemented -- see `a11y.zig`.
     radio_button,
+    /// A bar that says where a scrolled box is scrolled to, and moves it.
+    ///
+    /// The first role here with a **value** rather than a name or a bit, and
+    /// it is a node only because of that: see `Node.value`. AT-SPI's
+    /// `scroll bar` role with nothing behind it is worse than no node at all,
+    /// announced and then silent when asked anything.
+    scroll_bar,
 };
 
 /// Whether a run of these, under one accessibility parent, is **one** Tab
@@ -86,7 +93,7 @@ pub const Role = enum {
 pub fn isOneOfAGroup(r: Role) bool {
     return switch (r) {
         .radio_button => true,
-        .window, .group, .static_text, .text_field, .button, .check_box => false,
+        .window, .group, .static_text, .text_field, .button, .check_box, .scroll_bar => false,
     };
 }
 
@@ -101,7 +108,9 @@ pub fn isOneOfAGroup(r: Role) bool {
 pub fn isPressable(r: Role) bool {
     return switch (r) {
         .button, .check_box, .radio_button => true,
-        .window, .group, .static_text, .text_field => false,
+        // A scroll bar is dragged, not pressed, and `pointer.zig` owns that:
+        // a press on the thumb takes hold of it rather than arming it.
+        .window, .group, .static_text, .text_field, .scroll_bar => false,
     };
 }
 
@@ -162,6 +171,36 @@ pub const State = packed struct(u8) {
     _rest: u4 = 0,
 };
 
+/// Where a node's value is read from, each variant naming a live source in
+/// the layout tree rather than a number.
+///
+/// Nothing is copied, for the reason `doc` is borrowed and `bounds` are
+/// asked of layout: a scroll offset that had been copied into this tree
+/// would be a screen reader told where the list *was*. A scrolled box keeps
+/// its position in `Style.scroll_x`/`scroll_y` -- see `scroll_bar.zig` on
+/// why the bar owns nothing -- so the honest thing to store is which box.
+pub const ValueSource = union(enum) {
+    /// The vertical scroll offset of this element.
+    scroll_y: Index,
+    scroll_x: Index,
+
+    pub fn element(self: ValueSource) Index {
+        return switch (self) {
+            inline else => |el| el,
+        };
+    }
+};
+
+/// What a client is told when it asks a node for its value. Doubles, because
+/// that is what AT-SPI's `Value` interface is in.
+pub const Value = struct {
+    current: f64,
+    min: f64,
+    max: f64,
+    /// The smallest change the value can take.
+    increment: f64,
+};
+
 pub const Node = struct {
     id: NodeId,
     role: Role,
@@ -172,6 +211,8 @@ pub const Node = struct {
     state: State,
     /// The text a text field holds. Borrowed: the application owns it.
     doc: ?*const Document = null,
+    /// Where a scroll bar's value is read from. Null for every other role.
+    value: ?ValueSource = null,
     parent: NodeId,
     children: std.ArrayList(NodeId) = .empty,
     alive: bool = true,
@@ -182,6 +223,7 @@ pub const Info = struct {
     name: []const u8 = "",
     state: State = .{},
     doc: ?*const Document = null,
+    value: ?ValueSource = null,
 };
 
 pub const Tree = struct {
@@ -248,6 +290,7 @@ pub const Tree = struct {
             .element = el,
             .state = info.state,
             .doc = info.doc,
+            .value = info.value,
             .parent = owner,
         });
         errdefer _ = self.nodes.pop();
@@ -306,6 +349,31 @@ pub const Tree = struct {
     pub fn bounds(self: *const Tree, id: NodeId, layout: *const LayoutTree) ?Rect {
         const n = self.get(id) orelse return null;
         return layout.bounds(n.element);
+    }
+
+    /// A node's value, read out of layout on every call. Null for a node
+    /// that has none, which is every role but `scroll_bar`.
+    ///
+    /// `min` is zero, and not only because a scroll offset starts there: Orca
+    /// computes a percentage as `value / (max - min)` and never subtracts the
+    /// minimum, so a value interface with a non-zero minimum is one a screen
+    /// reader reads wrong. Measured in `ax_value.py`, and written up in the
+    /// README; a slider that needs a real minimum will have to deal with it.
+    ///
+    /// `increment` is one layout unit. The scroll offset is a float and the
+    /// bar's own arithmetic has no quantum, so there is no smaller change
+    /// that means anything; how far a wheel notch or an arrow key scrolls is
+    /// the application's business and not the bar's, which is why it is not
+    /// this.
+    pub fn valueOf(self: *const Tree, id: NodeId, layout: *const LayoutTree) ?Value {
+        const n = self.get(id) orelse return null;
+        const src = n.value orelse return null;
+        const range = layout.scrollRange(src.element());
+        const style = layout.style(src.element());
+        return switch (src) {
+            .scroll_y => .{ .current = style.scroll_y, .min = 0, .max = range.h, .increment = 1 },
+            .scroll_x => .{ .current = style.scroll_x, .min = 0, .max = range.w, .increment = 1 },
+        };
     }
 
     pub fn setName(self: *Tree, id: NodeId, name: []const u8) Allocator.Error!void {
@@ -589,4 +657,82 @@ test "two groups under two parents do not mix" {
     // Alone in its box: a group of one, which `appendMemberOf` sends no
     // relation for -- "this is itself" is not a grouping.
     try testing.expectEqual(@as(usize, 1), groupMembers(&at, c).count());
+}
+
+test "a scroll bar's value is read out of layout, never stored" {
+    var lt = try LayoutTree.init(testing.allocator);
+    defer lt.deinit();
+    const row = try lt.appendChild(lt.root(), .{ .axis = .row, .align_items = .stretch });
+    const list = try lt.appendChild(row, .{
+        .width = .{ .fixed = 200 },
+        .height = .{ .fixed = 100 },
+    });
+    for (0..8) |_| _ = try lt.appendChild(list, .{
+        .height = .{ .fixed = 50 },
+        .flex_shrink = 0,
+    });
+    const bar_el = try lt.appendChild(row, .{ .width = .{ .fixed = 10 } });
+    lt.layout(.{ .w = 400, .h = 200 });
+    _ = lt.flush();
+
+    var at = try Tree.init(testing.allocator, "demo");
+    defer at.deinit();
+    const bar = try at.add(&lt, bar_el, .{
+        .role = .scroll_bar,
+        .name = "Danh sách",
+        .value = .{ .scroll_y = list },
+    });
+
+    // 400 of content in a 100-unit box: 300 to scroll, and nothing scrolled.
+    const at_top = at.valueOf(bar, &lt).?;
+    try testing.expectEqual(@as(f64, 0), at_top.current);
+    try testing.expectEqual(@as(f64, 0), at_top.min);
+    try testing.expectEqual(@as(f64, 300), at_top.max);
+    // One layout unit. Not a wheel notch: how far a notch goes is the
+    // application's, and a bar whose increment said otherwise would be
+    // telling a screen reader something only the caller knows.
+    try testing.expectEqual(@as(f64, 1), at_top.increment);
+
+    // Scrolled with nothing told to the accessibility tree at all. This is
+    // the whole point of borrowing the element instead of copying numbers:
+    // there is no `setValue` to forget to call.
+    _ = try lt.scrollBy(list, 0, 120);
+    lt.layout(.{ .w = 400, .h = 200 });
+    _ = lt.flush();
+    try testing.expectEqual(@as(f64, 120), at.valueOf(bar, &lt).?.current);
+    try testing.expectEqual(@as(f64, 300), at.valueOf(bar, &lt).?.max);
+
+    // And a box grown until its content fits has nothing left to scroll, so
+    // the maximum goes to zero rather than negative.
+    var tall = lt.style(list);
+    tall.height = .{ .fixed = 500 };
+    try lt.setStyle(list, tall);
+    lt.layout(.{ .w = 400, .h = 600 });
+    _ = lt.flush();
+    try testing.expectEqual(@as(f64, 0), at.valueOf(bar, &lt).?.max);
+}
+
+test "only a node with a value source has one" {
+    var lt = try LayoutTree.init(testing.allocator);
+    defer lt.deinit();
+    const box = try lt.appendChild(lt.root(), .{ .width = .{ .fixed = 50 }, .height = .{ .fixed = 50 } });
+    const other = try lt.appendChild(lt.root(), .{ .width = .{ .fixed = 50 }, .height = .{ .fixed = 50 } });
+    lt.layout(.{ .w = 200, .h = 200 });
+    _ = lt.flush();
+
+    var at = try Tree.init(testing.allocator, "demo");
+    defer at.deinit();
+    const button = try at.add(&lt, box, .{ .role = .button, .name = "Đồng ý" });
+    const bar = try at.add(&lt, other, .{ .role = .scroll_bar, .value = .{ .scroll_x = box } });
+
+    // A role with no value source answers null, and so does the window: the
+    // bridge turns that into *not advertising the interface*, and a client
+    // that was told the interface was there and then got nothing would stop
+    // trusting the tree.
+    try testing.expectEqual(@as(?Value, null), at.valueOf(button, &lt));
+    try testing.expectEqual(@as(?Value, null), at.valueOf(Tree.root, &lt));
+    try testing.expect(at.valueOf(bar, &lt) != null);
+
+    at.remove(bar);
+    try testing.expectEqual(@as(?Value, null), at.valueOf(bar, &lt));
 }

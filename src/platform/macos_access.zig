@@ -351,6 +351,10 @@ fn role(self: id, _: objc.SEL) callconv(.c) ?id {
         // `NSAccessibilityRadioButtonRole`, on the same footing: written
         // from Linux, compiled, and not watched with VoiceOver.
         .radio_button => "AXRadioButton",
+        // `NSAccessibilityScrollBarRole`, and the one role here that needs
+        // `accessibilityValue` to be worth announcing at all -- see `value`
+        // below and the note in `src/scroll_bar.zig`.
+        .scroll_bar => "AXScrollBar",
     });
 }
 
@@ -367,6 +371,20 @@ fn value(self: id, _: objc.SEL) callconv(.c) ?id {
     return switch (r.n.role) {
         .static_text => objc.stringFromSlice(r.n.name),
         .text_field => objc.stringFromSlice(if (r.n.doc) |d| d.text() else ""),
+        // A fraction of the way down, 0 to 1, which is what AppKit means by
+        // a scroll bar's value -- not the offset AT-SPI asks for. That is
+        // why `access.Value` carries a minimum, a maximum and a current
+        // rather than a percentage: the two platforms want different
+        // arithmetic over the same three numbers, and neither of them should
+        // be the one the core picked.
+        //
+        // Nothing to scroll is 0 and not a division by zero. Written from
+        // Linux and compiled by `check-macos`, like the check box and the
+        // radio button; never watched with VoiceOver.
+        .scroll_bar => if (r.t.tree.valueOf(r.n.id, r.t.layout)) |v|
+            objc.number(if (v.max > v.min) (v.current - v.min) / (v.max - v.min) else 0)
+        else
+            null,
         else => null,
     };
 }

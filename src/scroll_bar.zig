@@ -34,18 +34,31 @@
 //! nowhere to drag to. `travel == 0` is then a drag that must do *nothing*,
 //! not a drag that divides by zero or snaps to the top.
 //!
-//! ## Not an accessibility node
+//! ## An accessibility node, now that there is something behind it
 //!
-//! Deliberately. AT-SPI's `scroll bar` role is only useful with the value
-//! interface behind it -- a screen reader asks a scroll bar for its minimum,
-//! maximum and current value -- and this toolkit has no notion of a value
-//! interface at all. A node with the role and nothing behind it would be
-//! worse than none: it would be announced and then answer nothing. What a
-//! screen reader needs here it gets from the scrolled box's extents, which
-//! it already has. The value interface is its own piece of work.
+//! It was deliberately not one for as long as this toolkit had no value
+//! interface: AT-SPI's `scroll bar` role is only useful with one behind it,
+//! and a node announced as a scroll bar that then answers nothing when asked
+//! where it is scrolled to is worse than no node at all.
+//!
+//! There is one now, and the node is registered on the **track**, because the
+//! extents a screen reader is told are the whole bar's -- the thumb is a part
+//! of this control and not a control of its own.
+//!
+//! The value is `access.ValueSource`, which holds the *scrolled element* and
+//! not a number. That is the same decision as the rest of this file: a copy
+//! of the offset here would be the two-owners bug, and a copy in the
+//! accessibility tree would be a screen reader told where the list used to
+//! be. There is no `setValue` to forget to call, because there is nothing to
+//! set.
+//!
+//! What a client cannot do is scroll: `CurrentValue` is `readwrite` in the
+//! interface and the bridge answers an error, because it holds the layout
+//! tree as `*const`. See `src/platform/atspi.zig`.
 
 const std = @import("std");
 
+const access = @import("access.zig");
 const paint = @import("paint.zig");
 const style_mod = @import("style.zig");
 const tree_mod = @import("tree.zig");
@@ -154,6 +167,10 @@ pub const ScrollBar = struct {
     axis: Axis,
 
     look: Look,
+    /// This bar as a screen reader sees it, or `no_node` when there is no
+    /// accessibility tree. See the module comment: it is a node *because*
+    /// there is a value interface behind it now.
+    node: access.NodeId = access.no_node,
     hovered: bool = false,
     /// Where inside the thumb the pointer took hold, so that the point it
     /// grabbed stays under it for the whole drag. A thumb that jumped so
@@ -175,9 +192,11 @@ pub const ScrollBar = struct {
 
     pub fn init(
         t: *Tree,
+        at: ?*access.Tree,
         parent: Index,
         scrolls: Index,
         axis: Axis,
+        name: []const u8,
         look: Look,
         style: Style,
     ) !ScrollBar {
@@ -188,7 +207,7 @@ pub const ScrollBar = struct {
             .axis = axis,
             .look = look,
         };
-        try self.attach(t, parent, style);
+        try self.attach(t, at, parent, name, style);
         return self;
     }
 
@@ -204,7 +223,14 @@ pub const ScrollBar = struct {
     /// row holding a box and a bar has to say `.align_items = .stretch` or
     /// the bar comes out with no length at all. It is said here because it
     /// is the first thing that goes wrong.
-    pub fn attach(self: *ScrollBar, t: *Tree, parent: Index, style: Style) !void {
+    pub fn attach(
+        self: *ScrollBar,
+        t: *Tree,
+        at: ?*access.Tree,
+        parent: Index,
+        name: []const u8,
+        style: Style,
+    ) !void {
         var frame = style;
         frame.padding = self.look.padding;
         switch (self.axis) {
@@ -240,6 +266,22 @@ pub const ScrollBar = struct {
             },
         });
         t.setPaint(self.thumb, self.thumbPaint());
+
+        // On the track, not the thumb. The extents a screen reader is told
+        // are the whole bar's, which is the thing to find with a pointer or
+        // flat review; the thumb is a part of this control and not a control
+        // of its own. The value is where the *scrolled* element is scrolled
+        // to -- read live, which is the whole reason this node can exist at
+        // all without the two-owners bug the module comment is about.
+        self.node = if (at) |a| try a.add(t, self.track, .{
+            .role = .scroll_bar,
+            .name = name,
+            .value = switch (self.axis) {
+                .vertical => .{ .scroll_y = self.scrolls },
+                .horizontal => .{ .scroll_x = self.scrolls },
+            },
+        }) else access.no_node;
+
         self.applied = null;
     }
 
@@ -515,7 +557,7 @@ const Harness = struct {
                 .flex_shrink = 0,
             });
         }
-        self.bar = try ScrollBar.init(&self.t, row, self.box, .vertical, bar_look, .{});
+        self.bar = try ScrollBar.init(&self.t, null, row, self.box, .vertical, "", bar_look, .{});
         try self.t.setStyle(self.t.root(), .{ .axis = .col, .align_items = .stretch });
     }
 
@@ -551,6 +593,44 @@ test "the bar reads the box it scrolls and does not remember anything" {
     const end = h.bar.metrics(&h.t);
     try testing.expectEqual(@as(f32, 130), end.pos);
     try testing.expectEqual(end.track, end.pos + end.thumb);
+}
+
+test "the bar's range and the tree's are the same number" {
+    var h: Harness = undefined;
+    try h.init(20, 26, .{ .padding = 0, .min_thumb = 0 });
+    defer h.deinit();
+    h.t.layout(.{ .w = 200, .h = 260 });
+    _ = h.t.flush();
+
+    // `metricsOf` works the range out from the viewport and the content it
+    // is handed, and `Tree.scrollRange` works it out from the tree. They are
+    // the same quantity computed twice, which is why this is asserted rather
+    // than assumed: the accessibility value interface reports the second one
+    // as a scroll bar's maximum, and a screen reader saying 100% a hundred
+    // units before the end would be the symptom.
+    try testing.expectEqual(h.t.scrollRange(h.box).h, h.bar.metrics(&h.t).range);
+
+    // Mid-scroll, and at the end, where an off-by-padding shows.
+    _ = try h.t.scrollBy(h.box, 0, 130);
+    _ = h.t.flush();
+    try testing.expectEqual(h.t.scrollRange(h.box).h, h.bar.metrics(&h.t).range);
+    _ = try h.t.scrollBy(h.box, 0, 10_000);
+    _ = h.t.flush();
+    try testing.expectEqual(h.t.scrollRange(h.box).h, h.bar.metrics(&h.t).range);
+    try testing.expectEqual(h.t.scrollRange(h.box).h, h.t.style(h.box).scroll_y);
+
+    // With padding on the scrolled box, which is where an off-by-padding
+    // would be: both have to take it off the viewport, once.
+    var padded = h.t.style(h.box);
+    padded.padding = 12;
+    try h.t.setStyle(h.box, padded);
+    h.t.layout(.{ .w = 200, .h = 260 });
+    _ = h.t.flush();
+    const r = h.t.scrollRange(h.box).h;
+    try testing.expectEqual(r, h.bar.metrics(&h.t).range);
+    // And it is not the same number as before, so the assertion above is not
+    // passing because the padding went unread by both.
+    try testing.expectEqual(@as(f32, 520 - (260 - 24)), r);
 }
 
 test "dragging the thumb scrolls the box, keeping the grabbed point under the pointer" {
@@ -649,7 +729,7 @@ test "a horizontal bar is the same arithmetic on the other coordinate" {
     for (0..10) |_| {
         _ = try t.appendChild(box, .{ .width = .{ .fixed = 40 }, .flex_shrink = 0 });
     }
-    var bar = try ScrollBar.init(&t, col, box, .horizontal, .{ .padding = 0, .min_thumb = 0 }, .{});
+    var bar = try ScrollBar.init(&t, null, col, box, .horizontal, "", .{ .padding = 0, .min_thumb = 0 }, .{});
     t.layout(.{ .w = 200, .h = 200 });
     _ = t.flush();
 

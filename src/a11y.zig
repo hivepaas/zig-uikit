@@ -64,6 +64,11 @@ pub const Role = enum(u32) {
     /// below were read off the library, not recalled -- `Atspi.Role` answers
     /// 44 and `Atspi.role_get_name` answers "radio button".
     radio_button = 44,
+    /// 48 and "scroll bar" read off the library, like the rest:
+    /// `Atspi.Role.SCROLL_BAR` answers 48 and `Atspi.role_get_name` answers
+    /// "scroll bar". Only worth sending with the `Value` interface behind
+    /// it -- see `access.Role.scroll_bar`.
+    scroll_bar = 48,
     separator = 50,
     /// A multi-line text view. A single-line field is `entry`.
     text = 61,
@@ -97,6 +102,7 @@ pub const Role = enum(u32) {
             .button => "button",
             .check_box => "check box",
             .radio_button => "radio button",
+            .scroll_bar => "scroll bar",
             .separator => "separator",
             .text => "text",
             .window => "window",
@@ -256,6 +262,7 @@ pub fn roleOf(r: access.Role) Role {
         .button => .button,
         .check_box => .check_box,
         .radio_button => .radio_button,
+        .scroll_bar => .scroll_bar,
     };
 }
 

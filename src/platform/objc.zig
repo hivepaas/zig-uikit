@@ -174,6 +174,14 @@ pub fn string(s: [*:0]const u8) id {
     return send(id, cls, "stringWithUTF8String:", .{s});
 }
 
+/// An autoreleased `NSNumber`. AppKit wants one wherever an accessibility
+/// value is a number rather than a string -- a scroll bar's position is a
+/// fraction, not text.
+pub fn number(v: f64) id {
+    const cls = class("NSNumber") catch unreachable;
+    return send(id, cls, "numberWithDouble:", .{v});
+}
+
 /// An autoreleased `NSString` from UTF-8 bytes that need not be terminated.
 pub fn stringFromSlice(s: []const u8) id {
     const NSUTF8StringEncoding: NSUInteger = 4;

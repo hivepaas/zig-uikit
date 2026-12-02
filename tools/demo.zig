@@ -1126,7 +1126,9 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
     // Built after the rows, because its thumb is worked out from how much
     // content there is -- though not *read* until something lays out, which
     // is why `init` is happy before that and `refresh` is what writes.
-    list_bar = try ui.ScrollBar.init(t, list_row, list, .vertical, .{
+    // Named, because the role alone would have a screen reader say only
+    // "scroll bar 40%" with nothing to say what of.
+    list_bar = try ui.ScrollBar.init(t, access_tree, list_row, list, .vertical, "Danh sách", .{
         .track = Color.hex(0x24262B),
         .thumb = Color.hex(0x4A4F58),
         .thumb_hovered = hover_tint,

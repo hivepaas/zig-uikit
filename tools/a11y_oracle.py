@@ -42,6 +42,7 @@ import orca.input_event_manager  # noqa: F401  -- breaks the import cycle; must 
 from orca.ax_object import AXObject
 from orca.ax_utilities import AXUtilities
 from orca.ax_utilities_relation import AXUtilitiesRelation
+from orca.ax_value import AXValue
 
 WANT = sys.argv[1] if len(sys.argv) > 1 else "zig-uikit a11y probe"
 
@@ -68,6 +69,7 @@ app = matches[0]
 print("application:", AXObject.get_name(app), AXObject.get_role_name(app))
 
 radios = []
+valued = []
 
 
 def walk(obj, depth=0):
@@ -80,6 +82,8 @@ def walk(obj, depth=0):
         print("  " * (depth + 1) + f"{AXObject.get_role_name(ch)}: {AXObject.get_name(ch)!r}{tag}")
         if AXUtilities.is_radio_button(ch):
             radios.append(ch)
+        if AXObject.supports_value(ch):
+            valued.append(ch)
         walk(ch, depth + 1)
 
 
@@ -94,3 +98,13 @@ for r in radios:
     says = f"{pos + 1} of {size}" if pos >= 0 else f"nothing (position {pos})"
     print(f"  {AXObject.get_name(r)!r:16} checked={AXUtilities.is_checked(r)!s:5}"
           f" member-of={sorted(members)} -> {says}")
+
+print()
+print(f"{len(valued)} objects carry the value interface; what Orca reads:")
+for v in valued:
+    print(f"  {AXObject.get_role_name(v)} {AXObject.get_name(v)!r}:"
+          f" min={AXValue.get_minimum_value(v)} max={AXValue.get_maximum_value(v)}"
+          f" cur={AXValue.get_current_value(v)}"
+          f" step={Atspi.Value.get_minimum_increment(v)}")
+    print(f"      value text={AXValue.get_current_value_text(v)!r}"
+          f"  percent={AXValue.get_value_as_percent(v)}")

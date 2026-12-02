@@ -1008,6 +1008,36 @@ test "a scroll clamps to the content and reports what it did" {
     try testing.expectEqual(@as(f32, 0), t.style(box).scroll_y);
 }
 
+test "two scrolls with no layout between them still stop at the end" {
+    var t = try Tree.init(testing.allocator);
+    defer t.deinit();
+    // 218 of content in a 42-unit viewport, so 176 to scroll.
+    const box = try scrollBox(&t, 10, 20);
+    t.layout(viewport);
+    try testing.expectEqual(@as(f32, 176), t.scrollRange(box).h);
+
+    // Two pointer events in one frame: a drag delivers several moves before
+    // anything lays out again. The second clamp has to be against the real
+    // range and not against one recomputed from children that have not
+    // moved yet -- reading `style.scroll_y` in `scrollExtent` made the
+    // content look 50 units longer here, and the box scrolled past its end
+    // and stayed there.
+    const first = try t.scrollBy(box, 0, 50);
+    try testing.expectEqual(@as(f32, 50), first.y);
+    try testing.expectEqual(@as(f32, 176), t.scrollRange(box).h);
+
+    const second = try t.scrollBy(box, 0, 1000);
+    try testing.expectEqual(@as(f32, 126), second.y);
+    try testing.expectEqual(@as(f32, 176), t.style(box).scroll_y);
+
+    // And the layout that follows agrees with both of them.
+    t.layout(viewport);
+    _ = t.flush();
+    try testing.expectEqual(@as(f32, 176), t.scrollRange(box).h);
+    try testing.expectEqual(@as(f32, 176), t.style(box).scroll_y);
+    try testing.expectEqual(@as(f32, 0), (try t.scrollBy(box, 0, 10)).y);
+}
+
 test "content that fits does not scroll at all" {
     var t = try Tree.init(testing.allocator);
     defer t.deinit();
