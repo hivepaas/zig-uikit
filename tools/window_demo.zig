@@ -28,6 +28,7 @@ const vk = @import("zig-uikit-vulkan");
 const wl = @import("zig-uikit-wayland");
 const atspi = @import("zig-uikit-atspi");
 const rfb = @import("rfb.zig");
+const mutter = @import("mutter.zig");
 const screencopy = @import("screencopy.zig");
 const virtual_input = @import("virtual_input.zig");
 const VirtualInput = virtual_input.VirtualInput;
@@ -425,6 +426,11 @@ const Driver = struct {
     win: *wl.Window,
     vnc: ?*rfb.Client = null,
     virt: ?*VirtualInput = null,
+    /// `--mutter`: the keys go through the compositor over its
+    /// remote-desktop interface, and the pointer does not. Not a smaller
+    /// `--virtual` -- a different compositor, and the only path with a real
+    /// input method behind the keys. See `tools/mutter.zig`.
+    rd: ?*mutter.Session = null,
 
     fn move(self: *Driver, p: ui.Point) !void {
         // VNC is in the output's pixels and layout is in surface units; the
@@ -464,6 +470,21 @@ const Driver = struct {
                 else => return error.NoKeyCodeForKey,
             };
             return vi.tap(code, ev.mods.shift);
+        }
+        if (self.rd) |rd| {
+            // Mutter takes a keysym and finds the key itself, so no table
+            // here. It injects into the session, which means the key goes to
+            // whatever has keyboard focus -- not necessarily this window. A
+            // script that typed into someone else's window would be a bug
+            // with consequences outside this process, so it stops instead.
+            // The virtual keyboard above needs no such check: it is the
+            // window's own connection and sway sends it nowhere else.
+            if (!self.win.focused) return error.WindowNotFocusedForInjection;
+            if (ev.mods.shift) try rd.keysym(rfb.keysym.shift_l, true);
+            try rd.keysym(sym, true);
+            try rd.keysym(sym, false);
+            if (ev.mods.shift) try rd.keysym(rfb.keysym.shift_l, false);
+            return;
         }
         const v = self.vnc orelse return self.win.keys.push(ev);
         if (!ev.mods.shift) return v.tap(sym);
@@ -641,6 +662,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var focus_test = false;
     var cursor_test = false;
     var vnc = false;
+    var use_mutter = false;
     var screencopy_check = false;
     var virtual = false;
     var cursor_shape_test = false;
@@ -670,6 +692,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // compositor, over VNC. Needs Weston's VNC backend and its user's
         // password; see README.
         if (std.mem.eql(u8, a, "--vnc")) vnc = true;
+        // With `--focus`: the keys go through the compositor, over mutter's
+        // remote-desktop interface -- a GNOME session instead of the VNC
+        // path's Weston. The pointer stays direct; `tools/mutter.zig` says
+        // why.
+        if (std.mem.eql(u8, a, "--mutter")) use_mutter = true;
         // With `--capture`: the compositor's picture of the output, read
         // back through ext-image-copy-capture (sway has it), against the
         // frame presented.
@@ -693,6 +720,21 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // step checked, rather than a count of steps fed to the window.
     const wheel_test = scroll_test > 0 and virtual;
     if (wheel_test) scroll_test = 0;
+    // Three ways of putting input somewhere other than the window's own
+    // queue, each one a different compositor's. Two at once would be two
+    // sources for one step.
+    var input_paths: u8 = 0;
+    if (vnc) input_paths += 1;
+    if (virtual) input_paths += 1;
+    if (use_mutter) input_paths += 1;
+    if (input_paths > 1) {
+        std.debug.print("--vnc, --virtual and --mutter are three compositors' ways of doing the same thing; pick one\n", .{});
+        return error.TwoInputPaths;
+    }
+    if (use_mutter and !focus_test) {
+        std.debug.print("--mutter is for --focus: nothing else here sends keys\n", .{});
+        return error.MutterNeedsFocus;
+    }
     if (cursor_test and !vnc) {
         std.debug.print("--cursor needs --vnc: without a compositor's seat there is no pointer to have an image\n", .{});
         return error.CursorNeedsVnc;
@@ -895,7 +937,20 @@ pub fn main(init: std.process.Init.Minimal) !void {
         });
         if (win.pointer == null or win.keyboard == null) return error.NoVirtualInput;
     }
-    var driver: Driver = .{ .win = win, .vnc = if (vnc_client) |*v| v else null, .virt = virt };
+    // Opened before the first frame for the same reason, and mutter ends the
+    // session when this connection goes.
+    var rd_session: ?mutter.Session = null;
+    defer if (rd_session) |*r| r.close();
+    if (use_mutter) {
+        rd_session = try mutter.Session.open(gpa);
+        std.debug.print("keys through the compositor: mutter's remote-desktop session {s}\n", .{rd_session.?.path});
+    }
+    var driver: Driver = .{
+        .win = win,
+        .vnc = if (vnc_client) |*v| v else null,
+        .virt = virt,
+        .rd = if (rd_session) |*r| r else null,
+    };
     var focus_at: usize = 0;
     var focus_wrong: u32 = 0;
     // Tabs handled with Shift held. Counted because a Shift that never
@@ -1125,8 +1180,20 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 // drift apart; a check of only one would pass if they did.
                 const btn_off = demo.ok_button.?.state.disabled and
                     ax.get(demo.ok_button.?.node).?.state.disabled;
-                const typed_one = s.len == focus_before.items.len + 1 and
-                    doc.focus > 0 and s[doc.focus - 1] == 'x';
+                // The letter reached the field -- which is the only thing
+                // the step is about, since what it proves is that the key was
+                // routed there and not to the focus layer or the button.
+                // *Where* it lands is the input method's business: with none
+                // attached it goes into the document, and with one that
+                // composes it goes into the preedit instead and the document
+                // is deliberately left alone until the commit. ibus-bamboo
+                // does the second, which is how the disjunction got here --
+                // `--mutter` is the first run with a real input method on the
+                // other end of the keys.
+                const typed_one = (s.len == focus_before.items.len + 1 and
+                    doc.focus > 0 and s[doc.focus - 1] == 'x') or
+                    std.mem.eql(u8, doc.preedit.items, "x");
+                const no_preedit = doc.preedit.items.len == 0;
                 const same_text = std.mem.eql(u8, s, focus_before.items);
                 const same_sel = doc.focus == focus_sel[0] and doc.anchor == focus_sel[1];
                 const nay = std.mem.indexOf(u8, s, "này").?;
@@ -1142,7 +1209,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     7 => on_check and checked and !btn_off and focus.activated == 2 and same_text,
                     8 => on_button,
                     9 => focus.activated == 3 and same_text,
-                    10 => same_text,
+                    // "Nothing" has to mean nothing anywhere, preedit
+                    // included: the bug this run found was a preedit left
+                    // behind, and the document alone would not have seen it.
+                    10 => same_text and no_preedit,
                     11 => onRadio(g, &ax, focus.node, 1),
                     // An arrow moves *and* chooses, and the key never
                     // reaches the field: the same four keys move its caret.
@@ -1260,6 +1330,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     focus_steps.len,             focus_wrong,              focus.activated, win.buttons.dropped,
                     win.from_compositor.buttons, win.from_compositor.keys,
                 });
+                // Sent beside received, because the two can differ and the
+                // difference is the whole point: a `NotifyKeyboardKeysym`
+                // that mutter answers without the window hearing anything is
+                // a silent pass otherwise.
+                if (rd_session) |r| std.debug.print(
+                    "sent to the compositor: {d} key presses and releases\n",
+                    .{r.keys_sent},
+                );
                 if (focus_wrong > 0) return error.FocusScriptDiverged;
                 break;
             }

@@ -2417,12 +2417,13 @@ interface the scroll bar wants.
 
 ### What is not verified
 
-The two `--focus` scripts again, which grew to 29 and 26 steps. Adding a Tab
-stop moved them, and the windowless walk is what noticed — one line said
-`WRONG` the moment the group was built, before anything else had been
-touched, which is the whole reason that walk exists. Its sixteen keyboard
-steps now cover the group; the compositor, the input method, click timing and
-the pixels still do not run here.
+The macOS `--focus` script, now 26 steps and still never run. The Linux one,
+now 29, has since been run every way there is here: direct, over VNC, through
+sway's virtual pointer and keyboard at five scales, and with its keys through
+a GNOME session's input method. Adding a Tab stop moved both scripts, and the
+windowless walk is what noticed — one line said `WRONG` the moment the group
+was built, before anything else had been touched, which is the whole reason
+that walk exists.
 
 One macOS-specific doubt worth writing down: with a radio focused the field is
 not the text target, so an arrow should arrive as an ordinary key the way
@@ -2747,6 +2748,13 @@ The six extra key events are three Shifts, each pressed and released. The
 steps now also count Tabs handled with Shift held, so a Tab that wraps round
 can no longer pass for Shift-Tab. With the keysyms put back, four steps
 fail, including the one that used to pass by coincidence.
+
+### Both captures above are of shorter scripts
+
+They were measured on the test VM when `--focus` had 13 steps and then 23.
+The check box and the radio group made it 29. The 29-step script is measured
+under sway below, at five scales and through a virtual pointer and keyboard,
+and on a GNOME session in "`--mutter`" after that.
 
 ### The cursor, on Wayland
 
@@ -3131,6 +3139,111 @@ scale: 423 units at 1, 429 at 1.5 and 436 at 2, in the same 900x560 window.
 The script works out the end from the tree, so it passed anyway. The fonts
 were the cause, and the end is now 423 at every scale (see "The same layout
 at every scale").
+
+### `--mutter`: a real input method behind the keys
+
+The paths above put input into the window through a compositor; this one is
+not a smaller version of them. `--virtual` does keys *and* pointer, at five
+scales, and is the way to check the script. What `--mutter` has that nothing
+else here does is **a real input method on the other end of the keys** — and
+on its first run it found a bug none of the other paths can reach.
+
+It is `org.gnome.Mutter.RemoteDesktop`, mutter's own interface on the session
+bus, with `NotifyKeyboardKeysym`. `tools/mutter.zig` is that and nothing else.
+The compositor is a GNOME session the developer is already logged into, with
+whatever input method they actually use attached — here ibus-bamboo 0.8.5,
+Vietnamese Telex.
+
+Two things it is worth being exact about.
+
+**The connection owns the session.** Mutter destroys a session when the D-Bus
+connection that created it goes away, so a `gdbus call` creates one that is
+already gone before anything can be sent to it — found by introspecting the
+returned object and getting an empty interface back. The tool keeps a private
+connection and ends the session by closing it.
+
+**The pointer is not on this path.** `NotifyPointerMotionAbsolute` wants
+screen coordinates and a ScreenCast stream; `NotifyPointerMotionRelative`
+wants a delta from wherever the pointer is. Both need to know where the window
+is, and a Wayland client cannot know that — a surface has no position. That is
+the same fact from the other side as sway's virtual pointer being *mapped onto
+the output layout*: there, the compositor is told how to place the points, so
+the client never has to know. Mutter's interface has no equivalent. So
+`--mutter` sends keys and leaves the clicks direct, and the counters say which
+is which:
+
+```
+keys through the compositor: mutter's remote-desktop session /org/gnome/Mutter/RemoteDesktop/Session/u3
+...
+29 steps, 0 wrong; 8 control presses, 0 pointer events dropped
+from the compositor: 0 button events, 44 key events
+sent to the compositor: 46 key presses and releases
+```
+
+Sent is printed beside received because the two differ, and the difference is
+information rather than a fault: **46 sent, 44 arrived.** The two that did not
+are the presses of the letter typed while the field had focus. An input method
+that takes a key does not forward it — the client is told about the preedit
+instead — so a swallowed press is the input method working. Mutter also holds
+a Shift sent as a keysym, which Weston's VNC backend drops: the five Shift-Tab
+steps pass here with no key codes and no modifier state sent by hand.
+
+**The bug.** Three steps failed on the first run, and all three were about the
+letter `x`:
+
+```
+  a letter types into the field Tab reached that way -- WRONG
+  a letter types into it again -- WRONG
+click refused: a composition is in progress
+  a click in the field focuses it and places the caret, in one click -- WRONG
+```
+
+The first two were the *script* being wrong, and wrong in a way no run without
+an input method could show. ibus-bamboo turns the first letter of a syllable
+into a preedit, so the document does not grow and `s.len == before + 1` is
+false. What the step is about is that the key was routed to the field rather
+than to the focus layer or the button — and with an input method attached, the
+preedit is the proof of exactly that. The check is now "the document grew by
+the letter, or the preedit holds it", which reduces to the old one when
+nothing composes. Step 10 gained the mirror of it: "a letter with the button
+focused types nothing" now has to mean nothing anywhere, preedit included.
+
+The third was a real bug. `Window.focusTextInput` disabled text input when
+focus left the field but left the document's preedit standing — provisional
+text that no input method owned any more. The field refuses the pointer while
+a composition is open, so a click back into the field was refused for the rest
+of the run: **the field had become permanently unclickable.** `tiLeave` had
+this right for the case where the *surface* loses text-input focus, with a
+comment saying why; the case where the surface keeps focus and the widget does
+not was missed. Both now call one `dropOrphanedPreedit`, which is where the
+rule is written down. Taking that one call back out brings the refusal
+straight back — so the call site is measured, and the unit test beside it
+covers the function.
+
+What a real engine did, once the keys went through it:
+
+```
+0 keystrokes handled, 6 left for the application
+  text-input focus gained 1 times, 1 resyncs sent, 1 stale `done` events
+  input-method events: 12 done, 6 preedit, 2 commit, 0 delete_surrounding
+```
+
+**6 preedits and 2 commits**, where every run before this one had zero of
+each: composition had only ever been driven through `ui.input_method.apply`.
+The stale-`done` path fired too — one arrived, one resync was sent — and until
+now that had a unit test and no measurement.
+
+Over four runs the steps, the key counts, the preedits, the commits, the
+resync and the stale `done` were the same every time. `done` was not: 10, 12,
+12 and 13. That is the input method deciding how many times to commit its
+state, which is its business and not something to assert on — the numbers
+beside it are the ones that mean anything. The same script on the same
+machine without `--mutter` reports `0 preedit, 0 commit`: the input method is
+advertised and gains focus, but no key reaches the compositor, so ibus sees
+none.
+
+Not on this path: the pointer, and so mutter's own routing of a click to a
+surface. sway's is measured above; mutter's is not.
 
 ## A check that was not checking
 

@@ -808,6 +808,15 @@ pub const Window = struct {
     /// compositor may write into it from inside `pump`.
     pub fn focusTextInput(self: *Window, doc: ?*ui.Document) void {
         if (self.ime_doc == doc) return;
+        // The document being let go of may still be composing. Found by
+        // running a real input method: ibus-bamboo turns a letter into a
+        // preedit, and when focus then moved to a button the preedit stayed
+        // in the document -- so a click back into the field was refused for
+        // the rest of the run, because the field refuses the pointer while a
+        // composition is open. `tiLeave` had this right for the case where
+        // the *surface* loses focus; this is the case where the surface keeps
+        // it and the widget does not.
+        if (dropOrphanedPreedit(self.ime_doc)) self.ime_dirty = true;
         self.ime_doc = doc;
         if (doc == null) self.disableTextInput() else self.enableTextInput();
     }
@@ -1600,15 +1609,24 @@ fn tiLeave(
     self.ti_entered = false;
     self.ime_enabled = false;
     self.pending.reset();
-    // A composition in progress is over, and its preedit was never in the
-    // document. Leaving it on screen would draw text that nothing can commit
-    // and that the next keystroke would have to interleave with.
-    if (self.ime_doc) |doc| {
-        if (doc.composition_active) {
-            doc.endComposition();
-            self.ime_dirty = true;
-        }
-    }
+    if (dropOrphanedPreedit(self.ime_doc)) self.ime_dirty = true;
+}
+
+/// Ends a composition whose input method is no longer attached to the
+/// document, and says whether there was one.
+///
+/// A preedit never enters the document, so one left behind is text on screen
+/// that nothing can commit, that the next keystroke would have to interleave
+/// with, and -- because the field refuses the pointer while a composition is
+/// open -- that makes the field unclickable. Two things orphan one: the
+/// surface losing text-input focus (`tiLeave`) and the focused widget
+/// changing (`focusTextInput`). Both are the same rule, so it is written
+/// once.
+fn dropOrphanedPreedit(doc: ?*ui.Document) bool {
+    const d = doc orelse return false;
+    if (!d.composition_active) return false;
+    d.endComposition();
+    return true;
 }
 
 fn tiPreedit(
@@ -2203,4 +2221,35 @@ test "surrounding text follows the document and never carries the preedit" {
     const after = ui.input_method.surrounding(&doc, ui.input_method.max_surrounding);
     try testing.expectEqualStrings("tiếng Việt", after.text);
     try testing.expectEqual(@as(u32, "tiếng Việt".len), after.cursor);
+}
+
+test "a preedit the widget focus left behind is dropped, not kept" {
+    var p: Pending = .{};
+    defer p.deinit(testing.allocator);
+    var doc = ui.Document.init(testing.allocator);
+    defer doc.deinit();
+
+    // A composition in progress, as ibus-bamboo opens on the first letter of
+    // a syllable: the document is still empty and the preedit holds it.
+    p.setPreedit(testing.allocator, "x", 1, 1);
+    _ = try deliver(&p, &doc, false);
+    try testing.expectEqualStrings("", doc.text());
+    try testing.expectEqualStrings("x", doc.preedit.items);
+    try testing.expect(doc.composition_active);
+
+    // Focus moves to something that is not a text field. The input method is
+    // no longer attached to this document, so the preedit it owned goes with
+    // it -- otherwise the field draws provisional text nothing can commit and
+    // refuses every click for as long as it is there.
+    try testing.expect(dropOrphanedPreedit(&doc));
+    try testing.expectEqualStrings("", doc.preedit.items);
+    try testing.expect(!doc.composition_active);
+    // The document itself is untouched: a preedit was never in it, so
+    // dropping one commits nothing and deletes nothing.
+    try testing.expectEqualStrings("", doc.text());
+
+    // And it is only news once: a second call has nothing to drop, so the
+    // caller is not told to reshape a field that did not change.
+    try testing.expect(!dropOrphanedPreedit(&doc));
+    try testing.expect(!dropOrphanedPreedit(null));
 }

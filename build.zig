@@ -243,13 +243,19 @@ fn addLinux(
     });
     for (dbus_inc) |p| dbus_c.addIncludePath(.{ .cwd_relative = p });
 
+    // One module for both users of it: the accessibility bridge, and
+    // `tools/mutter.zig`, which drives the compositor's own remote-desktop
+    // interface. Two `createModule` calls would be two types for one
+    // `DBusConnection`.
+    const dbus_mod = dbus_c.createModule();
+
     const atspi_mod = b.addModule("zig-uikit-atspi", .{
         .root_source_file = b.path("src/platform/atspi.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "dbus", .module = dbus_c.createModule() },
+            .{ .name = "dbus", .module = dbus_mod },
             .{ .name = "zig-uikit", .module = mod },
         },
     });
@@ -271,9 +277,14 @@ fn addLinux(
                 // The C declarations, for `screencopy.zig`: the same module
                 // the window uses, so a `wl_output` is one type in both.
                 .{ .name = "vk", .module = c_mod },
+                // For `tools/mutter.zig`: `--mutter` sends the script's keys
+                // through the compositor over its remote-desktop interface.
+                .{ .name = "dbus", .module = dbus_mod },
             },
         }),
     });
+    for (dbus_inc) |p| window_demo.root_module.addIncludePath(.{ .cwd_relative = p });
+    window_demo.root_module.linkSystemLibrary("dbus-1", .{});
     window_demo.root_module.addCSourceFile(.{ .file = ics.code, .flags = &.{"-std=c99"} });
     window_demo.root_module.addCSourceFile(.{ .file = icc.code, .flags = &.{"-std=c99"} });
     window_demo.root_module.addCSourceFile(.{ .file = ftl.code, .flags = &.{"-std=c99"} });
