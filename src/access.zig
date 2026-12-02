@@ -81,6 +81,24 @@ pub const Role = enum {
     /// `scroll bar` role with nothing behind it is worse than no node at all,
     /// announced and then silent when asked anything.
     scroll_bar,
+    /// A scrolled view: the box and its bars, together.
+    ///
+    /// Not the box that clips -- the thing that *holds* the box and the bar,
+    /// because that is where both of them are children of one node. Without
+    /// it the bar's accessibility parent is whatever registered ancestor it
+    /// happens to have, which is a bar that belongs to nothing.
+    scroll_pane,
+    /// A sequence of items a screen reader can count.
+    ///
+    /// The role exists for `list_item` to be inside: an item's position in
+    /// its set is what makes "3 of 20" possible, and a set needs a
+    /// container. **Not** `list_box`, which AT-SPI numbers separately (98)
+    /// and which Orca treats differently -- see the README.
+    list,
+    /// One entry of a `list`. Its name is what the entry says, all of it:
+    /// a row of three labels is one thing read once, not three things read
+    /// in a row.
+    list_item,
 };
 
 /// Whether a run of these, under one accessibility parent, is **one** Tab
@@ -93,7 +111,12 @@ pub const Role = enum {
 pub fn isOneOfAGroup(r: Role) bool {
     return switch (r) {
         .radio_button => true,
-        .window, .group, .static_text, .text_field, .button, .check_box, .scroll_bar => false,
+        // A list's items would be the other way round once a list is
+        // focusable -- one Tab stop with the arrows inside it, like the radio
+        // group -- but nothing here takes focus into a list yet, and a role
+        // that claimed to be one stop while being none would be a Tab order
+        // that disagrees with itself.
+        .window, .group, .static_text, .text_field, .button, .check_box, .scroll_bar, .scroll_pane, .list, .list_item => false,
     };
 }
 
@@ -110,7 +133,7 @@ pub fn isPressable(r: Role) bool {
         .button, .check_box, .radio_button => true,
         // A scroll bar is dragged, not pressed, and `pointer.zig` owns that:
         // a press on the thumb takes hold of it rather than arming it.
-        .window, .group, .static_text, .text_field, .scroll_bar => false,
+        .window, .group, .static_text, .text_field, .scroll_bar, .scroll_pane, .list, .list_item => false,
     };
 }
 

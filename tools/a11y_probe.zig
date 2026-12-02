@@ -102,14 +102,27 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // bits. The box is 100 units tall and holds 400, so the bar's maximum
     // value is 300 and its current one is wherever the box is scrolled to.
     const list_row = try t.appendChild(t.root(), .{ .axis = .row, .align_items = .stretch });
+    // AT-SPI's shape for a scrolled view: a pane holding the box and the bar.
+    _ = try at.add(&t, list_row, .{ .role = .scroll_pane });
     const list = try t.appendChild(list_row, .{
         .width = .{ .fixed = 200 },
         .height = .{ .fixed = 100 },
     });
-    for (0..8) |_| _ = try t.appendChild(list, .{
-        .height = .{ .fixed = 50 },
-        .flex_shrink = 0,
-    });
+    _ = try at.add(&t, list, .{ .role = .list, .name = "Danh sách" });
+    // Eight items in a box that shows two, which is the case that matters:
+    // six of them are scrolled out of sight, and whether a client is told
+    // that is the question the README's chapter on `showing` is about.
+    for (0..8) |i| {
+        const row_el = try t.appendChild(list, .{
+            .height = .{ .fixed = 50 },
+            .flex_shrink = 0,
+        });
+        var buf: [32]u8 = undefined;
+        _ = try at.add(&t, row_el, .{
+            .role = .list_item,
+            .name = try std.fmt.bufPrint(&buf, "Hàng {d}", .{i + 1}),
+        });
+    }
     var bar: ui.ScrollBar = try .init(&t, &at, list_row, list, .vertical, "Danh sách", .{}, .{});
 
     t.layout(.{ .w = 400, .h = 200 });

@@ -2633,6 +2633,109 @@ a scroll range it had already answered elsewhere. That is also why
 A test asserts the two surviving computations give the same number, with
 padding on the box, where an off-by-padding would show.
 
+## Forty labels in a row, and the shape that makes them a list
+
+Pointing the oracle at the window demo rather than the probe answered a
+question nobody had asked: **the accessibility tree was flat.** Eighty nodes,
+and almost every one of them a direct child of the window.
+
+```
+    frame: 'zig-uikit demo'
+      label: 'Trang chủ'
+      ...
+      label: 'Hàng thứ 1 — tiếng Việt đã được tạo hình'
+      label: '37 KB'
+      label: 'Hàng thứ 2 — tiếng Việt đã được tạo hình'
+      label: '74 KB'
+```
+
+Every row's text was there — `label()` registers each one, so nothing was
+*missing*. What was missing was any statement that two of those forty labels
+are one row, that there are twenty rows, or that they scroll. A screen reader
+read forty labels in a row.
+
+### The shape AT-SPI asks for
+
+A scrolled view is a `scroll pane` holding the content and its bars; the
+content is a `list` of `list item`s. Three roles, read off the library with
+the rest — `scroll pane` is 49, `list` 31, `list item` 32 — and the shape
+falls out of the layout that was already there:
+
+```
+    scroll pane: ''
+      list: 'Danh sách'
+        list item: 'Hàng thứ 1 — tiếng Việt đã được tạo hình, 37 KB'
+          label: 'Hàng thứ 1 — tiếng Việt đã được tạo hình'
+          label: '37 KB'
+        ...
+      scroll bar: 'Danh sách'
+```
+
+The pane is registered on the **row** that holds the box and the bar, not on
+the box that clips — that is the element with both of them under it, and it
+is why the bar stops belonging to nothing. Last commit's chapter left the
+bar's accessibility parent as "whatever registered ancestor it happens to
+have"; the pane is the answer.
+
+An item's name is the whole row, both labels: `"Hàng thứ 3 …, 111 KB"`. The
+labels stay nodes underneath it, as a GTK row's children do, so flat review
+can still reach either half — what changed is that there is now something
+above them that can be counted. Orca, asked through its own code:
+
+```
+  'Hàng thứ 3 — tiếng Việt đã được tạo hình, 111 KB'  -> 3 of 20
+```
+
+### Registration order *is* the tree
+
+A node's parent is its nearest already-registered ancestor. That makes the
+order of the `register` calls in `demo.build` the shape of the tree — and
+moving one of them silently reparents a subtree, with nothing failing, no
+test going red and not a pixel different.
+
+So `zig build demo` now checks the shape, with no bus and no window:
+
+```
+  the clipped box is a `list`                             -- ok
+  whose parent is a `scroll pane`                         -- ok
+  and whose other child is the scroll bar                 -- ok
+  with one `list item` per row                            -- ok
+  each named with everything the row says                 -- ok
+  whose own labels hang under it, not under the window    -- ok
+```
+
+Registering the list *after* its rows — one line moved — turns two of those
+`WRONG`: the rows end up as the window's children again and the list ends up
+empty. Dropping the pane turns one `WRONG`, and the interesting part is
+which one: "whose other child is the scroll bar" stays `ok`, because the list
+and the bar land under the same wrong parent and the *relationship* survives
+while the *role* does not. Two checks that look redundant are not.
+
+### A lie the client requires
+
+Six of the probe's eight rows are scrolled out of sight, and all eight tell a
+client they are `showing`. The bridge does not know what is clipped: that
+state is unconditional. It is worth knowing what the truth would cost, so the
+truth was sent, and it costs the list:
+
+| role sent | `showing` on a clipped row | what Orca says |
+| --- | --- | --- |
+| `list` (31) | true for all — what is sent | `1 of 8` … `8 of 8` |
+| `list` (31) | truthful | `1 of 2`, `2 of 2`, then **nothing** |
+| `list box` (98) | truthful | `1 of 8` … `8 of 8` |
+
+Orca filters a set's members by `showing` unless they are inside a combo box
+or a **list box**, which AT-SPI numbers separately at 98. So a twenty-row
+list that told the truth about what is on screen would become a two-row list,
+and six rows would get no position at all — not a wrong number, no number.
+
+Two ways to be right, then, and the second one is honest about both the state
+and the count. It is not taken, because `list box` means a list you *select*
+from in AT-SPI and this list is not one: it would be lying about the role to
+tell the truth about the state. What is written down instead is the
+consequence — if clipping ever does reach the state set, the role has to
+become `list box` in the same commit, or the list shrinks to what fits.
+
 ### What a screen reader is still not told
 
 The group's *label* goes unsent as a relation: AT-SPI has `labelled-by` and
@@ -2642,10 +2745,11 @@ nearest named panel, and the panel here is named "Sắp xếp" — but that is
 reading the code, not running it, which is the mistake the chapter above
 exists to correct. It is not measured.
 
-The scrolled box is not a `scroll pane` and the bar is not its child: AT-SPI's
-shape for a scrolled view is a pane holding the content and its bars, and
-here the bar's accessibility parent is whatever registered ancestor it
-happens to have. The list is not a node at all. That is the next piece.
+The list does not take focus, so its items are not a Tab stop and the arrow
+keys do not move between them. `isOneOfAGroup` says `false` for `list_item`
+for that reason and names it: a role that claimed to be one Tab stop while
+being none would be a Tab order that disagrees with itself. The radio group
+is the shape this will take when something does focus a list.
 
 ### What is not verified
 

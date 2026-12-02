@@ -69,6 +69,8 @@ pub const Role = enum(u32) {
     /// "scroll bar". Only worth sending with the `Value` interface behind
     /// it -- see `access.Role.scroll_bar`.
     scroll_bar = 48,
+    /// A scrolled view. 49, read off the library with the rest.
+    scroll_pane = 49,
     separator = 50,
     /// A multi-line text view. A single-line field is `entry`.
     text = 61,
@@ -103,6 +105,7 @@ pub const Role = enum(u32) {
             .check_box => "check box",
             .radio_button => "radio button",
             .scroll_bar => "scroll bar",
+            .scroll_pane => "scroll pane",
             .separator => "separator",
             .text => "text",
             .window => "window",
@@ -263,6 +266,12 @@ pub fn roleOf(r: access.Role) Role {
         .check_box => .check_box,
         .radio_button => .radio_button,
         .scroll_bar => .scroll_bar,
+        .scroll_pane => .scroll_pane,
+        // 31 and 32, which were in this table from the start and had no
+        // sender until now. `list_box` is 98 and is *not* what this is: see
+        // the README on what Orca does differently with each.
+        .list => .list,
+        .list_item => .list_item,
     };
 }
 

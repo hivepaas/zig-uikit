@@ -1076,6 +1076,13 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         .gap = 6,
         .align_items = .stretch,
     });
+    // The row holding the box and its bar is the `scroll pane`, which is
+    // AT-SPI's shape for a scrolled view: the pane holds the content and the
+    // bars. Registered here rather than on the box that clips, because this
+    // is the element that has both of them under it -- without it the bar's
+    // accessibility parent is whatever happened to be registered above, and
+    // a bar that belongs to nothing is what a screen reader was getting.
+    _ = try register(t, list_row, .{ .role = .scroll_pane });
     const list = try t.appendChild(list_row, .{
         .axis = .col,
         .width = .{ .grow = 1 },
@@ -1085,6 +1092,12 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         .align_items = .stretch,
     });
     list_panel = list;
+    // Registered before the rows, so that they are its children: a node's
+    // parent is its nearest registered ancestor, which makes registration
+    // order the tree's shape. Before this the twenty rows' forty labels were
+    // siblings of the window -- forty labels in a row with nothing saying
+    // which two of them were one row, let alone that there were twenty.
+    _ = try register(t, list, .{ .role = .list, .name = "Danh sách" });
     t.setPaint(list, .{
         .background = card,
         .border_color = line,
@@ -1116,10 +1129,20 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         });
         var name_buf: [64]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buf, "Hàng thứ {d} — tiếng Việt đã được tạo hình", .{i + 1});
-        _ = try label(t, row, ui_font, atlas, name, bright);
-        _ = try spacer(t, row);
         var size_buf: [32]u8 = undefined;
         const size = try std.fmt.bufPrint(&size_buf, "{d} KB", .{(i + 1) * 37});
+        // The item's name is the whole row, both labels, because that is what
+        // the row says. Its labels stay nodes of their own underneath it --
+        // as a GTK row's do -- so that flat review can still reach either
+        // half; what changes is that there is now something above them
+        // saying they are one row of twenty.
+        var item_buf: [128]u8 = undefined;
+        _ = try register(t, row, .{
+            .role = .list_item,
+            .name = try std.fmt.bufPrint(&item_buf, "{s}, {s}", .{ name, size }),
+        });
+        _ = try label(t, row, ui_font, atlas, name, bright);
+        _ = try spacer(t, row);
         _ = try label(t, row, ui_font, atlas, size, dim);
     }
 
@@ -1284,6 +1307,9 @@ pub fn main() !void {
 
     std.debug.print("the scroll bar, over the list this interface has:\n", .{});
     wrong += walkScroll(&t, &sc);
+
+    std.debug.print("the accessibility tree's shape around the list:\n", .{});
+    wrong += walkTreeShape(&at);
 
     std.debug.print("the same interface built for displays of other scales:\n", .{});
     wrong += try sameLayoutAtEveryScale(gpa);
@@ -1586,6 +1612,68 @@ fn walkPointer(
 
 fn mid(r: ui.Rect) ui.Point {
     return .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 };
+}
+
+/// That the list is a list to a screen reader, and not forty loose labels.
+///
+/// Registration *order* is the accessibility tree's shape -- a node's parent
+/// is its nearest already-registered ancestor -- so moving one `register`
+/// call in `build` silently reparents a subtree, with nothing failing and
+/// nothing drawn differently. That is what this is for. Before the scroll
+/// pane, the list and the items existed, every one of those forty labels was
+/// a direct child of the window, and a screen reader read them in a row with
+/// nothing saying which two were one row of twenty.
+fn walkTreeShape(at: *const ui.access.Tree) u32 {
+    var wrong: u32 = 0;
+    const check = struct {
+        fn is(ok: bool, what: []const u8, w: *u32) void {
+            if (!ok) w.* += 1;
+            std.debug.print("  {s:<54} -- {s}\n", .{ what, if (ok) "ok" else "WRONG" });
+        }
+    };
+
+    const list_node = at.nodeFor(list_panel) orelse {
+        check.is(false, "the list is a node at all", &wrong);
+        return wrong;
+    };
+    const list = at.get(list_node).?;
+    check.is(list.role == .list, "the clipped box is a `list`", &wrong);
+
+    const pane_id = at.parent(list_node) orelse ui.access.no_node;
+    const pane = at.get(pane_id);
+    check.is(pane != null and pane.?.role == .scroll_pane, "whose parent is a `scroll pane`", &wrong);
+
+    // The bar is the pane's *other* child. AT-SPI's shape for a scrolled
+    // view is the pane holding the content and the bars, and the bar being a
+    // layout sibling of the box is what makes that fall out rather than
+    // having to be arranged.
+    const bar_node = if (list_bar) |b| b.node else ui.access.no_node;
+    check.is(
+        bar_node != ui.access.no_node and at.parent(bar_node) == pane_id,
+        "and whose other child is the scroll bar",
+        &wrong,
+    );
+
+    var items: u32 = 0;
+    var named: u32 = 0;
+    for (at.children(list_node)) |c| {
+        const n = at.get(c) orelse continue;
+        if (n.role != .list_item) continue;
+        items += 1;
+        // The name is the whole row, both labels: "Hàng thứ 3 ..., 111 KB".
+        // A row whose name were one of its two labels would read as half a
+        // row, and this is how that stays caught.
+        if (std.mem.indexOf(u8, n.name, "KB") != null) named += 1;
+    }
+    check.is(items == row_total, "with one `list item` per row", &wrong);
+    check.is(named == items, "each named with everything the row says", &wrong);
+
+    // And the labels inside a row are that row's children now, not the
+    // window's.
+    const first = at.children(list_node);
+    const kids = if (first.len > 0) at.children(first[0]).len else 0;
+    check.is(kids >= 2, "whose own labels hang under it, not under the window", &wrong);
+    return wrong;
 }
 
 /// The scroll bar over the list this interface actually has, rather than

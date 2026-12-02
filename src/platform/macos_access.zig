@@ -355,6 +355,17 @@ fn role(self: id, _: objc.SEL) callconv(.c) ?id {
         // `accessibilityValue` to be worth announcing at all -- see `value`
         // below and the note in `src/scroll_bar.zig`.
         .scroll_bar => "AXScrollBar",
+        // `NSAccessibilityScrollAreaRole`. AppKit's name for what AT-SPI
+        // calls a scroll pane, and the names being different is the whole
+        // reason `access.Role` is its own short list rather than either
+        // platform's.
+        .scroll_pane => "AXScrollArea",
+        .list => "AXList",
+        // AppKit has no list *item*: a row of a list is an `AXRow`, and the
+        // roles that sound closer -- `AXStaticText`, `AXCell` -- say the
+        // wrong thing about something a list counts. Written from Linux and
+        // compiled; never watched with VoiceOver.
+        .list_item => "AXRow",
     });
 }
 

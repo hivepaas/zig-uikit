@@ -42,6 +42,7 @@ import orca.input_event_manager  # noqa: F401  -- breaks the import cycle; must 
 from orca.ax_object import AXObject
 from orca.ax_utilities import AXUtilities
 from orca.ax_utilities_relation import AXUtilitiesRelation
+from orca.ax_utilities_state import AXUtilitiesState
 from orca.ax_value import AXValue
 
 WANT = sys.argv[1] if len(sys.argv) > 1 else "zig-uikit a11y probe"
@@ -70,6 +71,7 @@ print("application:", AXObject.get_name(app), AXObject.get_role_name(app))
 
 radios = []
 valued = []
+items = []
 
 
 def walk(obj, depth=0):
@@ -84,6 +86,8 @@ def walk(obj, depth=0):
             radios.append(ch)
         if AXObject.supports_value(ch):
             valued.append(ch)
+        if AXUtilities.is_list_item(ch):
+            items.append(ch)
         walk(ch, depth + 1)
 
 
@@ -108,3 +112,12 @@ for v in valued:
           f" step={Atspi.Value.get_minimum_increment(v)}")
     print(f"      value text={AXValue.get_current_value_text(v)!r}"
           f"  percent={AXValue.get_value_as_percent(v)}")
+
+print()
+print(f"{len(items)} list items; what Orca would say of each:")
+for it in items:
+    pos = AXUtilities.get_position_in_set(it)
+    size = AXUtilities.get_set_size(it)
+    says = f"{pos + 1} of {size}" if pos >= 0 else f"nothing (position {pos})"
+    print(f"  {AXObject.get_name(it)!r:10} showing={AXUtilitiesState.is_showing(it)!s:5}"
+          f" visible={AXUtilitiesState.is_visible(it)!s:5} -> {says}")
