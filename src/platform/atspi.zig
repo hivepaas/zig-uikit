@@ -268,6 +268,18 @@ pub const Bridge = struct {
         while (c.dbus_connection_dispatch(conn) == c.DBUS_DISPATCH_DATA_REMAINS) {}
     }
 
+    /// Like `pump`, but lets libdbus do the waiting: up to `ms` inside
+    /// `poll` rather than returning immediately.
+    ///
+    /// For a process whose only job for a while is to answer: the probe's
+    /// `--hold`. Spinning on `pump` with a sleep would be a busy loop, and
+    /// `std.Thread.sleep` is gone in 0.17 anyway.
+    pub fn pumpFor(self: *Bridge, ms: i32) void {
+        const conn = self.conn orelse return;
+        _ = c.dbus_connection_read_write(conn, ms);
+        while (c.dbus_connection_dispatch(conn) == c.DBUS_DISPATCH_DATA_REMAINS) {}
+    }
+
     pub fn listeners(self: *const Bridge) u32 {
         return self.listener_count;
     }
@@ -862,6 +874,43 @@ fn appendNodeRef(it: *c.DBusMessageIter, self: *Bridge, t: Target) void {
     appendRef(it, self.unique_name, self.pathOf(t, &buf).ptr);
 }
 
+/// The one relation this bridge sends: `member-of`, on each node that is one
+/// of a group, holding the whole group.
+///
+/// Nothing is stored for it. The group is `access.groupMembers`, read live
+/// off the tree on every `GetRelationSet`, like the names and the bounds --
+/// a relation cached through a rebuild would tie a node to a sibling that no
+/// longer exists.
+///
+/// **Orca does not need this**, which was measured before it was written and
+/// is written up in the README: with no relations at all it computes the set
+/// from the same rule, all children of the parent sharing the role, and says
+/// "2 of 3" correctly. What this changes is who is guessing. A client that
+/// reads the relation is told the grouping; a client that infers it from
+/// roles is right here by agreement rather than by being told, and `member-of`
+/// is where AT-SPI says to put the answer.
+fn appendMemberOf(arr: *c.DBusMessageIter, self: *Bridge, t: Target) void {
+    const id = switch (t) {
+        .app => return,
+        .node => |n| n,
+    };
+    var members = ui.access.groupMembers(self.access, id);
+    // A node whose role is not one of a group has no set, and a group of one
+    // is not a grouping: the relation would say only "this is itself".
+    if (members.count() < 2) return;
+
+    var entry: c.DBusMessageIter = undefined;
+    _ = c.dbus_message_iter_open_container(arr, c.DBUS_TYPE_STRUCT, null, &entry);
+    appendU32(&entry, @intFromEnum(a11y.Relation.member_of));
+    var targets: c.DBusMessageIter = undefined;
+    _ = c.dbus_message_iter_open_container(&entry, c.DBUS_TYPE_ARRAY, "(so)", &targets);
+    // Including `id` itself. See `a11y.Relation.member_of`: leaving it out is
+    // what makes Orca say nothing instead of "2 of 3".
+    while (members.next()) |m| appendNodeRef(&targets, self, .{ .node = m });
+    _ = c.dbus_message_iter_close_container(&entry, &targets);
+    _ = c.dbus_message_iter_close_container(arr, &entry);
+}
+
 fn handleProps(self: *Bridge, msg: ?*c.DBusMessage, t: Target, member: []const u8) bool {
     const iface = argStr(msg, 0);
 
@@ -1073,6 +1122,7 @@ fn handleAccessible(self: *Bridge, msg: ?*c.DBusMessage, t: Target, member: []co
         c.dbus_message_iter_init_append(reply, &it);
         var arr: c.DBusMessageIter = undefined;
         _ = c.dbus_message_iter_open_container(&it, c.DBUS_TYPE_ARRAY, "(ua(so))", &arr);
+        appendMemberOf(&arr, self, t);
         _ = c.dbus_message_iter_close_container(&it, &arr);
         send(self.conn, reply);
         return true;

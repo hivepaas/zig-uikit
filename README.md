@@ -12,16 +12,17 @@ A declarative GPU UI toolkit for Zig.
 > combo box. Expect the API to change without notice.
 
 ```sh
-zig build test                           # 307 tests, no platform dependencies
+zig build test                           # 310 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 30 tests, needs a font installed
-zig build test-input                     # 22 tests, needs xkbcommon and a layout
+zig build test-input                     # 23 tests, needs xkbcommon and a layout
 zig build check-macos                    # type-checks the macOS sources, from Linux
 zig build test-gpu                       # Vulkan: 11 tests; Metal: 11 tests
 zig build gpu-demo                       # renders on the GPU, diffs against the reference
 zig build window                         # opens a window and renders into it
 zig build a11y-probe                     # drives the accessibility bridge with no window
+python3 tools/a11y_oracle.py             # asks Orca what it makes of a held-open tree
 ```
 
 `window` takes `--capture`, `--sweep`, `--type`, `--scroll` and
@@ -2401,19 +2402,129 @@ member=StateChanged  detail=checked  detail1=0
 member=StateChanged  detail=checked  detail1=1
 ```
 
-### What a screen reader is not told
+### What a screen reader is told, measured rather than assumed
 
-AT-SPI ties a group together with `member-of` relations, and this sends none:
-the accessibility tree has no notion of a relation at all. There is also no
-radio *group* role to send — that was read off the library rather than
-recalled: `Atspi.Role` offers `RADIO_BUTTON` (44, "radio button") and
+There is no radio *group* role to send — that was read off the library rather
+than recalled: `Atspi.Role` offers `RADIO_BUTTON` (44, "radio button") and
 `RADIO_MENU_ITEM`, and nothing else with RADIO or GROUP in the name. A group
-is a `panel` of radio buttons.
+is a `panel` of radio buttons, tied together by `member-of` relations.
 
-So Orca gets the role, `checkable`, and `checked` on exactly one of them. What
-it will *not* say is "2 of 3", because that comes from the relations. Named
-rather than hidden; relations are their own piece of work, like the value
-interface the scroll bar wants.
+This chapter used to end by saying that Orca would therefore not say "2 of 3",
+because that comes from the relations and none were sent. **That was wrong,
+and the next chapter is how it was found out.**
+
+## Asking the screen reader instead of guessing at it
+
+`tools/a11y_capture.sh` watches the bridge's signals with `dbus-monitor`, and
+every accessibility claim in this README until now rested on it. That is the
+right tool for a state change and the wrong one for everything else: a
+signal is all it can see, and a role, a name or a relation is only visible to
+a client that **asks**. Nothing had ever asked.
+
+`a11y_probe --hold` keeps the bridge on the bus after its signals instead of
+exiting, and `tools/a11y_oracle.py` is the client. It is not a model of what
+a screen reader would do — it imports `AXUtilities` out of Orca's installed
+package and calls Orca's own code against the live tree. No speech is
+started: the utilities are pure functions of what is on the bus.
+
+```
+    frame: 'zig-uikit a11y probe'
+      entry: 'Gõ được thật'
+      button: 'Đồng ý'
+      button: 'Để sau'
+      check box: 'Tôi đồng ý'
+      panel: 'Sắp xếp'
+        radio button: 'theo tên'   member-of 3
+        radio button: 'theo cỡ'   member-of 3
+        radio button: 'theo ngày'   member-of 3
+
+  'theo tên'   checked=True  -> 1 of 3
+  'theo cỡ'    checked=False -> 2 of 3
+  'theo ngày'  checked=False -> 3 of 3
+```
+
+### Orca did not need the relations
+
+The first run of this was against the bridge **before** `member-of` existed,
+and it already said "1 of 3", "2 of 3", "3 of 3". Reading
+`ax_utilities.py:_get_set_members` says why: the relation is only the first
+thing it tries, and the last thing it tries is *all children of the parent
+that share this node's role* — which is this toolkit's definition of a group,
+arrived at independently and written down two chapters above. Orca was right
+about the group because its fallback and this rule happen to be the same
+sentence.
+
+So the relations are not what makes "2 of 3" work here. What they change is
+who is guessing: a client that reads `member-of` is **told** the grouping,
+and a client that infers it from roles is right by agreement. AT-SPI says
+group membership goes in that relation, and a toolkit that leaves it out is
+relying on one screen reader's last-resort heuristic. It is sent now.
+
+### A set that leaves out its own member is worse than no set
+
+`member-of` includes the node itself. The header's wording — "a grouping
+relationship to one or more **other** objects" — says otherwise, and the
+clients require it; Orca names this relation as the single exception to its
+rule against self-reference, in `ax_utilities_relation.py`:
+
+```python
+# We want to avoid self-referential relationships.
+type_includes_object = [Atspi.RelationType.MEMBER_OF]
+```
+
+That is not a matter of taste, which the oracle shows by sending it the other
+way. Orca answers "which of the set is this" with `members.index(obj)`, so a
+set without the object is a set the object is not in:
+
+| what the bridge sent | what Orca says |
+| --- | --- |
+| the set, node included | `1 of 3`  `2 of 3`  `3 of 3` |
+| the set, node excluded | **nothing**, then `1 of 2`, `2 of 2` |
+
+The first radio drops out of the count entirely — position −1, and Orca says
+nothing at all. The other two are worse than silent: they are confidently
+wrong, and wrong in a way that depends on query order, because Orca caches
+the member list per *container* and whichever member was asked about first
+decides what the rest are told. Sending no relation at all was better than
+sending that one.
+
+### Not a group: two buttons
+
+`isOneOfAGroup` is what keeps "Đồng ý" and "Để sau" out of this. They are two
+nodes of one role under one parent, which is the whole of the group rule, and
+they are not a group — there is nothing to be 1 of 2 of. The oracle checks it
+from the outside (only the three radios report a relation) and a unit test
+checks it from the inside, because the role gate is one `if` and removing it
+is a silent two-line diff.
+
+Nothing is stored for any of this. The relation is read off the tree on every
+`GetRelationSet`, like the names and the bounds: a relation cached through a
+rebuild would tie a node to a sibling that no longer exists.
+
+### Membership is not navigation
+
+A disabled member stays in the set. `focus.arrow` steps over it, because an
+arrow should not land on a choice nobody can take; the set keeps it, because
+"2 of 3" has to stay 3 when the middle choice is greyed out. The choice still
+exists. Orca's own fallback counts the same way, so the two agree whichever
+path a client takes.
+
+That is one rule with the filter on for one question and off for the other,
+which is exactly the kind of difference that survives review and fails in
+use, so it has a test of its own.
+
+### What a screen reader is still not told
+
+The group's *label* goes unsent as a relation: AT-SPI has `labelled-by` and
+this sends none, which the oracle confirms from the outside. Reading
+`_generate_radio_button_group` says Orca falls back to walking up for the
+nearest named panel, and the panel here is named "Sắp xếp" — but that is
+reading the code, not running it, which is the mistake this whole chapter
+exists to correct. It is not measured, and the sentence above it is therefore
+not a claim about what Orca says.
+
+The value interface the scroll bar wants is still missing entirely, and that
+one has no fallback of any kind: a value is not inferrable from the tree.
 
 ### What is not verified
 

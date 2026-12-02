@@ -105,6 +105,52 @@ pub fn isPressable(r: Role) bool {
     };
 }
 
+/// Walks the members of one node's group, in tree order, **including the
+/// node itself**.
+///
+/// The group is the same rule `focus.zig` navigates by -- the nodes of one
+/// role under one accessibility parent -- with the filter taken off, and that
+/// difference is the point. Navigation skips a disabled member because an
+/// arrow should not land on it; membership keeps it, because "2 of 3" has to
+/// stay 3 when the middle choice is greyed out. The choice still exists; the
+/// user just cannot take it.
+///
+/// Empty for a role that is not one of a group, and for a node with no
+/// parent: there is no set to be a member of.
+pub const GroupIter = struct {
+    tree: *const Tree,
+    siblings: []const NodeId,
+    role: Role,
+    i: usize = 0,
+
+    pub fn next(self: *GroupIter) ?NodeId {
+        while (self.i < self.siblings.len) {
+            const c = self.siblings[self.i];
+            self.i += 1;
+            const n = self.tree.get(c) orelse continue;
+            if (n.role == self.role) return c;
+        }
+        return null;
+    }
+
+    /// How many members there are. Walks a copy, so the iterator is not
+    /// spent by asking.
+    pub fn count(self: GroupIter) usize {
+        var it = self;
+        var n: usize = 0;
+        while (it.next() != null) n += 1;
+        return n;
+    }
+};
+
+pub fn groupMembers(at: *const Tree, id: NodeId) GroupIter {
+    const empty: GroupIter = .{ .tree = at, .siblings = &.{}, .role = .window };
+    const n = at.get(id) orelse return empty;
+    if (!isOneOfAGroup(n.role)) return empty;
+    const p = at.parent(id) orelse return empty;
+    return .{ .tree = at, .siblings = at.children(p), .role = n.role };
+}
+
 pub const State = packed struct(u8) {
     focusable: bool = false,
     editable: bool = false,
@@ -445,4 +491,102 @@ test "setState reports which bits moved, and drops focus it cannot keep" {
     at.remove(b);
     const dead = at.setState(b, .{ .focusable = true });
     try std.testing.expect(dead.focusable);
+}
+
+test "a group is the same-role siblings, with the node itself among them" {
+    var lt = try LayoutTree.init(testing.allocator);
+    defer lt.deinit();
+    const box = try lt.appendChild(lt.root(), .{});
+    var els: [3]Index = undefined;
+    for (&els) |*e| e.* = try lt.appendChild(box, .{});
+    const ok_el = try lt.appendChild(box, .{});
+    const cancel_el = try lt.appendChild(box, .{});
+
+    var at = try Tree.init(testing.allocator, "demo");
+    defer at.deinit();
+    const panel = try at.add(&lt, box, .{ .role = .group, .name = "Sắp xếp" });
+    var ids: [3]NodeId = undefined;
+    for (&ids, els) |*id, e| id.* = try at.add(&lt, e, .{
+        .role = .radio_button,
+        .name = "choice",
+        .state = .{ .focusable = true },
+    });
+    // Two buttons under the same parent, sharing a role: not a group. Without
+    // `isOneOfAGroup` they would be one, and a screen reader would announce
+    // "Đồng ý, 1 of 2".
+    const ok = try at.add(&lt, ok_el, .{ .role = .button, .name = "Đồng ý" });
+    const cancel = try at.add(&lt, cancel_el, .{ .role = .button, .name = "Huỷ" });
+
+    for (ids) |id| {
+        var it = groupMembers(&at, id);
+        try testing.expectEqual(@as(usize, 3), it.count());
+        // Tree order, and the node itself is in its own group: the AT-SPI
+        // relation is specified that way and Orca reads the position out of
+        // it by index. See `a11y.Relation.member_of`.
+        try testing.expectEqual(@as(?NodeId, ids[0]), it.next());
+        try testing.expectEqual(@as(?NodeId, ids[1]), it.next());
+        try testing.expectEqual(@as(?NodeId, ids[2]), it.next());
+        try testing.expectEqual(@as(?NodeId, null), it.next());
+    }
+
+    for ([_]NodeId{ ok, cancel, panel, Tree.root }) |id| {
+        try testing.expectEqual(@as(usize, 0), groupMembers(&at, id).count());
+    }
+    // A dead id has no group either, rather than the group of whatever used
+    // to be there.
+    at.remove(ids[2]);
+    try testing.expectEqual(@as(usize, 0), groupMembers(&at, ids[2]).count());
+    try testing.expectEqual(@as(usize, 2), groupMembers(&at, ids[0]).count());
+}
+
+test "membership keeps a member navigation skips" {
+    var lt = try LayoutTree.init(testing.allocator);
+    defer lt.deinit();
+    const box = try lt.appendChild(lt.root(), .{});
+    var els: [3]Index = undefined;
+    for (&els) |*e| e.* = try lt.appendChild(box, .{});
+
+    var at = try Tree.init(testing.allocator, "demo");
+    defer at.deinit();
+    _ = try at.add(&lt, box, .{ .role = .group, .name = "Sắp xếp" });
+    var ids: [3]NodeId = undefined;
+    for (&ids, els) |*id, e| id.* = try at.add(&lt, e, .{
+        .role = .radio_button,
+        .name = "choice",
+        .state = .{ .focusable = true },
+    });
+
+    // The middle choice greyed out. `focus.arrow` steps over it; the set does
+    // not shrink, because the choice still exists and "2 of 3" would
+    // otherwise become "2 of 2" the moment something was disabled.
+    _ = at.setState(ids[1], .{ .focusable = true, .disabled = true });
+    try testing.expectEqual(@as(usize, 3), groupMembers(&at, ids[0]).count());
+    var it = groupMembers(&at, ids[1]);
+    try testing.expectEqual(@as(usize, 3), it.count());
+    try testing.expectEqual(@as(?NodeId, ids[0]), it.next());
+    try testing.expectEqual(@as(?NodeId, ids[1]), it.next());
+}
+
+test "two groups under two parents do not mix" {
+    var lt = try LayoutTree.init(testing.allocator);
+    defer lt.deinit();
+    const left = try lt.appendChild(lt.root(), .{});
+    const right = try lt.appendChild(lt.root(), .{});
+    const l1 = try lt.appendChild(left, .{});
+    const l2 = try lt.appendChild(left, .{});
+    const r1 = try lt.appendChild(right, .{});
+
+    var at = try Tree.init(testing.allocator, "demo");
+    defer at.deinit();
+    _ = try at.add(&lt, left, .{ .role = .group, .name = "Sắp xếp" });
+    _ = try at.add(&lt, right, .{ .role = .group, .name = "Hiện" });
+    const a = try at.add(&lt, l1, .{ .role = .radio_button, .name = "a", .state = .{ .focusable = true } });
+    const b = try at.add(&lt, l2, .{ .role = .radio_button, .name = "b", .state = .{ .focusable = true } });
+    const c = try at.add(&lt, r1, .{ .role = .radio_button, .name = "c", .state = .{ .focusable = true } });
+
+    try testing.expectEqual(@as(usize, 2), groupMembers(&at, a).count());
+    try testing.expectEqual(@as(usize, 2), groupMembers(&at, b).count());
+    // Alone in its box: a group of one, which `appendMemberOf` sends no
+    // relation for -- "this is itself" is not a grouping.
+    try testing.expectEqual(@as(usize, 1), groupMembers(&at, c).count());
 }

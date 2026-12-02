@@ -259,6 +259,37 @@ pub fn roleOf(r: access.Role) Role {
     };
 }
 
+/// AT-SPI relation types, numbered as the library numbers them.
+///
+/// `atspi-constants.h` declares `AtspiRelationType` with no explicit values,
+/// so the numbers are positions in that list: `NULL` is 0 and `MEMBER_OF` is
+/// the sixth entry. Checked against the library rather than counted by hand
+/// --- `Atspi.RelationType.MEMBER_OF` answers 5 --- for the same reason the
+/// role numbers were.
+///
+/// Only what is sent is listed. The list is 25 long.
+pub const Relation = enum(u32) {
+    /// "Object has a grouping relationship (e.g. 'same group as') to one or
+    /// more other objects", which is what ties a run of radio buttons into
+    /// one choice.
+    ///
+    /// **The targets include the object itself**, which the header's wording
+    /// ("one or more *other* objects") does not say and the clients require.
+    /// Orca names this relation as the one exception to its rule against
+    /// self-reference, in `ax_utilities_relation.py`:
+    ///
+    /// ```python
+    /// # We want to avoid self-referential relationships.
+    /// type_includes_object = [Atspi.RelationType.MEMBER_OF]
+    /// ```
+    ///
+    /// It is not a matter of taste. Orca answers "which of the set is this"
+    /// with `members.index(obj)`, so a set that leaves the object out is a
+    /// set the object is not in, and it says nothing at all rather than
+    /// "2 of 3". That is measured in the README, by sending it both ways.
+    member_of = 5,
+};
+
 /// What `access.State` means to AT-SPI, plus the states every live node has.
 ///
 /// `enabled` and `sensitive` are separate bits that AT-SPI expects to move

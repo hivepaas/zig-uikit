@@ -30,8 +30,31 @@ const std = @import("std");
 const ui = @import("zig-uikit");
 const atspi = @import("zig-uikit-atspi");
 
-pub fn main() !void {
+fn nowMs() i64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+}
+
+pub fn main(init: std.process.Init.Minimal) !void {
     const gpa = std.heap.smp_allocator;
+
+    // `--hold [seconds]`: stay on the bus after the signals, so that a client
+    // can *read* the tree rather than only watch it change. Everything above
+    // this was written to be captured with `dbus-monitor`, which sees signals
+    // and nothing else; a relation, a role or a name is only visible to
+    // something that asks. `tools/a11y_oracle.py` is what asks.
+    var hold_ms: i64 = 0;
+    {
+        var args = std.process.Args.Iterator.init(init.args);
+        _ = args.next();
+        while (args.next()) |a| {
+            if (std.mem.eql(u8, a, "--hold")) {
+                hold_ms = 30_000;
+                if (args.next()) |n| hold_ms = 1000 * (std.fmt.parseInt(i64, n, 10) catch 30);
+            }
+        }
+    }
 
     var t = try ui.Tree.init(gpa);
     defer t.deinit();
@@ -169,4 +192,14 @@ pub fn main() !void {
 
     bridge.pump();
     std.debug.print("{d} signals emitted\n", .{bridge.events_emitted});
+
+    if (hold_ms > 0) {
+        // Answering, not emitting: every reply below is a query from a
+        // client, and `calls_served` counting up is the proof that something
+        // read the tree.
+        std.debug.print("holding {d}ms for clients\n", .{hold_ms});
+        const until = nowMs() + hold_ms;
+        while (nowMs() < until) bridge.pumpFor(50);
+        std.debug.print("{d} calls served\n", .{bridge.calls_served});
+    }
 }
