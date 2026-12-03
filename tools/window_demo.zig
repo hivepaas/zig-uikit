@@ -533,11 +533,18 @@ const WheelStep = struct {
         wheel: i32,
         /// Notches to the right.
         sideways: i32,
-        /// A touchpad's distances, then its fingers lifted.
-        swipe: []const f32,
+        /// A touchpad's distances, `every_ms` apart, then its fingers
+        /// lifted `rest_ms` after the last -- and, with `click`, a press
+        /// straight after, which stops whatever fling the lift began.
+        swipe: struct { d: []const f32, every_ms: u32 = 1, rest_ms: u32 = 1, click: bool = false },
     },
     /// The list's offset after the step, or null for the end of it.
     expect: ?f32,
+    /// How near: a fling is summed over a frame-dependent number of steps
+    /// in f32, so it arrives within a hundredth rather than exactly.
+    within: f32 = 1e-4,
+    /// The demo stopped a fling that had reached the end of the list.
+    ends_fling: bool = false,
 };
 
 const notch: f32 = 15;
@@ -545,10 +552,18 @@ const wheel_steps = [_]WheelStep{
     .{ .what = "a notch of the wheel down, over the list", .act = .{ .wheel = 1 }, .expect = 15 },
     .{ .what = "three notches between two frames, added up", .act = .{ .wheel = 3 }, .expect = 60 },
     .{ .what = "a notch back up", .act = .{ .wheel = -1 }, .expect = 45 },
-    // Down to a 256th of a unit, the smallest a wl_fixed holds.
-    .{ .what = "two fingers on a touchpad, in fractions of a unit", .act = .{ .swipe = &.{ 2.5, 3.75, 0.25, 1.0 / 256.0 } }, .expect = 51.5 + 1.0 / 256.0 },
+    // Down to a 256th of a unit, the smallest a wl_fixed holds; a
+    // millisecond apart, which is fast, and held still before lifting, so
+    // there is no fling.
+    .{ .what = "two fingers on a touchpad, in fractions of a unit, held still, then lifted", .act = .{ .swipe = .{ .d = &.{ 2.5, 3.75, 0.25, 1.0 / 256.0 }, .rest_ms = 200 } }, .expect = 51.5 + 1.0 / 256.0 },
     .{ .what = "the wheel over the OK button, where nothing scrolls", .over = .button, .act = .{ .wheel = 2 }, .expect = 51.5 + 1.0 / 256.0 },
     .{ .what = "sideways over the list, which has nothing to the side", .act = .{ .sideways = 2 }, .expect = 51.5 + 1.0 / 256.0 },
+    // 5 units every 10 ms is 500 a second at the lift, which carries on for
+    // 0.325 s * (500 - 10): 159.25 units past the fingers' 25.
+    .{ .what = "a flick, lifted while moving, which carries on", .act = .{ .swipe = .{ .d = &.{ 5, 5, 5, 5, 5 }, .every_ms = 10, .rest_ms = 5 } }, .expect = 51.5 + 1.0 / 256.0 + 25 + 159.25, .within = 0.01 },
+    .{ .what = "a flick up, longer than the way back, which stops at the top", .act = .{ .swipe = .{ .d = &.{ -20, -20, -20, -20, -20 }, .every_ms = 10, .rest_ms = 5 } }, .expect = 0, .ends_fling = true },
+    .{ .what = "the same flick down, fingers resting 80 ms before they lift: no fling", .act = .{ .swipe = .{ .d = &.{ 5, 5, 5, 5, 5 }, .every_ms = 10, .rest_ms = 80 } }, .expect = 25 },
+    .{ .what = "a flick caught by a click before it could move", .act = .{ .swipe = .{ .d = &.{ 5, 5, 5, 5, 5 }, .every_ms = 10, .rest_ms = 5, .click = true } }, .expect = 50 },
     .{ .what = "far past the end", .act = .{ .wheel = 300 }, .expect = null },
     .{ .what = "and far back past the top", .act = .{ .wheel = -400 }, .expect = 0 },
 };
@@ -996,6 +1011,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const unset = std.math.maxInt(ui.Index) - 1;
     var wheel_target: ui.Index = unset;
     var wheel_sent: @TypeOf(win.from_compositor) = .{};
+    // Flings the wheel code below stopped because the box was at its end.
+    var fling_stops: u32 = 0;
+    var fling_stops_before: u32 = 0;
     var cursor_at: usize = 0;
     var cursor_wrong: u32 = 0;
     // The image the compositor showed for each shape the first time, which
@@ -1371,7 +1389,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
         // `--scroll --virtual`: a step every eight frames from the
         // twentieth, each checked when the next is due.
-        if (wheel_test and frames >= 20 and frames % 8 == 4) {
+        if (wheel_test and frames >= 20 and frames % 8 == 4 and !win.flinging()) {
             const lb = t.bounds(demo.list_panel);
             const list_style = t.style(demo.list_panel);
             if (wheel_at == 0 and t.scrollTargetAt(.{ .x = lb.x + lb.w * 0.4, .y = lb.y + lb.h / 2 }) != demo.list_panel) {
@@ -1385,13 +1403,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 const got = win.from_compositor;
                 const want_axes: u32, const want_notches: u32, const want_stops: u32 = switch (st.act) {
                     .wheel, .sideways => |n| .{ @abs(n), @abs(n), 0 },
-                    .swipe => |d| .{ @intCast(d.len), 0, 1 },
+                    .swipe => |sw| .{ @intCast(sw.d.len), 0, 1 },
                 };
                 const pad = list_style.padding;
                 const end = t.scrollExtent(demo.list_panel).h - (lb.h - pad * 2);
                 const want_y = st.expect orelse end;
                 const want_target: ui.Index = if (st.over == .list) demo.list_panel else 0;
-                const ok = @abs(list_style.scroll_y - want_y) < 1e-4 and list_style.scroll_x == 0 and
+                const ok = @abs(list_style.scroll_y - want_y) < st.within and list_style.scroll_x == 0 and
+                    fling_stops - fling_stops_before == @intFromBool(st.ends_fling) and
                     got.axes - wheel_sent.axes == want_axes and
                     got.notches - wheel_sent.notches == want_notches and
                     got.stops - wheel_sent.stops == want_stops and
@@ -1415,11 +1434,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 };
                 try driver.move(at);
                 wheel_sent = win.from_compositor;
+                fling_stops_before = fling_stops;
                 wheel_target = unset;
                 switch (st.act) {
                     .wheel => |n| vi.wheel(.vertical, n, notch),
                     .sideways => |n| vi.wheel(.horizontal, n, notch),
-                    .swipe => |d| vi.swipe(.vertical, d),
+                    .swipe => |sw| {
+                        vi.swipe(.vertical, sw.d, sw.every_ms, sw.rest_ms);
+                        if (sw.click) {
+                            vi.button(true, vi.ms + 1);
+                            vi.button(false, vi.ms + 40);
+                        }
+                    },
                 }
                 wheel_at += 1;
             } else {
@@ -1794,13 +1820,21 @@ pub fn main(init: std.process.Init.Minimal) !void {
             else
                 t.scrollTargetAt(.{ .x = win.pointer_x, .y = win.pointer_y });
             wheel_target = target;
+            var moved: ui.Point = .{ .x = 0, .y = 0 };
             if (target != 0 and target != std.math.maxInt(ui.Index)) {
                 const s0 = nowNs();
-                const moved = try t.scrollBy(target, wheel.x, wheel.y);
+                moved = try t.scrollBy(target, wheel.x, wheel.y);
                 if (moved.x != 0 or moved.y != 0) {
                     scrolls += 1;
                     scroll_ns_total += nowNs() - s0;
                 }
+            }
+            // A fling that moves nothing is over: the box is at its end, or
+            // there is no box. Left to run, it would ask for frames for a
+            // second and a half and draw nothing new in any of them.
+            if (moved.x == 0 and moved.y == 0 and win.flinging()) {
+                win.stopFling();
+                fling_stops += 1;
             }
         }
 

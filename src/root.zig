@@ -36,6 +36,7 @@ pub const pointer = @import("pointer.zig");
 pub const focus = @import("focus.zig");
 pub const radio = @import("radio.zig");
 pub const scroll_bar = @import("scroll_bar.zig");
+pub const kinetic = @import("kinetic.zig");
 pub const a11y = @import("a11y.zig");
 pub const bidi = @import("bidi.zig");
 pub const linebreak = @import("linebreak.zig");
@@ -117,6 +118,7 @@ test {
     _ = focus;
     _ = radio;
     _ = scroll_bar;
+    _ = kinetic;
     _ = a11y;
     _ = bidi;
     _ = linebreak;

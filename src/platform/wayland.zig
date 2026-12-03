@@ -419,6 +419,13 @@ pub const Window = struct {
     /// caller add them up itself.
     scroll_x: f32 = 0,
     scroll_y: f32 = 0,
+    /// A touchpad's scroll carried on after the fingers lift; `takeScroll`
+    /// adds it in. See `ui.kinetic`.
+    kinetic: ui.kinetic.Kinetic = .{},
+    /// The source of the axis events in the current pointer frame, when the
+    /// compositor said: `wl_pointer.axis_source` comes before them, at most
+    /// once a frame.
+    axis_source: ?u32 = null,
 
     pub fn open(gpa: Allocator, title: [*:0]const u8, w: u32, h: u32) Error!*Window {
         return openWith(gpa, title, w, h, .{});
@@ -671,12 +678,28 @@ pub const Window = struct {
 
     /// How far the pointer has scrolled since this was last asked, and clears
     /// it. Zero when nothing scrolled.
+    ///
+    /// Includes a touchpad's fling, which goes on after the fingers lift and
+    /// is worked out here at the time of asking -- so asking once a frame is
+    /// what moves it, and the caller has to keep drawing while `flinging`.
     pub fn takeScroll(self: *Window) ui.Point {
         defer {
             self.scroll_x = 0;
             self.scroll_y = 0;
         }
-        return .{ .x = self.scroll_x, .y = self.scroll_y };
+        const k = self.kinetic.step(nowNs());
+        return .{ .x = self.scroll_x + k.x, .y = self.scroll_y + k.y };
+    }
+
+    /// Whether a fling is still going.
+    pub fn flinging(self: *const Window) bool {
+        return self.kinetic.active();
+    }
+
+    /// Ends a fling. For the caller whose scroll box has reached its end: a
+    /// fling that moves nothing is still a reason to draw every frame.
+    pub fn stopFling(self: *Window) void {
+        self.kinetic.cancel();
     }
 
     /// The pointer moved to `x`, `y` in surface units: a drag, with the
@@ -1361,6 +1384,8 @@ fn ptrButton(
     // The others are for a context menu and the middle-click paste, neither
     // of which exists yet; a right-click that placed the caret would be
     // wrong in a way that is hard to take back.
+    // Any button stops a fling, as a hand on a moving page would.
+    if (state == c.WL_POINTER_BUTTON_STATE_PRESSED) self.kinetic.cancel();
     if (button != btn_left) return;
     self.from_compositor.buttons += 1;
     self.feedButton(time, state == c.WL_POINTER_BUTTON_STATE_PRESSED);
@@ -1371,29 +1396,46 @@ fn ptrButton(
 /// Only `axis` is handled and not `axis_discrete`, which is deliberate: the
 /// protocol always sends `axis` and sends `axis_discrete` as extra information
 /// about the same movement, so acting on both scrolls twice.
+///
+/// A finger's distance is also a sample for the fling its lift may start,
+/// stamped with the compositor's time; anything else -- a wheel, a tilt, a
+/// knob -- stops a fling. A frame that does not say its source does neither.
 fn ptrAxis(
     data: ?*anyopaque,
     _: ?*c.struct_wl_pointer,
-    _: u32,
+    time: u32,
     axis: u32,
     value: c.wl_fixed_t,
 ) callconv(.c) void {
     const self: *Window = @ptrCast(@alignCast(data.?));
     self.from_compositor.axes += 1;
     const v = fixedToFloat(value);
-    switch (axis) {
-        c.WL_POINTER_AXIS_VERTICAL_SCROLL => self.scroll_y += v,
-        c.WL_POINTER_AXIS_HORIZONTAL_SCROLL => self.scroll_x += v,
-        else => {},
+    const d: ui.Point = switch (axis) {
+        c.WL_POINTER_AXIS_VERTICAL_SCROLL => .{ .x = 0, .y = v },
+        c.WL_POINTER_AXIS_HORIZONTAL_SCROLL => .{ .x = v, .y = 0 },
+        else => return,
+    };
+    self.scroll_x += d.x;
+    self.scroll_y += d.y;
+    if (self.axis_source) |src| {
+        if (src == c.WL_POINTER_AXIS_SOURCE_FINGER) self.kinetic.sample(time, d) else self.kinetic.cancel();
     }
 }
-fn ptrFrame(_: ?*anyopaque, _: ?*c.struct_wl_pointer) callconv(.c) void {}
-fn ptrAxisSource(_: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32) callconv(.c) void {}
-/// Fingers lifted from a touchpad. Where kinetic scrolling would start, which
-/// this does not do: the distance already came as `axis`.
-fn ptrAxisStop(data: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, _: u32) callconv(.c) void {
+fn ptrFrame(data: ?*anyopaque, _: ?*c.struct_wl_pointer) callconv(.c) void {
+    const self: *Window = @ptrCast(@alignCast(data.?));
+    self.axis_source = null;
+}
+fn ptrAxisSource(data: ?*anyopaque, _: ?*c.struct_wl_pointer, source: u32) callconv(.c) void {
+    const self: *Window = @ptrCast(@alignCast(data.?));
+    self.axis_source = source;
+}
+/// Fingers lifted from a touchpad: where a fling starts, if they were
+/// moving fast enough as they lifted. One `axis_stop` comes for each axis;
+/// the first starts the fling and the second finds it started.
+fn ptrAxisStop(data: ?*anyopaque, _: ?*c.struct_wl_pointer, time: u32, _: u32) callconv(.c) void {
     const self: *Window = @ptrCast(@alignCast(data.?));
     self.from_compositor.stops += 1;
+    _ = self.kinetic.release(time, nowNs());
 }
 fn ptrAxisDiscrete(data: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, _: i32) callconv(.c) void {
     const self: *Window = @ptrCast(@alignCast(data.?));
@@ -1943,6 +1985,43 @@ test "a wheel's notch scrolls by its distance once, and a touchpad's fractions a
     try testing.expectEqual(@as(u32, 5), w.from_compositor.axes);
     try testing.expectEqual(@as(u32, 3), w.from_compositor.notches);
     try testing.expectEqual(@as(u32, 1), w.from_compositor.stops);
+}
+
+test "a flick on a touchpad carries on after the lift, and a wheel or a click stops it" {
+    var w: Window = .{ .gpa = testing.allocator, .display = undefined, .width = 100, .height = 100 };
+    const v = c.WL_POINTER_AXIS_VERTICAL_SCROLL;
+    // Five frames of two fingers, 10 units 10 ms apart, as sway sends them.
+    for (0..5) |i| {
+        ptrAxisSource(&w, null, c.WL_POINTER_AXIS_SOURCE_FINGER);
+        ptrAxis(&w, null, 1000 + @as(u32, @intCast(i)) * 10, v, 10 * 256);
+        ptrFrame(&w, null);
+    }
+    ptrAxisSource(&w, null, c.WL_POINTER_AXIS_SOURCE_FINGER);
+    ptrAxisStop(&w, null, 1045, v);
+    ptrFrame(&w, null);
+    try testing.expect(w.flinging());
+    // The fingers' own distance first, then more as time passes.
+    try testing.expect(w.takeScroll().y >= 50);
+    // A wheel's notch stops it.
+    ptrAxisSource(&w, null, c.WL_POINTER_AXIS_SOURCE_WHEEL);
+    ptrAxis(&w, null, 2000, v, 15 * 256);
+    ptrFrame(&w, null);
+    try testing.expect(!w.flinging());
+    _ = w.takeScroll();
+
+    for (0..5) |i| {
+        ptrAxisSource(&w, null, c.WL_POINTER_AXIS_SOURCE_FINGER);
+        ptrAxis(&w, null, 3000 + @as(u32, @intCast(i)) * 10, v, 10 * 256);
+        ptrFrame(&w, null);
+    }
+    ptrAxisStop(&w, null, 3045, v);
+    try testing.expect(w.flinging());
+    // So does a press of any button; only the left one is a click.
+    ptrButton(&w, null, 0, 4000, 0x111, c.WL_POINTER_BUTTON_STATE_PRESSED);
+    try testing.expect(!w.flinging());
+    // A frame with no source neither samples nor stops anything.
+    ptrAxis(&w, null, 5000, v, 10 * 256);
+    try testing.expectEqual(@as(usize, 0), w.kinetic.count);
 }
 
 test "a cursor is named by the CSS name a theme is asked for first" {

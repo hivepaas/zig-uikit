@@ -174,17 +174,19 @@ pub const VirtualInput = struct {
         _ = c.wl_display_roundtrip(self.display);
     }
 
-    /// Two fingers on a touchpad: `distances` in surface units, a frame each,
-    /// then the fingers lifted. No notches: a touchpad has none.
-    pub fn swipe(self: *VirtualInput, axis: Axis, distances: []const f32) void {
+    /// Two fingers on a touchpad: `distances` in surface units, a frame each
+    /// `every_ms` apart, then the fingers lifted `rest_ms` after the last.
+    /// No notches: a touchpad has none. The times are the ones the window is
+    /// given, so they are what a fling's velocity is worked out from.
+    pub fn swipe(self: *VirtualInput, axis: Axis, distances: []const f32, every_ms: u32, rest_ms: u32) void {
         const p = self.pointer orelse return;
-        for (distances) |d| {
-            self.ms += 1;
+        for (distances, 0..) |d, i| {
+            self.ms += if (i == 0) 1 else every_ms;
             c.zwlr_virtual_pointer_v1_axis_source(p, c.WL_POINTER_AXIS_SOURCE_FINGER);
             c.zwlr_virtual_pointer_v1_axis(p, self.ms, @backingInt(axis), fixed(d));
             c.zwlr_virtual_pointer_v1_frame(p);
         }
-        self.ms += 1;
+        self.ms += rest_ms;
         c.zwlr_virtual_pointer_v1_axis_source(p, c.WL_POINTER_AXIS_SOURCE_FINGER);
         c.zwlr_virtual_pointer_v1_axis_stop(p, self.ms, @backingInt(axis));
         c.zwlr_virtual_pointer_v1_frame(p);

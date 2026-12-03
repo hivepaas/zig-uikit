@@ -12,11 +12,11 @@ A declarative GPU UI toolkit for Zig.
 > combo box. Expect the API to change without notice.
 
 ```sh
-zig build test                           # 315 tests, no platform dependencies
+zig build test                           # 321 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 33 tests, needs a font installed
-zig build test-input                     # 23 tests, needs xkbcommon and a layout
+zig build test-input                     # 24 tests, needs xkbcommon and a layout
 zig build check-macos                    # type-checks the macOS sources, from Linux
 zig build test-gpu                       # Vulkan: 11 tests; Metal: 11 tests
 zig build gpu-demo                       # renders on the GPU, diffs against the reference
@@ -3546,7 +3546,8 @@ All 29 steps pass at 1, 1.25, 1.5, 1.75 and 2. Three ways of breaking it:
 `--scroll` fed the window's scroll total directly and named the list as the
 target, so neither the compositor's events nor the question "what is under
 the pointer" was ever tested. With `--virtual` it is an eight-step script
-through the same virtual pointer, each step checked three ways:
+through the same virtual pointer, each step checked three ways (eight steps
+then; twelve since "A fling, after the fingers lift"):
 
 - where the list ended up;
 - how many `axis`, `axis_discrete` and `axis_stop` events the window was sent;
@@ -3772,6 +3773,74 @@ seconds, all pass. 1.25 to 1.75 needs an output whose size is whole in
 units at both scales (1260x700). At 1125x700 the window at 1.75 is 642
 units, which is 1124 pixels against the output's 1125, and the check
 rightly says the two differ.
+
+### A fling, after the fingers lift
+
+On a Mac, AppKit sends a touchpad's momentum as scroll events of its own. On
+Wayland the compositor sends the fingers' distances (`axis` with source
+`finger`) and then `axis_stop` when they lift, and what follows is up to the
+client. GTK and Qt each have a kinetic scroller. Without one, the list stopped
+dead the moment the fingers left the pad.
+
+`ui.kinetic.Kinetic` is in the core and has no platform in it:
+
+- **The velocity comes from the events' times, not from when they arrived.**
+  The compositor stamps each event, and the stamps record what the fingers
+  did, where arrival records what the scheduler did. It is the movement over
+  the last 100 ms before the last sample. Fingers that rested more than 50 ms
+  before lifting meant to stop, and anything slower than 100 units a second
+  does not fling.
+- **The fling is a function of time, not a sequence of steps.** The offset
+  `t` after the lift is `v0 * tau * (1 - e^(-t/tau))`, and it ends when the
+  speed falls below 10 units a second. Each step returns the distance from
+  the previous one, so the whole fling is exactly `tau * (|v0| - 10)` along
+  `v0`, however the frames fall. A test therefore knows where it ends, and a
+  dropped frame does not shorten it. `tau` is 325 ms, the time constant
+  iOS-like scrollers use. That is a choice, not a measurement.
+- The fingers back on the pad, a wheel, or any button press stops it. So
+  does the application, when the box it scrolls is at its end
+  (`Window.stopFling`); otherwise it would ask for frames for a second and a
+  half and draw nothing new in them.
+
+The Wayland window samples `finger` axis events with their stamps, starts the
+fling on `axis_stop`, and adds it to `takeScroll`.
+
+`--scroll --virtual` has four more steps. The virtual pointer now spaces
+finger events as asked and lifts after a chosen rest. The old step whose
+fractions came a millisecond apart (2000 units a second) now holds still for
+200 ms before lifting, so that it means what it did before.
+
+```
+  a flick, lifted while moving, which carries on -- ok: at 235.75392, want 235.7539; 5 axis, 0 discrete, 1 stop events; given to the list
+  a flick up, longer than the way back, which stops at the top -- ok: at 0, want 0; 5 axis, 0 discrete, 1 stop events; given to the list
+  the same flick down, fingers resting 80 ms before they lift: no fling -- ok: at 25, want 25; 5 axis, 0 discrete, 1 stop events; given to the list
+  a flick caught by a click before it could move -- ok: at 50, want 50; 5 axis, 0 discrete, 1 stop events; given to the list
+```
+
+The flick is 5 units every 10 ms, which is 500 a second, so it should carry
+on for 0.325 * 490 = 159.25 units past the fingers' 25. It lands within
+10^-4 of that at 1, 1.25, 1.5, 1.75 and 2, and the script waits for each
+fling to end before checking. All twelve steps pass at all five scales, and
+with the scale changed from 1.5 to 2 during the run. Breaking it:
+
+| Broken how | Steps that fail |
+|---|---|
+| The lift starts nothing | 2: the flick stops under the fingers, and nothing reaches the top to be stopped |
+| Velocity from arrival times, not stamps | 2: the five events arrive together, so there is no velocity |
+| The demo never stops a fling at the end | 1: the fling at the top is never stopped |
+| A click does not stop it | 1: the caught flick goes on to 209.25 |
+| Resting fingers fling anyway | 6, and the core's own test |
+
+`zig build test` covers the core's six tests:
+
+- the total distance, and that the same total comes out of regular and of
+  irregular frames;
+- resting fingers, slow fingers and a single movement;
+- the 100 ms window, in two axes sent as two events with one stamp;
+- a stop by the fingers or a cancel;
+- stamps that wrap the 32-bit millisecond clock.
+
+`test-input` drives the listeners.
 
 ## A check that was not checking
 
@@ -4595,8 +4664,10 @@ clients.
 - Cursor shapes beyond the two the toolkit asks for. Attaching again on a
   second `enter` is written and not exercised: the window fills the output
   under both compositors here, so the pointer never leaves it.
-- Kinetic scrolling. `axis_stop` is counted and nothing starts from it. The
-  wheel through VNC (buttons 4 and 5) is not scripted either.
+- The wheel through VNC (buttons 4 and 5) is not scripted.
+- A fling on a real touchpad. The fling has been driven only by sway's
+  virtual pointer, with times this program chose. libinput's own timing,
+  and whether 325 ms feels right under a hand, have not been tried.
 - Subpixel antialiasing. fontconfig says `rgba` 1 (RGB) on the Linux
   machine, and nothing reads it: the atlas holds one channel of coverage, and
   a glyph per colour channel needs three, plus blending per channel in both
