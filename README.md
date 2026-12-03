@@ -3363,7 +3363,9 @@ the scale changed 1 times, to 1.5 last (from fractional); the tree was rebuilt f
 before the change and after it. The check has one trap. Between
 `swaymsg ... scale` and the window's next frame, the compositor shows the old
 buffer at the new scale, so a picture taken then differs, and correctly so.
-The script therefore changes the scale after the first check, not during it.
+The script used to change the scale after the first check rather than
+during it. The check now notices instead (see "The first frame at the
+fractional scale").
 
 Three ways of breaking it, and what each does:
 
@@ -3659,6 +3661,63 @@ none.
 
 Not on this path: the pointer, and so mutter's own routing of a click to a
 surface. sway's is measured above; mutter's is not.
+
+### The first frame at the fractional scale
+
+sway sends `preferred_scale` when a surface enters an output, and a surface
+enters an output only once it has a buffer. So the window drew its first
+frame at the outputs' whole-number guess, 1800x1120 at 2 on a 1.5 display.
+A frame later the real scale arrived, and the fonts, the atlas and the tree
+were thrown away and built again.
+
+`Window.openWith` now maps the window first with one transparent pixel,
+which the viewport stretches over the whole window, and waits for the
+scale. It stops waiting at whichever comes first:
+
+- the scale arrives;
+- the compositor has shown the empty window, and one more round trip brings
+  nothing;
+- half a second passes.
+
+The application then creates its swapchain and its fonts once, at the right
+scale. `Window.settled` says which of the three happened and `settle_ns` how
+long it took. `Options.settle_scale` turns it off, and the demo's
+`--no-settle` is the old way.
+
+| sway at | first swapchain, waiting | first swapchain, `--no-settle` | rebuilds, waiting / not |
+|---|---|---|---|
+| 1 | 900x560 at 1 | 900x560 at 1 | 0 / 0 |
+| 1.25 | 1125x700 at 1.25 | 1800x1120 at 2 | 0 / 1 |
+| 1.5 | 1350x840 at 1.5 | 1800x1120 at 2 | 0 / 1 |
+| 1.75 | 1575x980 at 1.75 | 1800x1120 at 2 | 0 / 1 |
+| 2 | 1800x1120 at 2 | 1800x1120 at 2 | 0 / 0 |
+
+sway answered within the same millisecond every time, even for a window
+opened on a workspace nobody was looking at. Weston 14 offers no fractional
+scaling, so nothing is waited for there, and its runs are unchanged.
+`--capture --screencopy` still finds 0 pixels different at every scale.
+
+This exposed a gap in the live-change check, now that the demo opens
+faster. The check presents a frame, captures it, then has the compositor
+capture the output. A `swaymsg ... scale` that lands between those steps
+makes the compositor show the old buffer at the new scale, and 1.8 million
+pixels differed. At HEAD this failed whenever the change came within a
+second of starting, and a later change came after the demo had already
+exited, so no live change was being checked at all. Now the check does one
+round trip with the window after the compositor's capture. If the scale
+changed meanwhile, it says so, fails nothing, and checks again at the new
+scale, as after any change:
+
+```
+the scale changed to 1.25 while the compositor's picture was taken; checked again at it
+the compositor's picture of the output, 1800x1120; the frame presented at scale 1.25 (fractional), 1800x1120: largest channel difference 0, 0 pixels differ
+```
+
+2 to 1.25, 1.5 to 2, 1.25 to 1.75 and 1.75 to 1, each at 0.3 and 0.6
+seconds, all pass. 1.25 to 1.75 needs an output whose size is whole in
+units at both scales (1260x700). At 1125x700 the window at 1.75 is 642
+units, which is 1124 pixels against the output's 1125, and the check
+rightly says the two differ.
 
 ## A check that was not checking
 
@@ -4488,9 +4547,11 @@ clients.
   hinting and fractional ones its light hinting (see "Glyphs at their true
   size, at fractional scales"). Neither reads fontconfig's `hintstyle`, which
   is what the desktop asks for.
-- A first frame at the fractional scale. sway sends the scale only once the
-  surface is on an output, so the first frame is drawn at the integer guess
-  and the tree is rebuilt once.
+- `Window.settleScale`'s two other endings. A compositor that offers
+  fractional scaling but sends no scale once the window is shown, and one
+  that shows nothing within half a second, were never met here. sway sends
+  the scale at once, even for a window opened on a workspace nobody is
+  looking at, and Weston 14 has no fractional scaling at all.
 - `--cursor` through VNC at a scale above 1. Weston 14's VNC picture covers
   a quarter of a scale-2 output (see "Scale, on Wayland"). `--focus` gets
   around this with `--virtual` under sway, and `--cursor-shape` checks the

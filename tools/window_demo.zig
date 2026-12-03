@@ -176,13 +176,26 @@ fn diffTopLeft(ours: []const u8, ow: usize, theirs: []const u8, tw: usize, th: u
 /// copied the buffer rather than resampling it. At 1.5 with a fractional
 /// scale both hold; drawn at 2 instead (`--no-fractional`), the buffer is a
 /// third larger than the output and what is shown is a shrunk copy.
-fn compareWithScreencopy(gpa: std.mem.Allocator, swapchain: *const vk.Swapchain, win: *const wl.Window) !void {
+///
+/// Returns false, having failed nothing, when the scale changed while the two
+/// pictures were taken: the compositor then shows the old buffer at the new
+/// scale until the window draws one, and the two cannot be compared. The
+/// window is checked again at the new scale, as after any change.
+fn compareWithScreencopy(gpa: std.mem.Allocator, swapchain: *const vk.Swapchain, win: *wl.Window) !bool {
+    const changes = win.scale_changes;
     var ts: std.c.timespec = .{ .sec = 0, .nsec = 200 * std.time.ns_per_ms };
     _ = std.c.nanosleep(&ts, &ts);
     const ours = try swapchain.captureRgba(gpa);
     defer gpa.free(ours);
     const pic = try screencopy.captureFirstOutput(gpa);
     defer gpa.free(pic.rgba);
+    // Anything the compositor sent the window up to the capture is in by the
+    // end of this round trip: a new scale goes out with the output's change.
+    _ = @import("vk").wl_display_roundtrip(win.display);
+    if (win.scale_changes != changes) {
+        std.debug.print("the scale changed to {d} while the compositor's picture was taken; checked again at it\n", .{win.scale});
+        return false;
+    }
 
     var threaded: std.Io.Threaded = .init_single_threaded;
     const io = threaded.io();
@@ -201,6 +214,7 @@ fn compareWithScreencopy(gpa: std.mem.Allocator, swapchain: *const vk.Swapchain,
     const worst, const differ = diffTopLeft(ours, w, pic.rgba, w, h);
     std.debug.print(": largest channel difference {d}, {d} pixels differ\n", .{ worst, differ });
     if (worst > 0) return error.CompositorPictureDiffers;
+    return true;
 }
 
 /// The pointer brought onto the window, at the window's scale, and the image
@@ -668,6 +682,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var cursor_shape_test = false;
     var cursor_shape = true;
     var fractional = true;
+    var settle = true;
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
     while (args.next()) |a| {
@@ -715,6 +730,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (std.mem.eql(u8, a, "--virtual")) virtual = true;
         // Attach the theme's images even where the shape could be named.
         if (std.mem.eql(u8, a, "--no-cursor-shape")) cursor_shape = false;
+        // Draws the first frame at the scale the outputs suggest, as before
+        // `Window.settleScale`, and rebuilds when the fractional one comes.
+        if (std.mem.eql(u8, a, "--no-settle")) settle = false;
     }
     // With `--virtual`, `--scroll` is a script through the compositor, each
     // step checked, rather than a count of steps fed to the window.
@@ -740,7 +758,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return error.CursorNeedsVnc;
     }
 
-    var win = try wl.Window.openWith(gpa, "zig-uikit", 900, 560, .{ .fractional_scale = fractional, .cursor_shape = cursor_shape });
+    var win = try wl.Window.openWith(gpa, "zig-uikit", 900, 560, .{ .fractional_scale = fractional, .cursor_shape = cursor_shape, .settle_scale = settle });
     defer win.close();
 
     var gpu = try vk.Gpu.init(gpa, .{ .present_to = win.display });
@@ -868,6 +886,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     std.debug.print(
         \\{s}
         \\{d}x{d} pixels at scale {d} (from {s}{s}), {s}{s}
+        \\the scale before the first frame: {s}, {d} ms
         \\
         \\keyboard: {s}{s}
         \\input method: {s}
@@ -885,6 +904,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (win.viewport != null) ", through a viewport" else "",
         if (swapchain.bgra) "B8G8R8A8_UNORM" else "R8G8B8A8_UNORM",
         if (swapchain.bgra) " (BGRA in memory; only the capture reorders)" else "",
+        switch (win.settled) {
+            .not_needed => "not waited for",
+            .fractional => "waited for, and sent",
+            .frame => "waited for; the compositor showed the window and sent none",
+            .timeout => "waited for in vain",
+        },
+        win.settle_ns / std.time.ns_per_ms,
         if (win.keyboard == null) "none on this seat" else win.layoutName(),
         if (win.keyboard == null) "" else " layout, repeating after the compositor's delay",
         if (win.hasInputMethod())
@@ -1898,8 +1924,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 try compareWithCompositor(gpa, &swapchain, v);
                 try cursorAtScale(win, &driver, v);
             }
-            if (screencopy_check) try compareWithScreencopy(gpa, &swapchain, win);
-            if (!type_test or frames == 60) {
+            const compared = !screencopy_check or try compareWithScreencopy(gpa, &swapchain, win);
+            if (compared and (!type_test or frames == 60)) {
                 capture = false;
                 if (sweep == 0 and !type_test) break;
             }
@@ -1912,7 +1938,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     if (frames == 0) return;
-    if (win.scale_changes > 0) std.debug.print(
+    if (win.scale_changes > 0 or rebuilds > 0) std.debug.print(
         "\nthe scale changed {d} times, to {d} last (from {s}); the tree was rebuilt for it {d} times\n",
         .{ win.scale_changes, win.scale, @tagName(win.scale_source), rebuilds },
     );

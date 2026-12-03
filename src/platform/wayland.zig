@@ -160,6 +160,21 @@ pub const Options = struct {
     /// when it offers `wp_cursor_shape_v1`. Off, the window reads the theme
     /// itself and attaches the image, as on a compositor without it.
     cursor_shape: bool = true,
+    /// Whether to wait for the compositor's fractional scale before
+    /// returning, by mapping the window with nothing in it. See `settleScale`.
+    settle_scale: bool = true,
+};
+
+/// What `openWith` waited for before it returned. See `settleScale`.
+pub const Settled = enum {
+    /// Nothing to wait for: no fractional scale on offer, or not asked to.
+    not_needed,
+    /// The compositor sent the fractional scale.
+    fractional,
+    /// The compositor showed the empty window and sent no fractional scale.
+    frame,
+    /// Neither arrived in time; the window opened at the guess.
+    timeout,
 };
 
 pub const Window = struct {
@@ -383,6 +398,15 @@ pub const Window = struct {
     scale_source: ScaleSource = .outputs,
     /// Times the scale changed after the window opened.
     scale_changes: u32 = 0,
+    /// How `openWith` came by the scale it returned with, and how long that
+    /// took.
+    settled: Settled = .not_needed,
+    settle_ns: u64 = 0,
+    /// The empty first buffer `settleScale` maps the window with. Kept until
+    /// close, because the compositor may read an attached buffer until it is
+    /// replaced, and freeing it sooner is a protocol error waiting to happen.
+    settle_buffer: ?*c.struct_wl_buffer = null,
+    settle_frame_done: bool = false,
 
     /// Scroll accumulated since the application last took it, in surface
     /// units -- the same space pointer motion is in, which is what the
@@ -471,7 +495,85 @@ pub const Window = struct {
         // until the first frame and a key pressed in the first few
         // milliseconds would be dropped for want of a keymap.
         _ = c.wl_display_roundtrip(display);
+        if (opts.settle_scale and self.fractional != null and self.fractional_scale == 0) self.settleScale();
         return self;
+    }
+
+    /// Maps the window with one transparent pixel, stretched over it by the
+    /// viewport, and waits for the fractional scale.
+    ///
+    /// sway sends `preferred_scale` when the surface enters an output, and a
+    /// surface enters an output only once it has a buffer -- so a window that
+    /// drew its first frame at the scale it was told before then drew it at
+    /// the outputs' whole-number guess, 2 on a 1.5 display, and threw away its
+    /// fonts, its atlas and its tree when the real scale came a frame later.
+    /// Mapped with nothing in it, it is told the scale before anything is
+    /// drawn, and the application builds once, at the right scale.
+    ///
+    /// Waits for the scale, or for the compositor to have shown the empty
+    /// window and sent nothing more (a compositor may offer the protocol and
+    /// send the scale only when it differs), or for half a second (a surface
+    /// on a workspace nobody is looking at gets no frame callback).
+    fn settleScale(self: *Window) void {
+        const t0 = nowNs();
+        const shm = self.shm orelse return;
+        const fd = std.c.memfd_create("zuk-settle", 0);
+        if (fd < 0) return;
+        defer _ = std.c.close(fd);
+        if (std.c.ftruncate(fd, 4) != 0) return;
+        const mapped = std.c.mmap(null, 4, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (mapped == std.c.MAP_FAILED) return;
+        // ARGB8888 zero: transparent, so nothing is seen for the frame it
+        // is shown, whatever the window will be painted.
+        @memset(@as([*]u8, @ptrCast(mapped))[0..4], 0);
+        _ = std.c.munmap(@alignCast(mapped), 4);
+        const pool = c.wl_shm_create_pool(shm, fd, 4) orelse return;
+        defer c.wl_shm_pool_destroy(pool);
+        self.settle_buffer = c.wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, c.WL_SHM_FORMAT_ARGB8888);
+        const buffer = self.settle_buffer orelse return;
+
+        // One pixel is not a multiple of a buffer scale above one; the
+        // viewport says the size, and the swapchain's buffers will too.
+        c.wl_surface_set_buffer_scale(self.surface, 1);
+        c.wl_surface_attach(self.surface, buffer, 0, 0);
+        c.wl_surface_damage_buffer(self.surface, 0, 0, 1, 1);
+        const cb = c.wl_surface_frame(self.surface);
+        _ = c.wl_callback_add_listener(cb, &settle_frame_listener, self);
+        c.wl_surface_commit(self.surface);
+
+        var after_frame = false;
+        while (true) {
+            if (self.scale_source == .fractional) {
+                self.settled = .fractional;
+                break;
+            }
+            if (self.settle_frame_done) {
+                // Whatever the frame's showing sent is in the queue behind
+                // the callback, or will be by the end of one more round trip.
+                if (after_frame) {
+                    self.settled = .frame;
+                    break;
+                }
+                _ = c.wl_display_roundtrip(self.display);
+                after_frame = true;
+                continue;
+            }
+            const left_ms: i64 = 500 - @as(i64, @intCast((nowNs() - t0) / std.time.ns_per_ms));
+            if (left_ms <= 0) {
+                self.settled = .timeout;
+                break;
+            }
+            _ = c.wl_display_flush(self.display);
+            var fds = [_]std.posix.pollfd{.{ .fd = c.wl_display_get_fd(self.display), .events = std.posix.POLL.IN, .revents = 0 }};
+            const n = std.posix.poll(&fds, @intCast(left_ms)) catch 0;
+            if (n > 0 and c.wl_display_dispatch(self.display) < 0) break;
+        }
+        if (!self.settle_frame_done) c.wl_callback_destroy(cb);
+        // The scale it opens at is not a change, and nothing has been drawn
+        // for a resize to redraw.
+        self.scale_changes = 0;
+        self.resized = false;
+        self.settle_ns = nowNs() - t0;
     }
 
     pub fn close(self: *Window) void {
@@ -484,6 +586,7 @@ pub const Window = struct {
         if (self.viewporter) |v| c.wp_viewporter_destroy(v);
         if (self.cursor_surface) |s| c.wl_surface_destroy(s);
         if (self.cursor_theme) |t| c.wl_cursor_theme_destroy(t);
+        if (self.settle_buffer) |b| c.wl_buffer_destroy(b);
         if (self.shm) |s| c.wl_shm_destroy(s);
         if (self.cursor_shape_device) |d| c.wp_cursor_shape_device_v1_destroy(d);
         if (self.cursor_shape_manager) |m| c.wp_cursor_shape_manager_v1_destroy(m);
@@ -1136,6 +1239,13 @@ fn fracPreferred(data: ?*anyopaque, _: ?*c.struct_wp_fractional_scale_v1, n120: 
     self.rescale();
 }
 const fractional_listener: c.struct_wp_fractional_scale_v1_listener = .{ .preferred_scale = fracPreferred };
+
+fn settleFrameDone(data: ?*anyopaque, cb: ?*c.struct_wl_callback, _: u32) callconv(.c) void {
+    const self: *Window = @ptrCast(@alignCast(data.?));
+    self.settle_frame_done = true;
+    c.wl_callback_destroy(cb);
+}
+const settle_frame_listener: c.struct_wl_callback_listener = .{ .done = settleFrameDone };
 
 const registry_listener: c.struct_wl_registry_listener = .{
     .global = regGlobal,
