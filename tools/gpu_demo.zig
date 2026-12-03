@@ -22,9 +22,11 @@
 //! the same integer arithmetic -- no distance field, no ramp, no filtering --
 //! so the two sides agree on *coverage* exactly. What they still round
 //! independently is the blend of that coverage into the framebuffer, which is
-//! worth one unit. So a glyph pixel differing by more than one would mean the
-//! two are addressing different texels, and the breakdown below says so rather
-//! than letting it hide in an average over the whole window.
+//! worth one unit a blend. So a glyph pixel differing by more than the number
+//! of fractional blends it went through -- one, or two where glyphs overlap
+//! or a glyph lies over an antialiased underline -- means the two are
+//! addressing different texels, and the run fails on it rather than letting
+//! it hide in an average over the whole window.
 //!
 //! Measured on an AMD RADV device, the largest channel difference over the
 //! whole demo is 1 of 255 and no pixel differs by more than that. The written
@@ -153,6 +155,36 @@ pub fn main() !void {
         };
     }
 
+    // How many blends of fractional coverage each pixel went through. Each
+    // rounds to eight bits on the GPU and in the reference independently, so
+    // each is worth one unit of difference, and a pixel under two of them --
+    // two glyphs overlapping, or a glyph over an antialiased underline -- may
+    // honestly differ by two. Counted: every glyph, and every other quad on
+    // the pixels within its antialiased rim (an edge, a rounded corner, a
+    // border) or everywhere when it is translucent. The interior of an
+    // opaque quad blends at full coverage, which is exact on both sides.
+    const blends = try gpa.alloc(u8, @as(usize, width) * height);
+    defer gpa.free(blends);
+    @memset(blends, 0);
+    for (scene.items()) |q| {
+        const x0: usize = @intFromFloat(std.math.clamp(@floor(q.x) - 1, 0, @as(f32, width)));
+        const y0: usize = @intFromFloat(std.math.clamp(@floor(q.y) - 1, 0, @as(f32, height)));
+        const x1: usize = @max(x0, @as(usize, @intFromFloat(std.math.clamp(@ceil(q.x + q.w) + 1, 0, @as(f32, width)))));
+        const y1: usize = @max(y0, @as(usize, @intFromFloat(std.math.clamp(@ceil(q.y + q.h) + 1, 0, @as(f32, height)))));
+        const translucent = (q.background >> 24) != 0xff or (q.border_width > 0 and (q.border_color >> 24) != 0xff);
+        const rim = 1 + q.corner_radius + q.border_width;
+        for (y0..y1) |y| for (x0..x1) |x| {
+            const fx = @as(f32, @floatFromInt(x)) + 0.5;
+            const fy = @as(f32, @floatFromInt(y)) + 0.5;
+            const counts = if (q.flags.textured)
+                fx >= q.x and fx < q.x + q.w and fy >= q.y and fy < q.y + q.h
+            else
+                translucent or fx < q.x + rim or fx > q.x + q.w - rim or fy < q.y + rim or fy > q.y + q.h - rim;
+            if (counts) blends[y * width + x] +|= 1;
+        };
+    }
+    var text_beyond: usize = 0;
+
     var text_pixels: usize = 0;
     var text_max: u32 = 0;
     var text_over1: usize = 0;
@@ -176,6 +208,7 @@ pub fn main() !void {
             text_pixels += 1;
             text_max = @max(text_max, worst);
             if (worst > 1) text_over1 += 1;
+            if (worst > @max(1, blends[i])) text_beyond += 1;
         }
         if (worst > 1) over1 += 1;
         if (worst > 8) over8 += 1;
@@ -208,11 +241,14 @@ pub fn main() !void {
         \\of which {d} pixels are covered by a glyph:
         \\  largest channel difference   {d}
         \\  glyph pixels differing by > 1 {d}
+        \\  ...by more than one a blend   {d}
         \\
-    , .{ text_pixels, text_max, text_over1 });
+    , .{ text_pixels, text_max, text_over1, text_beyond });
 
     try writePng(gpa, io, gpu_px, "docs/demo-gpu" ++ suffix ++ ".png");
     try writePng(gpa, io, diff, "docs/demo-diff" ++ suffix ++ ".png");
+    // Beyond what rounding can explain, the two sides read different texels.
+    if (text_beyond > 0) return error.GlyphTexelsDiffer;
     std.debug.print("wrote docs/demo-gpu{s}.png and docs/demo-diff{s}.png\n", .{ suffix, suffix });
 }
 

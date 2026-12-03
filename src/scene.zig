@@ -116,7 +116,10 @@ pub const Quad = extern struct {
         /// A textured quad ignores `border_*` and `corner_radius`, and takes
         /// its colour from `background`.
         textured: bool = false,
-        _rest: u31 = 0,
+        /// With `textured`: three atlas texels a pixel, a coverage for each
+        /// colour channel, blended channel by channel. See `Glyph.subpixel`.
+        subpixel: bool = false,
+        _rest: u30 = 0,
 
         pub fn bits(self: Flags) u32 {
             return @bitCast(self);
@@ -149,7 +152,7 @@ pub const Quad = extern struct {
     pub fn scaled(self: Quad, s: f32) Quad {
         if (self.flags.textured) {
             const tol = 1e-3;
-            std.debug.assert(@abs(self.w * s - @as(f32, @floatFromInt(self.u1 - self.u0))) < tol);
+            std.debug.assert(@abs(self.w * s - @as(f32, @floatFromInt(self.texelsWide()))) < tol);
             std.debug.assert(@abs(self.h * s - @as(f32, @floatFromInt(self.v1 - self.v0))) < tol);
             std.debug.assert(@abs(self.x * s - @round(self.x * s)) < tol);
             std.debug.assert(@abs(self.y * s - @round(self.y * s)) < tol);
@@ -169,10 +172,17 @@ pub const Quad = extern struct {
             // Exact again after the asserts above allowed for rounding error.
             q.x = @round(q.x);
             q.y = @round(q.y);
-            q.w = @floatFromInt(q.u1 - q.u0);
+            q.w = @floatFromInt(q.texelsWide());
             q.h = @floatFromInt(q.v1 - q.v0);
         }
         return q;
+    }
+
+    /// How many pixels wide the atlas rectangle draws: its width in texels,
+    /// or a third of it for subpixel coverage.
+    pub fn texelsWide(self: Quad) u16 {
+        const t = self.u1 - self.u0;
+        return if (self.flags.subpixel) t / 3 else t;
     }
 };
 
@@ -494,7 +504,7 @@ pub const Scene = struct {
                             .v0 = g.v0,
                             .u1 = g.u1,
                             .v1 = g.v1,
-                            .flags = .{ .textured = true },
+                            .flags = .{ .textured = true, .subpixel = g.subpixel },
                         });
                         self.owners.appendAssumeCapacity(idx);
                         self.layer_of.appendAssumeCapacity(layer);

@@ -13,6 +13,7 @@
 // follow a macro used as an include target. The direct path has been supported
 // since FreeType 2.10.
 #include <freetype/freetype.h>
+#include <freetype/ftlcdfil.h>
 
 #include <hb.h>
 #include <hb-ft.h>

@@ -36,6 +36,9 @@ pub const Error = error{
     /// a window is minimised or mid-resize. Not fatal: try again.
     SurfaceHasNoArea,
     NoSuitableSurfaceFormat,
+    /// The device cannot blend with a second fragment output, which subpixel
+    /// text needs.
+    NoDualSourceBlend,
     VulkanCallFailed,
 } || Allocator.Error;
 
@@ -173,10 +176,23 @@ pub const Gpu = struct {
             .sType = c.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
             .dynamicRendering = c.VK_TRUE,
         };
+        // Dual-source blending is how subpixel text blends each colour
+        // channel by its own coverage, and the one pipeline blends everything
+        // that way. Every desktop driver has it, lavapipe included; a device
+        // without it is refused here rather than by a pipeline that fails to
+        // build later.
+        var have: c.VkPhysicalDeviceFeatures = .{};
+        c.vkGetPhysicalDeviceFeatures(self.physical, &have);
+        if (have.dualSrcBlend != c.VK_TRUE) return Error.NoDualSourceBlend;
+        var f2: c.VkPhysicalDeviceFeatures2 = .{
+            .sType = c.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &f13,
+            .features = .{ .dualSrcBlend = c.VK_TRUE },
+        };
         const device_exts = [_][*:0]const u8{c.VK_KHR_SWAPCHAIN_EXTENSION_NAME};
         const dci: c.VkDeviceCreateInfo = .{
             .sType = c.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            .pNext = &f13,
+            .pNext = &f2,
             .queueCreateInfoCount = 1,
             .pQueueCreateInfos = &qci,
             .enabledExtensionCount = if (opts.present_to != null) device_exts.len else 0,
@@ -600,10 +616,15 @@ pub const Renderer = struct {
         const blend: c.VkPipelineColorBlendAttachmentState = .{
             .blendEnable = c.VK_TRUE,
             .srcColorBlendFactor = c.VK_BLEND_FACTOR_ONE,
-            .dstColorBlendFactor = c.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            // Dual-source: the shader's second output is the per-channel
+            // alpha, so subpixel text blends each colour channel by its own
+            // coverage and everything else, whose channels are equal, blends
+            // as a premultiplied "over" did. Needs `dualSrcBlend`, enabled
+            // with the device.
+            .dstColorBlendFactor = c.VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR,
             .colorBlendOp = c.VK_BLEND_OP_ADD,
             .srcAlphaBlendFactor = c.VK_BLEND_FACTOR_ONE,
-            .dstAlphaBlendFactor = c.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            .dstAlphaBlendFactor = c.VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA,
             .alphaBlendOp = c.VK_BLEND_OP_ADD,
             .colorWriteMask = c.VK_COLOR_COMPONENT_R_BIT | c.VK_COLOR_COMPONENT_G_BIT |
                 c.VK_COLOR_COMPONENT_B_BIT | c.VK_COLOR_COMPONENT_A_BIT,

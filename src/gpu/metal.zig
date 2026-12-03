@@ -56,6 +56,9 @@ const MTLPixelFormatR8Unorm: objc.NSUInteger = 10;
 const MTLVertexStepFunctionPerInstance: objc.NSUInteger = 2;
 const MTLBlendFactorOne: objc.NSUInteger = 1;
 const MTLBlendFactorOneMinusSourceAlpha: objc.NSUInteger = 5;
+// The second fragment output's colour and alpha, for dual-source blending.
+const MTLBlendFactorOneMinusSource1Color: objc.NSUInteger = 16;
+const MTLBlendFactorOneMinusSource1Alpha: objc.NSUInteger = 18;
 const MTLLoadActionClear: objc.NSUInteger = 2;
 const MTLStoreActionStore: objc.NSUInteger = 1;
 const MTLPrimitiveTypeTriangle: objc.NSUInteger = 3;
@@ -365,9 +368,12 @@ pub const Renderer = struct {
         // colour by coverage, so the source factor is one.
         send(void, att, "setBlendingEnabled:", .{objc.YES});
         send(void, att, "setSourceRGBBlendFactor:", .{MTLBlendFactorOne});
-        send(void, att, "setDestinationRGBBlendFactor:", .{MTLBlendFactorOneMinusSourceAlpha});
+        // Dual-source: the shader's second output is the per-channel alpha,
+        // so subpixel text blends each colour channel by its own coverage
+        // and everything else, whose channels are equal, blends as before.
+        send(void, att, "setDestinationRGBBlendFactor:", .{MTLBlendFactorOneMinusSource1Color});
         send(void, att, "setSourceAlphaBlendFactor:", .{MTLBlendFactorOne});
-        send(void, att, "setDestinationAlphaBlendFactor:", .{MTLBlendFactorOneMinusSourceAlpha});
+        send(void, att, "setDestinationAlphaBlendFactor:", .{MTLBlendFactorOneMinusSource1Alpha});
 
         var err: ?id = null;
         const p = send(?id, self.gpu.device, "newRenderPipelineStateWithDescriptor:error:", .{ desc, &err }) orelse {

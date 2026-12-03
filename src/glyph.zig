@@ -62,13 +62,20 @@ pub const Glyph = extern struct {
     /// pen. A caret drawn at `dx` lands inside the letter.
     pen_x: f32,
 
+    /// Subpixel coverage: the atlas rectangle holds three texels a pixel,
+    /// red, green and blue coverage side by side, and is `3 * w * scale`
+    /// texels wide. Each colour channel is blended with its own coverage --
+    /// LCD antialiasing, as the desktop asks for with fontconfig's `rgba`.
+    subpixel: bool = false,
+
     pub fn hasInk(self: Glyph) bool {
         return self.u1 > self.u0 and self.v1 > self.v0;
     }
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Glyph) == 32);
+    // 32 bytes of numbers and a flag, padded to the struct's alignment.
+    std.debug.assert(@sizeOf(Glyph) == 36);
 }
 
 /// One stretch of glyphs at a single direction, contiguous in visual order.

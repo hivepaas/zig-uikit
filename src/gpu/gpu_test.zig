@@ -525,3 +525,87 @@ test "an atlas changed between frames reaches the shader" {
     try renderer.render(&target, &scene, clear);
     try testing.expectEqual(uploads_before + 2, renderer.atlas_uploads);
 }
+
+test "subpixel text blends each colour channel by its own coverage, as the reference does" {
+    var gpu = try openGpu();
+    defer gpu.deinit();
+
+    // Four pixels by four, three coverages a pixel: a 12x4 atlas. Row 0 is
+    // red only, green only, blue only and all three, at full coverage, which
+    // both sides must agree on exactly. Rows 1-3 are partial and unequal,
+    // where the GPU's eight-bit blend and the reference's float one may
+    // differ by one.
+    var pixels: [48]u8 = @splat(0);
+    const row0 = [_]u8{ 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255 };
+    @memcpy(pixels[0..12], &row0);
+    for (12..48) |i| pixels[i] = @intCast((i * 37) % 256);
+    const atlas: ui.AtlasView = .{ .pixels = &pixels, .w = 12, .h = 4 };
+
+    const w = 10;
+    const h = 8;
+    const clear = ui.Color.hex(0x203040);
+    const fg = ui.Color.hex(0xF0E0D0);
+
+    var scene = ui.Scene.init(testing.allocator);
+    defer scene.deinit();
+    try scene.quads.append(testing.allocator, .{
+        .x = 3,
+        .y = 2,
+        .w = 4,
+        .h = 4,
+        .background = fg.pack(),
+        .border_color = 0,
+        .border_width = 0,
+        .corner_radius = 0,
+        .cx = 0,
+        .cy = 0,
+        .cw = w,
+        .ch = h,
+        .u0 = 0,
+        .v0 = 0,
+        .u1 = 12,
+        .v1 = 4,
+        .flags = .{ .textured = true, .subpixel = true },
+    });
+
+    var fb = try ui.Framebuffer.init(testing.allocator, w, h);
+    defer fb.deinit();
+    fb.clear(clear);
+    ui.raster.drawScene(&fb, &scene, atlas);
+
+    var target = try vk.Target.init(&gpu, w, h);
+    defer target.deinit();
+    var renderer = try vk.Renderer.initDefault(&gpu);
+    defer renderer.deinit();
+    try renderer.setAtlas(atlas);
+    try renderer.render(&target, &scene, clear);
+
+    const got = target.pixels();
+    for (0..@as(usize, w) * h) |i| {
+        const x = i % w;
+        const y = i / w;
+        const full = y == 2;
+        for (0..3) |ch| {
+            const d = @abs(@as(i32, got[i * 4 + ch]) - fb.px[i * 4 + ch]);
+            if (d > @as(i32, if (full) 0 else 1)) {
+                std.debug.print(
+                    "  subpixel pixel ({d},{d}) channel {d}: gpu {d}, reference {d}\n",
+                    .{ x, y, ch, got[i * 4 + ch], fb.px[i * 4 + ch] },
+                );
+                return error.SubpixelDivergedFromReference;
+            }
+        }
+    }
+    // Red coverage alone colours the red channel alone, and so on: a blend
+    // by one alpha for the whole pixel would tint all three or none.
+    const at = struct {
+        fn f(px: []const u8, x: usize) [3]u8 {
+            const i = (2 * w + x) * 4;
+            return .{ px[i], px[i + 1], px[i + 2] };
+        }
+    }.f;
+    try testing.expectEqual([3]u8{ fg.r, clear.g, clear.b }, at(got, 3));
+    try testing.expectEqual([3]u8{ clear.r, fg.g, clear.b }, at(got, 4));
+    try testing.expectEqual([3]u8{ clear.r, clear.g, fg.b }, at(got, 5));
+    try testing.expectEqual([3]u8{ fg.r, fg.g, fg.b }, at(got, 6));
+}

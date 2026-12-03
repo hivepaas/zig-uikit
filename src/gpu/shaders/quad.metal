@@ -49,6 +49,15 @@ struct QuadIn {
 };
 
 constant uint FLAG_TEXTURED = 1u;
+constant uint FLAG_SUBPIXEL = 2u;
+
+// Dual-source blending, as in quad.frag: `blend` is the per-channel alpha the
+// destination is multiplied by (One, OneMinusSource1Color). Equal channels
+// for everything but subpixel text.
+struct FragOut {
+    float4 color [[color(0), index(0)]];
+    float4 blend [[color(0), index(1)]];
+};
 
 struct Varyings {
     float4 position [[position]];
@@ -107,7 +116,7 @@ static float4 unpack(uint v) {
         float((v >> 24) & 0xffu)) / 255.0;
 }
 
-fragment float4 quad_fragment(Varyings in [[stage_in]],
+fragment FragOut quad_fragment(Varyings in [[stage_in]],
                               texture2d<float, access::read> atlas [[texture(0)]]) {
     float2 p = in.position.xy;
 
@@ -128,12 +137,21 @@ fragment float4 quad_fragment(Varyings in [[stage_in]],
         // rasterised for one pixel per unit would cover half its quad and
         // be discarded from the rest; `Quad.scaled` asserts against that.
         int2 t = int2(floor(p - in.rect.xy));
+        float4 fg = unpack(in.color.x);
+        if ((in.flags & FLAG_SUBPIXEL) != 0u) {
+            if (t.x < 0 || t.y < 0 || t.x >= (in.uv.z - in.uv.x) / 3 || t.y >= in.uv.w - in.uv.y) discard_fragment();
+            uint2 at = uint2(int2(in.uv.x + t.x * 3, in.uv.y + t.y));
+            float3 cov = float3(atlas.read(at).r, atlas.read(at + uint2(1, 0)).r, atlas.read(at + uint2(2, 0)).r);
+            if (cov.r <= 0.0 && cov.g <= 0.0 && cov.b <= 0.0) discard_fragment();
+            float3 a3 = fg.a * cov * in_clip;
+            float amax = max(a3.r, max(a3.g, a3.b));
+            return FragOut{ float4(fg.rgb * a3, amax), float4(a3, amax) };
+        }
         if (t.x < 0 || t.y < 0 || t.x >= in.uv.z - in.uv.x || t.y >= in.uv.w - in.uv.y) discard_fragment();
         float cov = atlas.read(uint2(int2(in.uv.x, in.uv.y) + t)).r;
         if (cov <= 0.0) discard_fragment();
-        float4 fg = unpack(in.color.x);
         float a = fg.a * cov * in_clip;
-        return float4(fg.rgb * a, a);
+        return FragOut{ float4(fg.rgb * a, a), float4(a) };
     }
 
     float sd = sdRoundedBox(p, in.rect, in.params.y);
@@ -151,5 +169,5 @@ fragment float4 quad_fragment(Varyings in [[stage_in]],
     // Fill first, border over it: the order the reference blends in.
     float3 rgb = bc.rgb * border_a + bg.rgb * fill_a * (1.0 - border_a);
     float a = border_a + fill_a * (1.0 - border_a);
-    return float4(rgb, a);
+    return FragOut{ float4(rgb, a), float4(a) };
 }

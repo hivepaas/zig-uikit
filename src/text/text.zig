@@ -65,6 +65,12 @@ pub const Library = struct {
         if (c.FcInit() == 0) return Error.InitFailed;
         var ft: c.FT_Library = undefined;
         if (c.FT_Init_FreeType(&ft) != 0) return Error.InitFailed;
+        // The filter that spreads a subpixel's coverage over its neighbours,
+        // so that LCD text has no colour fringes: fontconfig's `lcddefault`.
+        // A FreeType built without ClearType-style filtering renders LCD
+        // with its own method instead and says the call is unimplemented,
+        // which is not a reason to stop.
+        _ = c.FT_Library_SetLcdFilter(ft, c.FT_LCD_FILTER_DEFAULT);
         return .{ .ft = ft };
     }
 
@@ -164,9 +170,23 @@ pub const Rendering = struct {
     antialias: bool = true,
     autohint: bool = false,
     embedded_bitmap: bool = true,
+    /// The order of the screen's subpixels, for LCD antialiasing.
+    subpixel: Subpixel = .none,
 
     /// fontconfig's `hintstyle`, in its numbering.
     pub const Style = enum(c_int) { none = 0, slight = 1, medium = 2, full = 3 };
+
+    /// fontconfig's `rgba`, the horizontal orders of it: a glyph is drawn
+    /// three texels a pixel, a coverage for each colour channel. The
+    /// vertical orders (`vrgb`, `vbgr`) are rare and drawn grey; so is
+    /// `unknown`.
+    pub const Subpixel = enum { none, rgb, bgr };
+
+    /// Whether glyphs are drawn with subpixel coverage: asked for, and
+    /// antialiased at all.
+    pub fn lcd(self: Rendering) bool {
+        return self.subpixel != .none and self.antialias;
+    }
 
     /// Read from a pattern `FcFontMatch` returned, which is the one the
     /// configuration's `match target="font"` rules have been applied to.
@@ -184,6 +204,13 @@ pub const Rendering = struct {
         if (c.FcPatternGetBool(pat, "embeddedbitmap", 0, &b) == c.FcResultMatch) r.embedded_bitmap = b != 0;
         if (c.FcPatternGetInteger(pat, "hintstyle", 0, &i) == c.FcResultMatch) {
             r.style = std.enums.fromInt(Style, i) orelse .full;
+        }
+        if (c.FcPatternGetInteger(pat, "rgba", 0, &i) == c.FcResultMatch) {
+            r.subpixel = switch (i) {
+                c.FC_RGBA_RGB => .rgb,
+                c.FC_RGBA_BGR => .bgr,
+                else => .none,
+            };
         }
         return r;
     }
@@ -206,7 +233,10 @@ pub const Rendering = struct {
         return switch (self.style) {
             .none => unreachable,
             .slight => f | c.FT_LOAD_TARGET_LIGHT,
-            .medium, .full => if (whole) f | c.FT_LOAD_TARGET_NORMAL else f | c.FT_LOAD_TARGET_LIGHT,
+            .medium, .full => if (whole)
+                f | (if (self.lcd()) c.FT_LOAD_TARGET_LCD else c.FT_LOAD_TARGET_NORMAL)
+            else
+                f | c.FT_LOAD_TARGET_LIGHT,
         };
     }
 };
@@ -362,6 +392,8 @@ pub const Font = struct {
 
     const Cached = struct {
         slot: Slot,
+        /// Three texels a pixel; see `ui.Glyph.subpixel`.
+        subpixel: bool = false,
         /// FreeType's bitmap offsets from the pen position, in whole pixels.
         left: i16,
         top: i16,
@@ -626,7 +658,8 @@ pub const Font = struct {
             try out_owner.scratch.append(out_owner.gpa, .{
                 .dx = (gx + @as(f32, @floatFromInt(entry.left))) / sc,
                 .dy = (base + gy - @as(f32, @floatFromInt(entry.top))) / sc,
-                .w = @as(f32, @floatFromInt(entry.slot.width())) / sc,
+                .w = @as(f32, @floatFromInt(if (entry.subpixel) entry.slot.width() / 3 else entry.slot.width())) / sc,
+                .subpixel = entry.subpixel,
                 .h = @as(f32, @floatFromInt(entry.slot.height())) / sc,
                 .u0 = entry.slot.u0,
                 .v0 = entry.slot.v0,
@@ -734,13 +767,27 @@ pub const Font = struct {
         // `FT_LOAD_RENDER` loads and rasterises in one call. Default hinting
         // and default (horizontal, 8-bit) antialiasing: matching what a desktop
         // expects matters more here than any of the alternatives.
-        if (c.FT_Load_Glyph(self.face, gid, self.load_flags) != 0) {
+        const lcd = self.rendering.lcd();
+        if (lcd) {
+            // Loaded hinted for the target, and rendered as three coverages a
+            // pixel: `FT_LOAD_RENDER` would render for the target, which for
+            // a light target is grey.
+            if (c.FT_Load_Glyph(self.face, gid, self.load_flags & ~@as(i32, c.FT_LOAD_RENDER)) != 0) {
+                return Error.UnsupportedGlyphFormat;
+            }
+            if (c.FT_Render_Glyph(self.face.*.glyph, c.FT_RENDER_MODE_LCD) != 0) {
+                return Error.UnsupportedGlyphFormat;
+            }
+        } else if (c.FT_Load_Glyph(self.face, gid, self.load_flags) != 0) {
             return Error.UnsupportedGlyphFormat;
         }
         const g = self.face.*.glyph;
         const bm = g.*.bitmap;
         const mono = bm.pixel_mode == c.FT_PIXEL_MODE_MONO;
-        if (bm.pixel_mode != c.FT_PIXEL_MODE_GRAY and !mono and bm.rows != 0) {
+        // An outline asked for LCD comes back LCD; an embedded bitmap comes
+        // back as it is, which is grey or mono and drawn as such.
+        const subpixel = bm.pixel_mode == c.FT_PIXEL_MODE_LCD;
+        if (bm.pixel_mode != c.FT_PIXEL_MODE_GRAY and !mono and !subpixel and bm.rows != 0) {
             return Error.UnsupportedGlyphFormat;
         }
 
@@ -770,11 +817,27 @@ pub const Font = struct {
                     gray[y * w + x] = if (byte & (@as(u8, 0x80) >> @intCast(x % 8)) != 0) 255 else 0;
                 };
                 atlas.blit(slot, gray, w);
+            } else if (subpixel and self.rendering.subpixel == .bgr) {
+                // FreeType writes red, green, blue; a BGR screen has them the
+                // other way round, so each pixel's outer two swap.
+                const w: usize = bm.width;
+                const swapped = try self.gpa.alloc(u8, w * bm.rows);
+                defer self.gpa.free(swapped);
+                for (0..bm.rows) |y| {
+                    var x: usize = 0;
+                    while (x + 2 < w) : (x += 3) {
+                        swapped[y * w + x] = src[y * stride + x + 2];
+                        swapped[y * w + x + 1] = src[y * stride + x + 1];
+                        swapped[y * w + x + 2] = src[y * stride + x];
+                    }
+                }
+                atlas.blit(slot, swapped, w);
             } else atlas.blit(slot, src, stride);
         }
 
         const entry: Cached = .{
             .slot = slot,
+            .subpixel = subpixel and !blank,
             .left = @intCast(g.*.bitmap_left),
             .top = @intCast(g.*.bitmap_top),
         };
@@ -905,7 +968,9 @@ test "shaping produces glyphs, an advance, and an atlas that fills up" {
     // that rectangle -- the invariant the exact-texel sampling depends on.
     for (run.glyphs) |g| {
         try testing.expect(g.u1 > g.u0 and g.v1 > g.v0);
-        try testing.expectEqual(@as(f32, @floatFromInt(g.u1 - g.u0)), g.w);
+        // Three texels a pixel where the desktop asks for subpixel text.
+        const per: f32 = if (g.subpixel) 3 else 1;
+        try testing.expectEqual(@as(f32, @floatFromInt(g.u1 - g.u0)), g.w * per);
         try testing.expectEqual(@as(f32, @floatFromInt(g.v1 - g.v0)), g.h);
     }
     try testing.expect(atlas.used > 0);
@@ -1457,9 +1522,11 @@ test "a run is the same in layout units at every scale, and only its bitmaps dif
         try testing.expectEqual(pens.len, run.glyphs.len);
         for (run.glyphs, pens) |g, p| {
             try testing.expectEqual(p, g.pen_x);
-            // The bitmap is the scaled face's, a whole number of texels.
+            // The bitmap is the scaled face's, a whole number of pixels, and
+            // three texels a pixel for subpixel text.
+            const per: f32 = if (g.subpixel) 3 else 1;
             try testing.expectEqual(@round(g.w * sc), g.w * sc);
-            try testing.expectEqual(@as(f32, @floatFromInt(g.u1 - g.u0)), @round(g.w * sc));
+            try testing.expectEqual(@as(f32, @floatFromInt(g.u1 - g.u0)), @round(g.w * sc) * per);
         }
     }
 }
@@ -1470,13 +1537,15 @@ fn columnInk(run: ui.TextRun, atlas: *const Atlas, scale: f32, out: []f64) void 
     @memset(out, 0);
     for (run.glyphs) |g| {
         const x0: i32 = @intFromFloat(@round(g.dx * scale));
+        // A subpixel glyph's three coverages a pixel count as their mean.
+        const per: usize = if (g.subpixel) 3 else 1;
         var v: usize = g.v0;
         while (v < g.v1) : (v += 1) {
             var u: usize = g.u0;
             while (u < g.u1) : (u += 1) {
-                const col = x0 + @as(i32, @intCast(u - g.u0)) + 8;
+                const col = x0 + @as(i32, @intCast((u - g.u0) / per)) + 8;
                 if (col < 0 or col >= out.len) continue;
-                out[@intCast(col)] += @as(f64, @floatFromInt(atlas.pixels[v * atlas.w + u])) / 255;
+                out[@intCast(col)] += @as(f64, @floatFromInt(atlas.pixels[v * atlas.w + u])) / 255 / @as(f64, @floatFromInt(per));
             }
         }
     }
@@ -1538,6 +1607,11 @@ test "fontconfig's rendering settings become FreeType's load flags as cairo maps
     try testing.expectEqual(R | c.FT_LOAD_NO_HINTING | c.FT_LOAD_TARGET_MONO, (Rendering{ .antialias = false, .hinting = false }).loadFlags(true));
     try testing.expectEqual(R | c.FT_LOAD_FORCE_AUTOHINT | c.FT_LOAD_TARGET_LIGHT, (Rendering{ .autohint = true, .style = .slight }).loadFlags(true));
     try testing.expectEqual(R | c.FT_LOAD_NO_BITMAP | c.FT_LOAD_TARGET_NORMAL, (Rendering{ .embedded_bitmap = false }).loadFlags(true));
+    // LCD: full hinting targets the LCD grid; slight stays light; and with
+    // antialiasing off there are no subpixels to speak of.
+    try testing.expectEqual(R | c.FT_LOAD_TARGET_LCD, (Rendering{ .subpixel = .rgb }).loadFlags(true));
+    try testing.expectEqual(R | c.FT_LOAD_TARGET_LIGHT, (Rendering{ .subpixel = .bgr, .style = .slight }).loadFlags(true));
+    try testing.expect(!(Rendering{ .subpixel = .rgb, .antialias = false }).lcd());
     // Full hinting cannot draw a fractional size, so a fractional scale
     // gets light hinting; slight and none are what they were.
     try testing.expectEqual(R | c.FT_LOAD_TARGET_LIGHT, (Rendering{}).loadFlags(false));
@@ -1551,9 +1625,14 @@ test "the settings are read from the matched pattern, and FreeType's defaults st
     defer c.FcPatternDestroy(pat);
     try testing.expectEqual(Rendering{}, Rendering.of(pat));
     _ = c.FcPatternAddInteger(pat, "hintstyle", 1);
+    _ = c.FcPatternAddInteger(pat, "rgba", c.FC_RGBA_BGR);
     _ = c.FcPatternAddBool(pat, "antialias", 0);
     _ = c.FcPatternAddBool(pat, "embeddedbitmap", 0);
-    try testing.expectEqual(Rendering{ .style = .slight, .antialias = false, .embedded_bitmap = false }, Rendering.of(pat));
+    try testing.expectEqual(Rendering{ .style = .slight, .antialias = false, .embedded_bitmap = false, .subpixel = .bgr }, Rendering.of(pat));
+    // A vertical order is drawn grey.
+    _ = c.FcPatternDel(pat, "rgba");
+    _ = c.FcPatternAddInteger(pat, "rgba", c.FC_RGBA_VRGB);
+    try testing.expectEqual(Rendering.Subpixel.none, Rendering.of(pat).subpixel);
 }
 
 test "with antialiasing off a glyph is all or nothing, in the same atlas" {
@@ -1581,6 +1660,92 @@ test "with antialiasing off a glyph is all or nothing, in the same atlas" {
         }
     }
     try testing.expect(ink > 0);
+}
+
+test "an LCD screen gets three coverages a pixel, in its own order" {
+    var lib = try Library.init();
+    defer lib.deinit();
+    var sans = try openSans(&lib, testing.allocator);
+    defer sans.deinit();
+    const path = try testing.allocator.dupeSentinel(u8, sans.path, 0);
+    defer testing.allocator.free(path);
+
+    var runs: [2]struct { font: Font, atlas: Atlas } = undefined;
+    for (&runs, [_]Rendering.Subpixel{ .rgb, .bgr }) |*r, order| {
+        r.font = try build(testing.allocator, lib.ft, path, 15, 1, .{ .style = .slight, .subpixel = order });
+        r.atlas = try Atlas.init(testing.allocator, 512, 256);
+    }
+    defer for (&runs) |*r| {
+        r.font.deinit();
+        r.atlas.deinit();
+    };
+    const rgb = try runs[0].font.shape(&runs[0].atlas, "Wave o");
+    const bgr = try runs[1].font.shape(&runs[1].atlas, "Wave o");
+
+    var fringed: usize = 0;
+    for (rgb.glyphs, bgr.glyphs) |g, h| {
+        if (!g.hasInk()) {
+            // A space is no ink in either order.
+            try testing.expect(!g.subpixel and !h.hasInk());
+            continue;
+        }
+        try testing.expect(g.subpixel and h.subpixel);
+        // Three texels for every pixel the quad covers.
+        try testing.expectEqual(@as(f32, @floatFromInt(g.u1 - g.u0)), g.w * 3);
+        var v: usize = 0;
+        while (v < g.v1 - g.v0) : (v += 1) {
+            var x: usize = 0;
+            while (x < g.u1 - g.u0) : (x += 3) {
+                const a = runs[0].atlas.pixels[(g.v0 + v) * runs[0].atlas.w + g.u0 + x ..][0..3];
+                const b = runs[1].atlas.pixels[(h.v0 + v) * runs[1].atlas.w + h.u0 + x ..][0..3];
+                // The same coverages, the outer two swapped.
+                try testing.expectEqual(a[0], b[2]);
+                try testing.expectEqual(a[1], b[1]);
+                try testing.expectEqual(a[2], b[0]);
+                if (a[0] != a[2]) fringed += 1;
+            }
+        }
+    }
+    // An edge covers its subpixels unequally, which is the whole point.
+    try testing.expect(fringed > 0);
+
+    // And which way: on an RGB screen red is the left third of a pixel, so
+    // the left edge of an `l`'s stem lights blue more than red, and the
+    // right edge red more than blue. Seen in the demo too: (91, 130, 162)
+    // left of an `H`'s stem, (141, 114, 85) right of it.
+    const l = (try runs[0].font.shape(&runs[0].atlas, "l")).glyphs[0];
+    const row = (l.v0 + (l.v1 - l.v0) / 2) * runs[0].atlas.w;
+    const px = runs[0].atlas.pixels[row + l.u0 .. row + l.u1];
+    var first: ?usize = null;
+    var last: usize = 0;
+    var x: usize = 0;
+    while (x < px.len) : (x += 3) {
+        if (px[x] == 0 and px[x + 1] == 0 and px[x + 2] == 0) continue;
+        if (first == null) first = x;
+        last = x;
+    }
+    try testing.expect(px[first.? + 2] > px[first.?]);
+    try testing.expect(px[last] > px[last + 2]);
+}
+
+test "subpixel glyphs keep their texels whole at a fractional scale" {
+    var lib = try Library.init();
+    defer lib.deinit();
+    var sans = try openSans(&lib, testing.allocator);
+    defer sans.deinit();
+    const path = try testing.allocator.dupeSentinel(u8, sans.path, 0);
+    defer testing.allocator.free(path);
+    var f = try build(testing.allocator, lib.ft, path, 13, 1.5, .{ .style = .full, .subpixel = .rgb });
+    defer f.deinit();
+    // Full hinting cannot draw 19.5 pixels; light hinting, LCD rendering.
+    try testing.expectEqual(@as(i32, c.FT_LOAD_RENDER | c.FT_LOAD_TARGET_LIGHT), f.load_flags);
+    var atlas = try Atlas.init(testing.allocator, 512, 256);
+    defer atlas.deinit();
+    const run = try f.shape(&atlas, "Mo");
+    for (run.glyphs) |g| {
+        try testing.expect(g.subpixel);
+        try testing.expectEqual(@as(f32, @floatFromInt(g.u1 - g.u0)), @round(g.w * 1.5) * 3);
+    }
 }
 
 test "a character no font has is counted, not hidden" {

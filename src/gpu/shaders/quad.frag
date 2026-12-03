@@ -17,9 +17,16 @@ layout(location = 5) flat in uint v_flags;
 
 layout(set = 0, binding = 0) uniform sampler2D atlas;
 
-layout(location = 0) out vec4 out_color;
+// Dual-source blending: the second output is the per-channel alpha the
+// blend unit multiplies the destination by (ONE, ONE_MINUS_SRC1_COLOR). For
+// everything but subpixel text its three channels are equal, which is the
+// ordinary premultiplied "over"; for subpixel text each channel has its own
+// coverage.
+layout(location = 0, index = 0) out vec4 out_color;
+layout(location = 0, index = 1) out vec4 out_blend;
 
 const uint FLAG_TEXTURED = 1u;
+const uint FLAG_SUBPIXEL = 2u;
 
 float sdRoundedBox(vec2 p, vec4 r, float radius) {
     vec2 h = r.zw * 0.5;
@@ -57,12 +64,28 @@ void main() {
         // same arithmetic `drawGlyph` in `src/raster.zig` does, and why the two
         // agree exactly rather than approximately on text.
         ivec2 t = ivec2(floor(p - v_rect.xy));
+        vec4 fg = unpack(v_color.x);
+        if ((v_flags & FLAG_SUBPIXEL) != 0u) {
+            // Three texels a pixel: red, green and blue coverage, as
+            // `drawGlyph` reads them.
+            if (t.x < 0 || t.y < 0 || t.x >= (v_uv.z - v_uv.x) / 3 || t.y >= v_uv.w - v_uv.y) discard;
+            ivec2 at = ivec2(v_uv.x + t.x * 3, v_uv.y + t.y);
+            vec3 cov = vec3(texelFetch(atlas, at, 0).r,
+                            texelFetch(atlas, at + ivec2(1, 0), 0).r,
+                            texelFetch(atlas, at + ivec2(2, 0), 0).r);
+            if (cov.r <= 0.0 && cov.g <= 0.0 && cov.b <= 0.0) discard;
+            vec3 a3 = fg.a * cov * in_clip;
+            float amax = max(a3.r, max(a3.g, a3.b));
+            out_color = vec4(fg.rgb * a3, amax);
+            out_blend = vec4(a3, amax);
+            return;
+        }
         if (t.x < 0 || t.y < 0 || t.x >= v_uv.z - v_uv.x || t.y >= v_uv.w - v_uv.y) discard;
         float cov = texelFetch(atlas, ivec2(v_uv.x, v_uv.y) + t, 0).r;
         if (cov <= 0.0) discard;
-        vec4 fg = unpack(v_color.x);
         float a = fg.a * cov * in_clip;
         out_color = vec4(fg.rgb * a, a);
+        out_blend = vec4(a);
         return;
     }
 
@@ -87,4 +110,5 @@ void main() {
     vec3 rgb = bc.rgb * border_a + bg.rgb * fill_a * (1.0 - border_a);
     float a = border_a + fill_a * (1.0 - border_a);
     out_color = vec4(rgb, a);
+    out_blend = vec4(a);
 }

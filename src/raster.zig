@@ -111,6 +111,29 @@ pub const Framebuffer = struct {
         };
     }
 
+    /// Subpixel coverage: each colour channel blended with its own, and the
+    /// framebuffer's alpha with the largest -- what the GPU's dual-source
+    /// blend does with the second output's channels.
+    fn blendChannels(self: *Framebuffer, x: u32, y: u32, c: Color, cov: [3]f32) void {
+        const ca = @as(f32, @floatFromInt(c.a)) / 255.0;
+        const a: [3]f32 = .{ cov[0] * ca, cov[1] * ca, cov[2] * ca };
+        const amax = @max(a[0], @max(a[1], a[2]));
+        if (amax <= 0) return;
+        const i = (@as(usize, y) * self.w + x) * 4;
+        inline for (0..3) |ch| {
+            const src: f32 = @floatFromInt(switch (ch) {
+                0 => c.r,
+                1 => c.g,
+                else => c.b,
+            });
+            const dst: f32 = @floatFromInt(self.px[i + ch]);
+            const out = src * a[ch] + dst * (1 - a[ch]);
+            self.px[i + ch] = @intFromFloat(std.math.clamp(@round(out), 0, 255));
+        }
+        const da: f32 = @floatFromInt(self.px[i + 3]);
+        self.px[i + 3] = @intFromFloat(std.math.clamp(@round(amax * 255.0 + da * (1 - amax)), 0, 255));
+    }
+
     fn blend(self: *Framebuffer, x: u32, y: u32, c: Color, alpha: f32) void {
         if (alpha <= 0) return;
         const a = alpha * (@as(f32, @floatFromInt(c.a)) / 255.0);
@@ -307,7 +330,7 @@ fn drawGlyph(
     y1: f32,
 ) void {
     const clip = q.clipRect();
-    const tw = @as(i32, q.u1) - @as(i32, q.u0);
+    const tw: i32 = q.texelsWide();
     const th = @as(i32, q.v1) - @as(i32, q.v0);
 
     var y: u32 = @intFromFloat(y0);
@@ -327,7 +350,21 @@ fn drawGlyph(
             const in_clip = boxCoverage(px, py, clip);
             if (in_clip <= 0) continue;
 
-            const cov = atlas.at(@as(i32, q.u0) + tx, @as(i32, q.v0) + ty);
+            const ay = @as(i32, q.v0) + ty;
+            if (q.flags.subpixel) {
+                // Three texels a pixel: red, green and blue coverage.
+                const ax = @as(i32, q.u0) + tx * 3;
+                var cov: [3]f32 = undefined;
+                var any = false;
+                inline for (0..3) |ch| {
+                    const v = atlas.at(ax + @as(i32, ch), ay);
+                    if (v != 0) any = true;
+                    cov[ch] = (@as(f32, @floatFromInt(v)) / 255.0) * in_clip;
+                }
+                if (any) fb.blendChannels(x, y, color, cov);
+                continue;
+            }
+            const cov = atlas.at(@as(i32, q.u0) + tx, ay);
             if (cov == 0) continue;
             fb.blend(x, y, color, (@as(f32, @floatFromInt(cov)) / 255.0) * in_clip);
         }
@@ -365,4 +402,48 @@ test "box coverage is exact for partial pixels" {
     // Half-pixel edge.
     const half: Rect = .{ .x = 10.5, .y = 0, .w = 80, .h = 100 };
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), boxCoverage(10.5, 50, half), 0.001);
+}
+
+test "a subpixel glyph blends each channel by its own coverage" {
+    const testing = std.testing;
+    // One row of two pixels, six texels: red only, then half of all three.
+    var texels = [_]u8{ 255, 0, 0, 128, 128, 128 };
+    const atlas: AtlasView = .{ .pixels = &texels, .w = 6, .h = 1 };
+    var s = Scene.init(testing.allocator);
+    defer s.deinit();
+    const fg = Color.hex(0xF0E0D0);
+    try s.quads.append(testing.allocator, .{
+        .x = 0,
+        .y = 0,
+        .w = 2,
+        .h = 1,
+        .background = fg.pack(),
+        .border_color = 0,
+        .border_width = 0,
+        .corner_radius = 0,
+        .cx = 0,
+        .cy = 0,
+        .cw = 2,
+        .ch = 1,
+        .u0 = 0,
+        .v0 = 0,
+        .u1 = 6,
+        .v1 = 1,
+        .flags = .{ .textured = true, .subpixel = true },
+    });
+    // Two pixels wide on screen, though six texels in the atlas.
+    try testing.expectEqual(@as(u16, 2), s.quads.items[0].texelsWide());
+    var fb = try Framebuffer.init(testing.allocator, 2, 1);
+    defer fb.deinit();
+    const bg = Color.hex(0x203040);
+    fb.clear(bg);
+    drawScene(&fb, &s, atlas);
+    // Red took the glyph's red; green and blue kept the background's.
+    try testing.expectEqualSlices(u8, &.{ fg.r, bg.g, bg.b, 255 }, fb.px[0..4]);
+    // Half coverage in all three is the grey blend at half.
+    var grey = try Framebuffer.init(testing.allocator, 1, 1);
+    defer grey.deinit();
+    grey.clear(bg);
+    grey.blend(0, 0, fg, 128.0 / 255.0);
+    try testing.expectEqualSlices(u8, grey.px[0..4], fb.px[4..8]);
 }

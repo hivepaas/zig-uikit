@@ -12,13 +12,13 @@ A declarative GPU UI toolkit for Zig.
 > combo box. Expect the API to change without notice.
 
 ```sh
-zig build test                           # 321 tests, no platform dependencies
+zig build test                           # 322 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
-zig build test-text                      # 33 tests, needs a font installed
+zig build test-text                      # 35 tests, needs a font installed
 zig build test-input                     # 24 tests, needs xkbcommon and a layout
 zig build check-macos                    # type-checks the macOS sources, from Linux
-zig build test-gpu                       # Vulkan: 11 tests; Metal: 11 tests
+zig build test-gpu                       # Vulkan: 12 tests; Metal: 12 tests
 zig build gpu-demo                       # renders on the GPU, diffs against the reference
 zig build window                         # opens a window and renders into it
 zig build a11y-probe                     # drives the accessibility bridge with no window
@@ -266,7 +266,7 @@ discovered later.
 
 ## Text
 
-`zig build test-text` — 33 tests, and they need a font installed, which is why
+`zig build test-text` — 35 tests, and they need a font installed, which is why
 they are not in `zig build test`.
 
 **HarfBuzz is in the first slice of text, not a later one.** The tempting
@@ -855,6 +855,67 @@ with no coverage in it is now no ink, whatever its size, and the mono test
 checks that a space has none. Under that configuration, the only test that
 fails beyond the usual fallback one is the fractional-scale ink measurement,
 which a 1-bit bitmap cannot meet.
+
+### Subpixel text, as an LCD screen asks for it
+
+fontconfig says `rgba` 1 on the Linux machine: an RGB screen. GTK draws
+subpixel text there, and each glyph is three coverages a pixel, one per
+colour channel. The Mac says 5 (none), like Apple's own text since 10.14.
+
+**The atlas is still one channel.** FreeType renders an LCD glyph three
+texels a pixel, red, green and blue coverage side by side, and that is
+stored as it comes, a rectangle three times as wide. `Glyph.subpixel` and
+`Quad.Flags.subpixel` say so, and `Quad.texelsWide` is the width in pixels.
+The shaders and `drawGlyph` read three texels a pixel. A BGR screen gets its
+triples swapped when they are copied in. A vertical order is drawn grey.
+
+**Every quad now blends dual-source.** A pixel of subpixel text has a
+different coverage in each channel, so the destination has to be multiplied
+by a different alpha in each, and one alpha cannot express that. The
+fragment shader's second output is the per-channel alpha, and the blend is
+`ONE, ONE_MINUS_SRC1_COLOR` (alpha: `ONE_MINUS_SRC1_ALPHA`). For everything
+else its three channels are equal, which is the old premultiplied "over"
+exactly. Vulkan needs the `dualSrcBlend` feature: lavapipe has it, so does
+every desktop driver, and a device without it is refused when it is opened.
+On Metal it is `[[color(0), index(1)]]`. The reference blends each channel
+by its own coverage and the destination's alpha by the largest.
+
+How it was checked:
+
+- **Nothing else changed.** With fontconfig told `rgba` none, every image
+  `demo` and `gpu-demo` write, and the Weston captures at 1 and 2, are byte
+  for byte what HEAD draws on Vulkan. On Metal the Retina capture is too.
+- **Both GPUs agree with the reference, channel by channel.** `test-gpu`
+  has a new test on each backend: a 12x4 atlas whose first row is red
+  only, green only, blue only and all three, at full coverage. GPU and
+  reference must agree exactly there, and within one where coverage is
+  partial. Red coverage must colour the red channel alone. Back on a single
+  alpha, Metal fails it: green came out 0 where the reference keeps the
+  background's 48.
+- **The fringes point the right way.** On an RGB screen red is the left
+  third of a pixel, so the left edge of a stem should lean blue and the
+  right edge orange. Across an `H` in the demo the pixels are
+  (91, 130, 162) and then (141, 114, 85). `test-text` checks the same on an
+  `l`, and that BGR is RGB with its triples swapped. Swapping the wrong order
+  fails it.
+- `zig build test` blends a subpixel quad in the reference with no GPU and
+  no font.
+
+`gpu-demo` needed one correction. It said that a glyph pixel differing by
+more than one meant the two sides read different texels. With subpixel text
+on, five pixels differed by two. Four were under two overlapping glyphs, which
+LCD filtering makes more common because it widens each glyph by a pixel. The
+fifth was a glyph over the composition underline, which is half a pixel
+tall. Each of those is two fractional blends, and each blend may round by
+one on either side. `gpu-demo` now counts the fractional blends at every
+pixel and fails when a glyph pixel differs by more than that count. It
+reports 0 such pixels on both machines. Reading the reference one texel to
+the right makes it 32 745, and the run fails with `GlyphTexelsDiffer`.
+
+Everything else under subpixel text on Linux behaves as before. `--focus` and
+the wheel script pass, sway's copy of the output matches the presented frame
+to the pixel at 1, 1.5 and 2, and the captures differ from the reference by
+at most 2, in pixels like the five above.
 
 ### Font fallback, and what a missing glyph looked like before it
 
@@ -4668,13 +4729,17 @@ clients.
 - A fling on a real touchpad. The fling has been driven only by sway's
   virtual pointer, with times this program chose. libinput's own timing,
   and whether 325 ms feels right under a hand, have not been tried.
-- Subpixel antialiasing. fontconfig says `rgba` 1 (RGB) on the Linux
-  machine, and nothing reads it: the atlas holds one channel of coverage, and
-  a glyph per colour channel needs three, plus blending per channel in both
-  shaders and the reference.
+- Subpixel text on a vertical screen (`vrgb`, `vbgr`) is drawn grey. So is
+  `unknown`. fontconfig's `lcdfilter` is not read per font: the library
+  sets FreeType's default filter, which is what both machines here ask for.
+- Subpixel text on a translucent background. The dual-source blend gives
+  the destination's alpha the largest of the three coverages, which is
+  right over an opaque window and a guess over anything else.
 - The images in `docs/` other than the Retina capture still show full
-  hinting. They are drawn differently on each machine anyway, with different
-  fonts installed, so they were not drawn again here.
+  hinting and grey text. They are drawn differently on each machine anyway,
+  with different fonts installed and, on Linux, subpixel text, so they were
+  not drawn again here. The Retina capture also shows whatever the real
+  pointer hovers over when it is taken.
 - `Window.settleScale`'s two other endings. A compositor that offers
   fractional scaling but sends no scale once the window is shown, and one
   that shows nothing within half a second, were never met here. sway sends
