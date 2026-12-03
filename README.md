@@ -15,7 +15,7 @@ A declarative GPU UI toolkit for Zig.
 zig build test                           # 315 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
-zig build test-text                      # 30 tests, needs a font installed
+zig build test-text                      # 33 tests, needs a font installed
 zig build test-input                     # 23 tests, needs xkbcommon and a layout
 zig build check-macos                    # type-checks the macOS sources, from Linux
 zig build test-gpu                       # Vulkan: 11 tests; Metal: 11 tests
@@ -266,7 +266,7 @@ discovered later.
 
 ## Text
 
-`zig build test-text` — 30 tests, and they need a font installed, which is why
+`zig build test-text` — 33 tests, and they need a font installed, which is why
 they are not in `zig build test`.
 
 **HarfBuzz is in the first slice of text, not a later one.** The tempting
@@ -773,8 +773,9 @@ for `sans` on the Mac, and DejaVu Sans on Linux. Measured on a capital M:
   stop that.
 
 So a fractional scale now rasterises at the exact size (`FT_Set_Char_Size`
-in 26.6) with light hinting. Whole scales keep full hinting at whole sizes,
-and their images are byte-identical: `demo`, `gpu-demo`, the Weston
+in 26.6) with light hinting. Whole scales kept full hinting at whole sizes
+(until "Hinting as the desktop asks", below), and their images were
+byte-identical: `demo`, `gpu-demo`, the Weston
 capture at 2 and the Retina capture on the Mac.
 
 The yardstick is an unhinted outline at exactly `13 x scale` pixels, placed
@@ -801,6 +802,59 @@ size was 16 pixels, rounded *down*, so the glyphs were smaller than their
 places rather than larger. Seen at twice the size, a 1.5 capture under sway
 looks no different either way. This is a difference that can be measured,
 not one that is obvious on screen.
+
+### Hinting as the desktop asks
+
+FreeType's default is full TrueType hinting, and that is what every glyph
+got, while GTK and Qt draw what fontconfig says. fontconfig answers for the
+font it matched, after the distribution's `conf.d`, the user's own
+configuration and rules about particular fonts at particular sizes have been
+applied. On both machines here it says the same thing:
+
+| | Mac (Homebrew fontconfig, Verdana) | Linux (Ubuntu, DejaVu Sans) |
+|---|---|---|
+| `hinting` | true | true |
+| `hintstyle` | 1, slight | 1, slight (`10-hinting-slight.conf`) |
+| `antialias` | true | true |
+| `autohint` | false | false |
+| `rgba` | 5, none | 1, RGB |
+
+`text.Rendering.of` reads these from the matched pattern, and the fallbacks
+read their own. `Rendering.loadFlags` maps them as cairo does:
+
+- `none`, or `hinting` false, gives `NO_HINTING`;
+- `slight` gives `TARGET_LIGHT`;
+- `medium` and `full` give `TARGET_NORMAL`;
+- `antialias` false gives `TARGET_MONO`, and the 1-bit bitmap is spread to
+  0 or 255 in the atlas;
+- `autohint` gives `FORCE_AUTOHINT`, and `embeddedbitmap` false gives
+  `NO_BITMAP`.
+
+There is one exception. At a fractional scale, `medium` and `full` are drawn
+with light hinting, because full hinting cannot draw a fractional size (see
+"Glyphs at their true size, at fractional scales"). The pattern is asked at
+the layout size in pixels, so rules written against size apply the same way
+at every scale. DejaVu has one: `20-unhint-small-dejavu-sans.conf` turns
+hinting off below 7.5 pixels.
+
+Both machines therefore draw with light hinting at every scale now, where
+before it was full hinting at whole scales and light at fractional ones. At
+scale 1 under Weston, 13 366 pixels change (2.65% of the window, all of them
+text). In the Retina capture, 68 003 change (3.37%). Seen at three times
+the size, the difference is hard to make out. Nothing else moves: every
+check against the software reference is still within 1 (2 at 1.5), sway's
+copy of the output still matches to the pixel, and `--focus` passes 29 of 29.
+
+To show that this follows the configuration and is not a coincidence, the
+Linux text tests were run with a `FONTCONFIG_FILE` that includes the system's
+configuration and then sets `hintfull` and turns antialiasing off. The fonts
+then load with `TARGET_MONO`, and the glyphs are all-or-nothing. That run
+also found a bug. FreeType renders a space in mono as one empty pixel, not
+as nothing, so the space claimed ink and a quad was drawn for it. A bitmap
+with no coverage in it is now no ink, whatever its size, and the mono test
+checks that a space has none. Under that configuration, the only test that
+fails beyond the usual fallback one is the fractional-scale ink measurement,
+which a 1-bit bitmap cannot meet.
 
 ### Font fallback, and what a missing glyph looked like before it
 
@@ -4543,10 +4597,13 @@ clients.
   under both compositors here, so the pointer never leaves it.
 - Kinetic scrolling. `axis_stop` is counted and nothing starts from it. The
   wheel through VNC (buttons 4 and 5) is not scripted either.
-- One hinting at every scale. Whole scales use FreeType's full TrueType
-  hinting and fractional ones its light hinting (see "Glyphs at their true
-  size, at fractional scales"). Neither reads fontconfig's `hintstyle`, which
-  is what the desktop asks for.
+- Subpixel antialiasing. fontconfig says `rgba` 1 (RGB) on the Linux
+  machine, and nothing reads it: the atlas holds one channel of coverage, and
+  a glyph per colour channel needs three, plus blending per channel in both
+  shaders and the reference.
+- The images in `docs/` other than the Retina capture still show full
+  hinting. They are drawn differently on each machine anyway, with different
+  fonts installed, so they were not drawn again here.
 - `Window.settleScale`'s two other endings. A compositor that offers
   fractional scaling but sends no scale once the window is shown, and one
   that shows nothing within half a second, were never met here. sway sends

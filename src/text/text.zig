@@ -116,6 +116,11 @@ pub const Library = struct {
         std.debug.assert(scale > 0);
         const pat = c.FcNameParse(family.ptr) orelse return Error.NoSuchFont;
         defer c.FcPatternDestroy(pat);
+        // The layout size, which is what the configuration's rules about
+        // size -- "no hinting for DejaVu below 7.5 pixels" -- are written
+        // against, and the same at every scale, so a display does not change
+        // which rules apply.
+        _ = c.FcPatternAddDouble(pat, "pixelsize", @floatFromInt(size));
         _ = c.FcConfigSubstitute(null, pat, c.FcMatchPattern);
         c.FcDefaultSubstitute(pat);
 
@@ -129,7 +134,7 @@ pub const Library = struct {
             return Error.NoSuchFont;
         }
 
-        return build(gpa, self.ft, @ptrCast(file), size, scale);
+        return build(gpa, self.ft, @ptrCast(file), size, scale, Rendering.of(matched));
     }
 };
 
@@ -146,23 +151,81 @@ fn f26dot6(v: c_long) f32 {
     return @as(f32, @floatFromInt(v)) / 64.0;
 }
 
+/// How the desktop wants glyphs drawn, as fontconfig says for a matched font:
+/// the user's `~/.config/fontconfig`, the distribution's `conf.d`, and rules
+/// about particular fonts at particular sizes. GTK and Qt read the same
+/// answer, and a toolkit that does not draws its text unlike every other
+/// window on the screen.
+///
+/// The defaults are FreeType's own, for a pattern that says nothing.
+pub const Rendering = struct {
+    hinting: bool = true,
+    style: Style = .full,
+    antialias: bool = true,
+    autohint: bool = false,
+    embedded_bitmap: bool = true,
+
+    /// fontconfig's `hintstyle`, in its numbering.
+    pub const Style = enum(c_int) { none = 0, slight = 1, medium = 2, full = 3 };
+
+    /// Read from a pattern `FcFontMatch` returned, which is the one the
+    /// configuration's `match target="font"` rules have been applied to.
+    ///
+    /// `rgba` -- subpixel order -- is read by nobody: the atlas is one
+    /// channel of coverage, and drawing a glyph per colour channel needs
+    /// three channels and blending per channel in the shaders.
+    pub fn of(pat: *c.FcPattern) Rendering {
+        var r: Rendering = .{};
+        var b: c.FcBool = 0;
+        var i: c_int = 0;
+        if (c.FcPatternGetBool(pat, "hinting", 0, &b) == c.FcResultMatch) r.hinting = b != 0;
+        if (c.FcPatternGetBool(pat, "antialias", 0, &b) == c.FcResultMatch) r.antialias = b != 0;
+        if (c.FcPatternGetBool(pat, "autohint", 0, &b) == c.FcResultMatch) r.autohint = b != 0;
+        if (c.FcPatternGetBool(pat, "embeddedbitmap", 0, &b) == c.FcResultMatch) r.embedded_bitmap = b != 0;
+        if (c.FcPatternGetInteger(pat, "hintstyle", 0, &i) == c.FcResultMatch) {
+            r.style = std.enums.fromInt(Style, i) orelse .full;
+        }
+        return r;
+    }
+
+    /// The flags `FT_Load_Glyph` is called with, the way cairo maps the same
+    /// settings, with one difference. At a fractional scale, a medium or full
+    /// style is drawn with light hinting: TrueType hinting runs at whole
+    /// sizes only -- 19.5 pixels gives byte for byte the bitmaps of 20 -- so
+    /// it would draw the glyph for a size layout did not space it at.
+    pub fn loadFlags(self: Rendering, whole: bool) i32 {
+        var f: i32 = c.FT_LOAD_RENDER;
+        if (!self.embedded_bitmap) f |= c.FT_LOAD_NO_BITMAP;
+        if (!self.hinting or self.style == .none) {
+            f |= c.FT_LOAD_NO_HINTING;
+            if (!self.antialias) f |= c.FT_LOAD_TARGET_MONO;
+            return f;
+        }
+        if (self.autohint) f |= c.FT_LOAD_FORCE_AUTOHINT;
+        if (!self.antialias) return f | c.FT_LOAD_TARGET_MONO;
+        return switch (self.style) {
+            .none => unreachable,
+            .slight => f | c.FT_LOAD_TARGET_LIGHT,
+            .medium, .full => if (whole) f | c.FT_LOAD_TARGET_NORMAL else f | c.FT_LOAD_TARGET_LIGHT,
+        };
+    }
+};
+
 /// A font from the file at `file`: rasterised at `size * scale` pixels, and
 /// shaped and measured at `size`, which is layout units. What `openScaled`
 /// and a fallback both open.
-fn build(gpa: Allocator, ft: c.FT_Library, file: [*:0]const u8, size: u16, scale: f32) Error!Font {
+fn build(gpa: Allocator, ft: c.FT_Library, file: [*:0]const u8, size: u16, scale: f32, rendering: Rendering) Error!Font {
     const px_f = @round(@as(f32, @floatFromInt(size)) * scale);
     if (size < 1 or px_f < 1 or px_f > std.math.maxInt(u16)) return Error.BadSize;
     const px: u16 = @intFromFloat(px_f);
 
     // The device size in 26.6, which is whole pixels only at a whole scale.
     //
-    // At a fractional one the bitmaps are made at that exact size with light
-    // hinting. Full TrueType hinting runs at whole sizes only -- for Verdana
-    // and DejaVu Sans, 19.5 pixels gives byte for byte the bitmaps of 20 --
-    // so with it a glyph at 1.5 is the 20-pixel glyph, 2.6% wider than the
-    // place layout gave it. Light hinting snaps only vertical positions and
-    // draws the outline at the size asked for. Whole scales keep full
-    // hinting, so their images do not change. The README has the numbers.
+    // At a fractional one the bitmaps are made at that exact size, and with
+    // light hinting whatever the configuration asks (`Rendering.loadFlags`):
+    // full TrueType hinting runs at whole sizes only, so with it a glyph at
+    // 1.5 is the 20-pixel glyph, 2.6% wider than the place layout gave it.
+    // The README has the numbers.
     const want_26_6: c_long = @intFromFloat(@round(@as(f32, @floatFromInt(size)) * scale * 64));
     const whole = @mod(want_26_6, 64) == 0;
 
@@ -214,7 +277,8 @@ fn build(gpa: Allocator, ft: c.FT_Library, file: [*:0]const u8, size: u16, scale
         .px = px,
         .size = size,
         .scale = scale,
-        .load_flags = if (whole) c.FT_LOAD_RENDER else c.FT_LOAD_RENDER | c.FT_LOAD_TARGET_LIGHT,
+        .load_flags = rendering.loadFlags(whole),
+        .rendering = rendering,
         .path = owned_path,
         .ascent = f26dot6(m.ascender),
         .descent = -f26dot6(m.descender),
@@ -251,8 +315,10 @@ pub const Font = struct {
     size: u16,
     /// Device pixels per layout unit; 1 unless opened with `openScaled`.
     scale: f32 = 1,
-    /// How glyphs are loaded and rasterised; see `build`.
+    /// How glyphs are loaded and rasterised: `rendering.loadFlags`.
     load_flags: i32 = c.FT_LOAD_RENDER,
+    /// What fontconfig asked for this font.
+    rendering: Rendering = .{},
     path: []u8,
 
     /// These three are in layout units, as FreeType reports them for the face
@@ -615,7 +681,7 @@ pub const Font = struct {
         // At this font's size and scale: a fallback converts its own glyphs
         // to layout units, as this one does, so a mixed line is one run in
         // one coordinate space.
-        var fb = build(self.gpa, self.ft, @ptrCast(file), self.size, self.scale) catch return null;
+        var fb = build(self.gpa, self.ft, @ptrCast(file), self.size, self.scale, Rendering.of(matched)) catch return null;
         if (c.FT_Get_Char_Index(fb.face, cp) == 0) {
             fb.deinit();
             return null;
@@ -673,11 +739,18 @@ pub const Font = struct {
         }
         const g = self.face.*.glyph;
         const bm = g.*.bitmap;
-        if (bm.pixel_mode != c.FT_PIXEL_MODE_GRAY and bm.rows != 0) {
+        const mono = bm.pixel_mode == c.FT_PIXEL_MODE_MONO;
+        if (bm.pixel_mode != c.FT_PIXEL_MODE_GRAY and !mono and bm.rows != 0) {
             return Error.UnsupportedGlyphFormat;
         }
 
-        const slot = try atlas.reserve(@intCast(bm.width), @intCast(bm.rows));
+        // A bitmap with no coverage in it is no ink, whatever its size:
+        // FreeType renders a space as nothing in grey and as one empty pixel
+        // in mono, and an empty pixel in the atlas is a quad drawn for
+        // nothing and a glyph that claims ink it does not have.
+        const blank = bm.rows == 0 or bm.width == 0 or bm.pitch <= 0 or
+            std.mem.allEqual(u8, bm.buffer[0 .. @as(usize, @intCast(bm.pitch)) * bm.rows], 0);
+        const slot = if (blank) try atlas.reserve(0, 0) else try atlas.reserve(@intCast(bm.width), @intCast(bm.rows));
         if (slot.width() > 0) {
             // A negative pitch means the rows are stored bottom-up. FreeType
             // does not produce that for `FT_PIXEL_MODE_GRAY`, so rather than
@@ -686,7 +759,18 @@ pub const Font = struct {
             if (pitch < 0) return Error.UnsupportedGlyphFormat;
             const stride: usize = @intCast(pitch);
             const src = bm.buffer[0 .. stride * bm.rows];
-            atlas.blit(slot, src, stride);
+            if (mono) {
+                // Antialiasing off: a bit a pixel, most significant first,
+                // spread to the atlas's coverage bytes as 0 or 255.
+                const w: usize = bm.width;
+                const gray = try self.gpa.alloc(u8, w * bm.rows);
+                defer self.gpa.free(gray);
+                for (0..bm.rows) |y| for (0..w) |x| {
+                    const byte = src[y * stride + x / 8];
+                    gray[y * w + x] = if (byte & (@as(u8, 0x80) >> @intCast(x % 8)) != 0) 255 else 0;
+                };
+                atlas.blit(slot, gray, w);
+            } else atlas.blit(slot, src, stride);
         }
 
         const entry: Cached = .{
@@ -1441,6 +1525,62 @@ test "at a fractional scale a glyph is drawn at its true size, where layout spac
         if (std.c.getenv("ZUK_PRINT_INK") != null or l1 / total >= 0.05) std.debug.print("at {d}: {d:.1}% of the ink is in other columns\n", .{ sc, 100 * l1 / total });
         try testing.expect(l1 / total < 0.05);
     }
+}
+
+test "fontconfig's rendering settings become FreeType's load flags as cairo maps them" {
+    const R = c.FT_LOAD_RENDER;
+    try testing.expectEqual(R | c.FT_LOAD_TARGET_NORMAL, (Rendering{}).loadFlags(true));
+    try testing.expectEqual(R | c.FT_LOAD_TARGET_LIGHT, (Rendering{ .style = .slight }).loadFlags(true));
+    try testing.expectEqual(R | c.FT_LOAD_TARGET_NORMAL, (Rendering{ .style = .medium }).loadFlags(true));
+    try testing.expectEqual(R | c.FT_LOAD_NO_HINTING, (Rendering{ .style = .none }).loadFlags(true));
+    try testing.expectEqual(R | c.FT_LOAD_NO_HINTING, (Rendering{ .hinting = false, .style = .full }).loadFlags(true));
+    try testing.expectEqual(R | c.FT_LOAD_TARGET_MONO, (Rendering{ .antialias = false }).loadFlags(true));
+    try testing.expectEqual(R | c.FT_LOAD_NO_HINTING | c.FT_LOAD_TARGET_MONO, (Rendering{ .antialias = false, .hinting = false }).loadFlags(true));
+    try testing.expectEqual(R | c.FT_LOAD_FORCE_AUTOHINT | c.FT_LOAD_TARGET_LIGHT, (Rendering{ .autohint = true, .style = .slight }).loadFlags(true));
+    try testing.expectEqual(R | c.FT_LOAD_NO_BITMAP | c.FT_LOAD_TARGET_NORMAL, (Rendering{ .embedded_bitmap = false }).loadFlags(true));
+    // Full hinting cannot draw a fractional size, so a fractional scale
+    // gets light hinting; slight and none are what they were.
+    try testing.expectEqual(R | c.FT_LOAD_TARGET_LIGHT, (Rendering{}).loadFlags(false));
+    try testing.expectEqual(R | c.FT_LOAD_TARGET_LIGHT, (Rendering{ .style = .slight }).loadFlags(false));
+    try testing.expectEqual(R | c.FT_LOAD_NO_HINTING, (Rendering{ .style = .none }).loadFlags(false));
+}
+
+test "the settings are read from the matched pattern, and FreeType's defaults stand for what it leaves out" {
+    _ = c.FcInit();
+    const pat = c.FcPatternCreate().?;
+    defer c.FcPatternDestroy(pat);
+    try testing.expectEqual(Rendering{}, Rendering.of(pat));
+    _ = c.FcPatternAddInteger(pat, "hintstyle", 1);
+    _ = c.FcPatternAddBool(pat, "antialias", 0);
+    _ = c.FcPatternAddBool(pat, "embeddedbitmap", 0);
+    try testing.expectEqual(Rendering{ .style = .slight, .antialias = false, .embedded_bitmap = false }, Rendering.of(pat));
+}
+
+test "with antialiasing off a glyph is all or nothing, in the same atlas" {
+    var lib = try Library.init();
+    defer lib.deinit();
+    var sans = try openSans(&lib, testing.allocator);
+    defer sans.deinit();
+    const path = try testing.allocator.dupeSentinel(u8, sans.path, 0);
+    defer testing.allocator.free(path);
+    var mono = try build(testing.allocator, lib.ft, path, 15, 1, .{ .antialias = false });
+    defer mono.deinit();
+    var atlas = try Atlas.init(testing.allocator, 256, 256);
+    defer atlas.deinit();
+    const run = try mono.shape(&atlas, "Mo no");
+    // The space has no ink, though FreeType draws it as one empty pixel.
+    try testing.expect(!run.glyphs[2].hasInk());
+    var ink: usize = 0;
+    for (run.glyphs) |g| {
+        var v: usize = g.v0;
+        while (v < g.v1) : (v += 1) {
+            for (atlas.pixels[v * atlas.w + g.u0 .. v * atlas.w + g.u1]) |px| {
+                try testing.expect(px == 0 or px == 255);
+                if (px == 255) ink += 1;
+            }
+        }
+    }
+    try testing.expect(ink > 0);
 }
 
 test "a character no font has is counted, not hidden" {
