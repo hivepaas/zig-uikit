@@ -21,6 +21,11 @@ position and set size Orca would speak -- "2 of 3". A position of -1 is Orca
 saying nothing, which is a real failure mode and not an absence of news: see
 the README chapter on `member-of`.
 
+For anything carrying a value it also prints what Orca would *call* it, which
+is not the role name: `get_localized_role_name` dispatches on the HORIZONTAL
+and VERTICAL states, so a scroll bar that sends neither is one Orca calls
+"scroll bar" like the other bar on screen.
+
 Needs `orca` and `gir1.2-atspi-2.0` installed. Orca's package has an import
 cycle through `ax_utilities`, so one unrelated module is imported first to
 break it; that is not optional and not cosmetic.
@@ -42,6 +47,7 @@ import orca.input_event_manager  # noqa: F401  -- breaks the import cycle; must 
 from orca.ax_object import AXObject
 from orca.ax_utilities import AXUtilities
 from orca.ax_utilities_relation import AXUtilitiesRelation
+from orca.ax_utilities_role import AXUtilitiesRole
 from orca.ax_utilities_state import AXUtilitiesState
 from orca.ax_value import AXValue
 
@@ -112,6 +118,13 @@ for v in valued:
           f" step={Atspi.Value.get_minimum_increment(v)}")
     print(f"      value text={AXValue.get_current_value_text(v)!r}"
           f"  percent={AXValue.get_value_as_percent(v)}")
+    # What Orca would *call* it. For anything with a value this goes through
+    # `_get_value_role_name`, which is a dispatch on the HORIZONTAL and
+    # VERTICAL states: without one of them a scroll bar is just "scroll bar"
+    # and two bars on screen are indistinguishable to a client.
+    print(f"      Orca calls it {AXUtilitiesRole.get_localized_role_name(v)!r}"
+          f"  horizontal={AXUtilitiesState.is_horizontal(v)!s:5}"
+          f" vertical={AXUtilitiesState.is_vertical(v)}")
 
 print()
 print(f"{len(items)} list items; what Orca would say of each:")

@@ -2803,6 +2803,104 @@ a scroll range it had already answered elsewhere. That is also why
 A test asserts the two surviving computations give the same number, with
 padding on the box, where an off-by-padding would show.
 
+## The other axis, and the two bits that tell two bars apart
+
+`ValueSource` was written with both axes in it and only one of them was ever
+constructed. `.scroll_x` and the `.horizontal` arm of `ScrollBar.attach`
+compiled, were covered by no run, and said nothing about whether they
+worked — which is the kind of code that is a claim rather than a feature.
+The probe's list is wider than its box now as well as taller, with a bar on
+each side of it, and the two of them have the same role and the same name on
+purpose:
+
+```
+scroll bar: 0 of 0..300, step 1
+horizontal bar: 0 of 0..120
+scrolled sideways to 60; the vertical bar still says 120
+```
+
+One scroll position, two bars, two different numbers. A copy of the offset
+anywhere would have let them agree wrongly; neither holds one, so neither
+can.
+
+### A client could not tell them apart
+
+Asking the oracle what Orca makes of the pair found the hole that matters.
+AT-SPI has **one** `scroll bar` role. Which way a bar runs is a *state* —
+`horizontal` at 14 and `vertical` at 29, read off `Atspi.StateType`, both
+names verbatim in `libatspi.so.0` like the six already sent. Nothing here
+sent either, so:
+
+```
+  scroll bar 'Danh sách': min=0.0 max=300.0 cur=120.0
+      Orca calls it 'scroll bar'  horizontal=False vertical=False
+```
+
+That is not a cosmetic gap. Orca's spoken role name for anything carrying a
+value is a dispatch on exactly those two states
+(`ax_utilities_role.py:_get_value_role_name`), and with neither it falls
+through to the plain role name. Two bars on screen, both announced "scroll
+bar", both with a percentage, and nothing in the tree saying which is which.
+
+With the states sent, the same two objects, through the same code:
+
+```
+  scroll bar 'Danh sách': min=0.0 max=300.0 cur=120.0
+      Orca calls it 'vertical scroll bar'    horizontal=False vertical=True
+  scroll bar 'Danh sách': min=0.0 max=120.0 cur=60.0
+      Orca calls it 'horizontal scroll bar'  horizontal=True  vertical=False
+```
+
+### The axis is not a field
+
+There is no new bit in `access.State` for this. A bar reading `scroll_y` is
+vertical *by construction*, so `statesOf` reads the axis off the value
+source:
+
+```zig
+    if (node.role == .scroll_bar) if (node.value) |v| switch (v) {
+        .scroll_y => s = s.with(.vertical),
+        .scroll_x => s = s.with(.horizontal),
+    };
+```
+
+A field saying which way the bar runs would be a second owner of a fact the
+value source already holds, and the two could disagree — which is the bug
+`src/scroll_bar.zig` is written around twice over already, once for the
+offset and once for the thumb. Here it would be a bar that scrolls sideways
+and announces itself as vertical, and nothing on screen would look wrong.
+
+Gated on the role for the reason `checked` is: AT-SPI's header names scroll
+bars, sliders, separators and vertically-flowing text as what this state is
+about, and a `scroll pane` holds both axes at once, so a pane claiming to
+run one way would be a claim neither of its bars made.
+
+Swapping the two arms was tried, and Orca duly called the 300-unit bar
+horizontal. Gating on the wrong role was tried, and both bars went back to
+"scroll bar". The unit test fails all three ways — swapped, ungated, and
+with `vertical` added to `announced`, which it must not be: a bar does not
+change axis, so the two states are reported inside a `StateSet` and never as
+a signal, and `changeName` has no case for either. The demo's windowless
+walk gained a line asserting the real window's bar says vertical and not
+horizontal; wiring it to the wrong axis turns that line `WRONG`.
+
+### What this did not do
+
+**macOS gets nothing.** AppKit's equivalent is `accessibilityOrientation`,
+which returns an `NSAccessibilityOrientation` — an *integer*, and the
+integer is not readable from this machine. `check-macos` compiles the macOS
+sources without an SDK, so there is no header here to read it out of, and
+the role names already written (`AXScrollBar`, `AXRow`) are strings that can
+be checked by name in a way an enum value cannot. Guessing it would put a
+number on the wire that nothing here can falsify, which is the one thing
+this file is not for. It stays unwritten and named.
+
+**No rendered image shows a horizontal bar yet.** The probe draws nothing:
+it builds a tree, answers a bus and exits. Giving the window demo real
+horizontal overflow means twenty rows wider than their panel and a bar below
+them, which moves every pixel the `--focus` scripts and the GPU diff are
+written against. That is its own commit.
+
 ## Forty labels in a row, and the shape that makes them a list
 
 Pointing the oracle at the window demo rather than the probe answered a

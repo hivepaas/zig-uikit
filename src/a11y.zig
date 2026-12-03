@@ -131,6 +131,18 @@ pub const State = enum(u6) {
     enabled = 8,
     focusable = 11,
     focused = 12,
+    /// 14, and `vertical` at 29: read off `Atspi.StateType`, and both names
+    /// appear verbatim in `libatspi.so.0`.
+    ///
+    /// Which way a bar runs is a *state* and not a role: AT-SPI has one
+    /// `scroll bar` role and these two bits beside it. A bar that sends
+    /// neither is a bar a client cannot tell from the other one on screen,
+    /// and the cost is exact rather than theoretical -- Orca's spoken role
+    /// name for anything with a value is a dispatch on these two
+    /// (`ax_utilities_role.py:_get_value_role_name`), so with neither it
+    /// says "scroll bar" twice instead of "horizontal scroll bar" and
+    /// "vertical scroll bar".
+    horizontal = 14,
     multi_line = 17,
     selectable = 22,
     /// 23, beside `selectable` at 22, both read off the library.
@@ -145,6 +157,8 @@ pub const State = enum(u6) {
     sensitive = 24,
     showing = 25,
     single_line = 26,
+    /// 29. See `horizontal`.
+    vertical = 29,
     visible = 30,
     checkable = 41,
     read_only = 43,
@@ -342,6 +356,18 @@ pub fn statesOf(node: *const access.Node, focused: bool) StateSet {
     if (node.role == .list_item and node.state.selectable) {
         s = s.with(.selectable).set(.selected, node.state.selected);
     }
+    // Which way the bar runs, derived from where it reads its value and not
+    // from a field of its own. A bar reading `scroll_y` is vertical by
+    // construction; a second place saying so could disagree with the first,
+    // which is the bug `src/scroll_bar.zig` is written around twice over.
+    //
+    // Gated on the role for the same reason `checked` is: AT-SPI names
+    // scroll bars, sliders, separators and vertically-flowing text as the
+    // things this state is about, and this toolkit has exactly one of them.
+    if (node.role == .scroll_bar) if (node.value) |v| switch (v) {
+        .scroll_y => s = s.with(.vertical),
+        .scroll_x => s = s.with(.horizontal),
+    };
     return s.set(.focused, focused);
 }
 
@@ -975,4 +1001,50 @@ test "selectable is what decides whether a selection is described at all" {
     // The name is the library's, like the other six: `selected` appears
     // verbatim in `libatspi.so.0`.
     try testing.expectEqualStrings("selected", State.selected.changeName());
+}
+
+test "a bar's orientation is read off where it reads its value" {
+    const Node = access.Node;
+    var bar: Node = .{
+        .id = 1,
+        .role = .scroll_bar,
+        .name = &.{},
+        .element = 7,
+        .state = .{},
+        .parent = 0,
+        .value = .{ .scroll_y = 7 },
+    };
+
+    // Exactly one of the two, and the one the value source implies. Orca
+    // dispatches its spoken role name on these, so a bar with both or with
+    // neither is a bar it calls "scroll bar" like the other one.
+    const down = statesOf(&bar, false);
+    try testing.expect(down.has(.vertical) and !down.has(.horizontal));
+
+    bar.value = .{ .scroll_x = 7 };
+    const across = statesOf(&bar, false);
+    try testing.expect(across.has(.horizontal) and !across.has(.vertical));
+
+    // No value, no claim about an axis. Reachable only by hand -- every bar
+    // `ScrollBar.attach` builds has one -- and silence is the right answer
+    // rather than a default of vertical.
+    bar.value = null;
+    const mute = statesOf(&bar, false);
+    try testing.expect(!mute.has(.vertical) and !mute.has(.horizontal));
+
+    // And not on a role the question is not about, the way `checked` is not
+    // reported on a label. A `scroll pane` holds both axes at once; saying
+    // it runs one way would be a claim neither bar made.
+    for ([_]access.Role{ .scroll_pane, .list, .group, .button }) |r| {
+        var other = bar;
+        other.role = r;
+        other.value = .{ .scroll_y = 7 };
+        const s = statesOf(&other, false);
+        try testing.expect(!s.has(.vertical) and !s.has(.horizontal));
+    }
+
+    // Neither is announceable: a bar does not change axis, so asking for a
+    // change name is a bug and `changeName` has no case for one. The two
+    // are reported inside a `StateSet` and never as a signal.
+    for (announced) |a| try testing.expect(a != .vertical and a != .horizontal);
 }

@@ -101,9 +101,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // only widget here with a *value*: everything above is a name and some
     // bits. The box is 100 units tall and holds 400, so the bar's maximum
     // value is 300 and its current one is wherever the box is scrolled to.
-    const list_row = try t.appendChild(t.root(), .{ .axis = .row, .align_items = .stretch });
-    // AT-SPI's shape for a scrolled view: a pane holding the box and the bar.
-    _ = try at.add(&t, list_row, .{ .role = .scroll_pane });
+    //
+    // Two bars, on purpose: they have the same role and the same name, and
+    // the *only* thing that can tell them apart is the orientation state.
+    // See the README chapter on it.
+    const pane = try t.appendChild(t.root(), .{ .axis = .col });
+    // AT-SPI's shape for a scrolled view: a pane holding the box and the bars.
+    _ = try at.add(&t, pane, .{ .role = .scroll_pane });
+    const list_row = try t.appendChild(pane, .{ .axis = .row, .align_items = .stretch });
     const list = try t.appendChild(list_row, .{
         .width = .{ .fixed = 200 },
         .height = .{ .fixed = 100 },
@@ -113,7 +118,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // six of them are scrolled out of sight, and whether a client is told
     // that is the question the README's chapter on `showing` is about.
     for (0..8) |i| {
+        // Wider than the box as well as taller, so there is a horizontal
+        // range to read. Until this line `ValueSource.scroll_x` was written
+        // and never once constructed.
         const row_el = try t.appendChild(list, .{
+            .width = .{ .fixed = 320 },
             .height = .{ .fixed = 50 },
             .flex_shrink = 0,
         });
@@ -124,6 +133,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         });
     }
     var bar: ui.ScrollBar = try .init(&t, &at, list_row, list, .vertical, "Danh sách", .{}, .{});
+    var hbar: ui.ScrollBar = try .init(&t, &at, pane, list, .horizontal, "Danh sách", .{}, .{});
 
     t.layout(.{ .w = 400, .h = 200 });
     _ = t.flush();
@@ -244,6 +254,26 @@ pub fn main(init: std.process.Init.Minimal) !void {
         _ = try t.scrollBy(list, 0, @floatCast(held));
         bridge.valueChanged(bar.node, at.valueOf(bar.node, &t).?.current);
         std.debug.print("put it back: nothing moved\n", .{});
+    }
+
+    // The other axis, which is the same node type reading the other field of
+    // the same element. The two bars answer different numbers from one
+    // scroll position, which is the assertion: a copy anywhere would have
+    // let them agree wrongly.
+    {
+        const h = at.valueOf(hbar.node, &t).?;
+        std.debug.print(
+            "horizontal bar: {d} of 0..{d}\n",
+            .{ h.current, h.max },
+        );
+        const was = h.current;
+        _ = try t.scrollBy(list, 60, 0);
+        _ = try hbar.refresh(&t);
+        bridge.valueChanged(hbar.node, was);
+        std.debug.print(
+            "scrolled sideways to {d}; the vertical bar still says {d}\n",
+            .{ at.valueOf(hbar.node, &t).?.current, at.valueOf(bar.node, &t).?.current },
+        );
     }
 
     bridge.pump();

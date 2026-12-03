@@ -1676,6 +1676,21 @@ fn walkTreeShape(at: *const ui.access.Tree) u32 {
         &wrong,
     );
 
+    // And it says which way it runs. AT-SPI has one `scroll bar` role and
+    // two states beside it, so a bar sending neither is a bar a client
+    // cannot tell from the other one on screen -- Orca's spoken role name
+    // for anything with a value is a dispatch on exactly these two. Checked
+    // through `statesOf` rather than the node's bits, because there are no
+    // bits: the axis is read off where the bar reads its value.
+    if (at.get(bar_node)) |b| {
+        const st = ui.a11y.statesOf(b, false);
+        check.is(
+            st.has(.vertical) and !st.has(.horizontal),
+            "which says it is the vertical one",
+            &wrong,
+        );
+    }
+
     var items: u32 = 0;
     var named: u32 = 0;
     for (at.children(list_node)) |c| {
