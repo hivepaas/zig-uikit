@@ -12,7 +12,7 @@ A declarative GPU UI toolkit for Zig.
 > combo box. Expect the API to change without notice.
 
 ```sh
-zig build test                           # 314 tests, no platform dependencies
+zig build test                           # 315 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 30 tests, needs a font installed
@@ -2702,6 +2702,12 @@ So `zig build demo` now checks the shape, with no bus and no window:
   with one `list item` per row                            -- ok
   each named with everything the row says                 -- ok
   whose own labels hang under it, not under the window    -- ok
+  and no row of it claims to be selectable                -- ok
+  the sidebar is a `list` of its nine places              -- ok
+  every one of them selectable                            -- ok
+  and exactly one selected                                -- ok
+  the popover is a group of its own                       -- ok
+  with its heading, paragraphs and controls inside it     -- ok
 ```
 
 Registering the list *after* its rows — one line moved — turns two of those
@@ -2710,6 +2716,74 @@ empty. Dropping the pane turns one `WRONG`, and the interesting part is
 which one: "whose other child is the scroll bar" stays `ok`, because the list
 and the bar land under the same wrong parent and the *relationship* survives
 while the *role* does not. Two checks that look redundant are not.
+
+### The other half of the flat tree, and a bit for being chosen
+
+The same measurement that found the list indicted the rest of the tree, and
+the last commit fixed only the list. Nine sidebar labels were still direct
+children of the window, with nothing saying that one of them is where you
+are — and the popover's heading, two paragraphs, check box and button were in
+that same flat run, beside the sidebar they cover.
+
+The sidebar is a `list` of nine places. What it needed that the file list did
+not is a way to say which one is current, and `access.State` had no bit for
+it. It has two now, and the pair is the point:
+
+```zig
+    selectable: bool = false,
+    selected: bool = false,
+```
+
+Not derived from the role. A list of files to read and a list of places to go
+are both `list_item`, and only the second has a selection — and the cost of
+being generous is measurable, because of how AT-SPI says this. Orca announces
+a selection **by its absence**: `_generate_state_unselected` says "not
+selected" for a selectable item that is not selected, and says *nothing* for
+the one that is. So the state that speaks is `selectable`, and marking the
+twenty file rows selectable would have a screen reader say "not selected"
+twenty times about a list with no current file.
+
+Through Orca's own code, the contrast those two bits buy:
+
+```
+  'Trang chủ'  -> 1 of 9  (Orca: not selected)
+  'Dự án'      -> 2 of 9  (Orca: not selected)
+  'Tài liệu'   -> 3 of 9  SELECTED
+  ...
+  'Hàng thứ 1 — tiếng Việt đã được tạo hình, 37 KB'  -> 1 of 20
+```
+
+Twenty rows and not a word about selection, nine rows where exactly one is
+the answer. `selected = 23` and `selectable = 22` were read off the library,
+and `"selected"` appears verbatim in `libatspi.so.0`, like the six state
+names that were already sent.
+
+`statesOf` reports the pair only for `list_item`, and only when `selectable`
+is set — the same discipline `checkable`/`checked` has, so a stray bit on a
+label cannot reach the bus. Each half of that is a test, and each test fails
+when its half is removed: reporting `selectable` for any role, reporting
+`selected` without it, or leaving `selected` out of the announced list.
+
+Moving a selection is then one signal on each of two rows — the one that lost
+it and the one that gained it — which is the shape `radio.Group.choose`
+already had.
+
+### Where the tree's shape is layout's, and AT-SPI wants another
+
+The popover is a group now, so its contents hang under it rather than beside
+the sidebar. That matters more for a popover than for anything else on
+screen: a sighted user is told it is one thing by its shadow, and a screen
+reader was being told nothing at all.
+
+But it is a child of the **selected row**, because that is where it is in
+layout — out of flow, anchored to the row, so the row is its nearest
+registered ancestor. AT-SPI wants a popup to be a sibling with a `popup-for`
+relation (15) to what it belongs to. Those are different shapes, and this
+tree can only express the first: a node's parent *is* its nearest registered
+ancestor, which is what makes registration order the tree and what makes the
+whole thing impossible to get subtly out of step with the layout. A popover
+is the first thing that wants out of that, and it is named here rather than
+worked around.
 
 ### A lie the client requires
 
@@ -2745,11 +2819,16 @@ nearest named panel, and the panel here is named "Sắp xếp" — but that is
 reading the code, not running it, which is the mistake the chapter above
 exists to correct. It is not measured.
 
-The list does not take focus, so its items are not a Tab stop and the arrow
-keys do not move between them. `isOneOfAGroup` says `false` for `list_item`
-for that reason and names it: a role that claimed to be one Tab stop while
-being none would be a Tab order that disagrees with itself. The radio group
-is the shape this will take when something does focus a list.
+`popup-for` on the popover, for the reason two chapters up: the relation and
+the shape it implies are one piece of work, not two.
+
+Neither list takes focus, so their items are not a Tab stop and the arrow
+keys do not move between them — the sidebar's selection is something a screen
+reader can read and not something a keyboard can change. `isOneOfAGroup`
+says `false` for `list_item` for that reason and names it: a role claiming to
+be one Tab stop while being none would be a Tab order that disagrees with
+itself. The radio group is the shape this will take when something does focus
+a list.
 
 ### What is not verified
 

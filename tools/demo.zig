@@ -704,6 +704,11 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         .align_items = .stretch,
     });
     t.setPaint(sidebar, .{ .background = panel });
+    // A list of places to go, with a current one. Registered before its
+    // rows, like the file list: the nine labels used to be nine direct
+    // children of the window, in a row, with nothing saying that one of them
+    // is where you are.
+    _ = try register(t, sidebar, .{ .role = .list, .name = "Điều hướng" });
     const nav = [_][]const u8{
         "Trang chủ",
         "Dự án",
@@ -728,6 +733,16 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         t.setPaint(row, .{
             .background = if (selected) accent else Color.transparent,
             .corner_radius = 6,
+        });
+        // `selectable` on every row and `selected` on one. The file list's
+        // rows are *not* selectable and that is the point of the pair: there
+        // is no current file, and a screen reader told that twenty rows were
+        // each "not selected" would be saying something untrue twenty times.
+        // Here the highlight on screen is exactly what the bit means.
+        _ = try register(t, row, .{
+            .role = .list_item,
+            .name = name,
+            .state = .{ .selectable = true, .selected = selected },
         });
         const icon = try t.appendChild(row, .{
             .width = .{ .fixed = 14 },
@@ -766,6 +781,13 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
             .layer = ui.layers.popover,
         });
         popover_el = pop;
+        // The popover is a group, so its heading and its two paragraphs hang
+        // under it. They were children of the window, which put a popover's
+        // contents in the same flat run as the sidebar it covers -- and a
+        // popover is the one thing on screen whose contents a screen reader
+        // most needs to hear as a unit, because sighted users are told it is
+        // one by its shadow.
+        _ = try register(t, pop, .{ .role = .group, .name = "Tài liệu" });
         _ = try label(t, pop, strong_font, atlas, "Tài liệu", Color.white);
         // One paragraph, broken by the line breaker. It used to be two labels
         // with the break typed in by hand, which is what a toolkit with no
@@ -1673,6 +1695,51 @@ fn walkTreeShape(at: *const ui.access.Tree) u32 {
     const first = at.children(list_node);
     const kids = if (first.len > 0) at.children(first[0]).len else 0;
     check.is(kids >= 2, "whose own labels hang under it, not under the window", &wrong);
+
+    // Not selectable, which is the half of the pair that is easy to get
+    // wrong by being generous: there is no current file, and a row that
+    // claimed to be selectable would have a screen reader say "not
+    // selected" on all twenty of them.
+    var file_selectable: u32 = 0;
+    for (at.children(list_node)) |c| {
+        const n = at.get(c) orelse continue;
+        if (n.state.selectable) file_selectable += 1;
+    }
+    check.is(file_selectable == 0, "and no row of it claims to be selectable", &wrong);
+
+    // The sidebar: the same shape, with a selection.
+    var nav_items: u32 = 0;
+    var nav_selected: u32 = 0;
+    var nav_selectable: u32 = 0;
+    var nav: ui.access.NodeId = ui.access.no_node;
+    for (at.children(ui.access.Tree.root)) |c| {
+        const n = at.get(c) orelse continue;
+        if (n.role == .list and !std.mem.eql(u8, n.name, "Danh sách")) nav = c;
+    }
+    if (at.get(nav)) |_| {
+        for (at.children(nav)) |c| {
+            const n = at.get(c) orelse continue;
+            if (n.role != .list_item) continue;
+            nav_items += 1;
+            if (n.state.selectable) nav_selectable += 1;
+            if (n.state.selected) nav_selected += 1;
+        }
+    }
+    check.is(nav_items == 9, "the sidebar is a `list` of its nine places", &wrong);
+    check.is(nav_selectable == nav_items, "every one of them selectable", &wrong);
+    // Exactly one. Two would be a lie a screen reader has no way to resolve,
+    // and none would leave the highlight on screen unexplained.
+    check.is(nav_selected == 1, "and exactly one selected", &wrong);
+
+    // The popover's contents hang under the popover.
+    const pop = at.nodeFor(popover_el) orelse ui.access.no_node;
+    const pop_node = at.get(pop);
+    check.is(pop_node != null and pop_node.?.role == .group, "the popover is a group of its own", &wrong);
+    check.is(
+        pop_node != null and at.children(pop).len >= 4,
+        "with its heading, paragraphs and controls inside it",
+        &wrong,
+    );
     return wrong;
 }
 

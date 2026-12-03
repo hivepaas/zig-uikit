@@ -133,6 +133,15 @@ pub const State = enum(u6) {
     focused = 12,
     multi_line = 17,
     selectable = 22,
+    /// 23, beside `selectable` at 22, both read off the library.
+    ///
+    /// AT-SPI announces a selection by its **absence**: Orca says "not
+    /// selected" for a `list item` that is selectable and is not selected,
+    /// and says nothing at all for the one that is
+    /// (`speech_generator.py:_generate_state_unselected`). So the bit that
+    /// has to be right is `selectable`, on exactly the items that live in a
+    /// selection -- see `access.State.selectable`.
+    selected = 23,
     sensitive = 24,
     showing = 25,
     single_line = 26,
@@ -153,6 +162,7 @@ pub const State = enum(u6) {
     pub fn changeName(self: State) [:0]const u8 {
         return switch (self) {
             .checked => "checked",
+            .selected => "selected",
             .editable => "editable",
             .enabled => "enabled",
             .focusable => "focusable",
@@ -175,7 +185,7 @@ pub const StateChange = struct {
 /// The states this toolkit will announce a change to. Every one has a
 /// `changeName`; a state outside this list is reported inside a `StateSet`
 /// and never as a change, because nothing here can move it.
-pub const announced = [_]State{ .checked, .editable, .enabled, .focusable, .focused, .sensitive };
+pub const announced = [_]State{ .checked, .editable, .enabled, .focusable, .focused, .selected, .sensitive };
 
 /// The signals that take a listener from the state set `statesOf` described
 /// **before** a change to the one it describes **after** it.
@@ -325,6 +335,12 @@ pub fn statesOf(node: *const access.Node, focused: bool) StateSet {
     // "check box, not checked" rather than nothing.
     if (node.role == .check_box or node.role == .radio_button) {
         s = s.with(.checkable).set(.checked, node.state.checked);
+    }
+    // The same discipline as `checked` above: reported only where the
+    // question exists, so a stray bit cannot reach the bus, and only for the
+    // role that can be in a selection.
+    if (node.role == .list_item and node.state.selectable) {
+        s = s.with(.selectable).set(.selected, node.state.selected);
     }
     return s.set(.focused, focused);
 }
@@ -898,4 +914,65 @@ test "the signals for a change land exactly on what statesOf then reports" {
     try testing.expectEqual(@as(usize, 2), changes.len);
     try testing.expect(before.has(.focusable) and statesOf(at.get(b).?, false).has(.focusable));
     for (changes) |ch| try testing.expect(ch.state != .focusable);
+}
+
+test "selectable is what decides whether a selection is described at all" {
+    const Node = access.Node;
+    var item: Node = .{
+        .id = 1,
+        .role = .list_item,
+        .name = &.{},
+        .element = 0,
+        .state = .{},
+        .parent = 0,
+    };
+
+    // A row of a list with no selection: neither state is reported, so
+    // nothing says "not selected" about it. This is the file list, twenty
+    // times over.
+    const plain = statesOf(&item, false);
+    try testing.expect(!plain.has(.selectable) and !plain.has(.selected));
+
+    // Selectable and not selected. The pair Orca reads as "not selected" --
+    // it says that for a selectable item that is not selected, and nothing
+    // for the one that is, so this is the state that *speaks*.
+    item.state = .{ .selectable = true };
+    const unchosen = statesOf(&item, false);
+    try testing.expect(unchosen.has(.selectable) and !unchosen.has(.selected));
+
+    item.state = .{ .selectable = true, .selected = true };
+    const chosen = statesOf(&item, false);
+    try testing.expect(chosen.has(.selectable) and chosen.has(.selected));
+
+    // `selected` without `selectable` is not reported, the way `checked` is
+    // not reported on a label: one bit says the question exists and the
+    // other answers it, and an answer to a question nobody asked does not
+    // reach the bus.
+    item.state = .{ .selected = true };
+    const stray = statesOf(&item, false);
+    try testing.expect(!stray.has(.selectable) and !stray.has(.selected));
+
+    // Nor on a role that is not in a selection, however the bits are set.
+    for ([_]access.Role{ .button, .static_text, .check_box, .list, .group }) |r| {
+        var other = item;
+        other.role = r;
+        other.state = .{ .selectable = true, .selected = true };
+        const s = statesOf(&other, false);
+        try testing.expect(!s.has(.selectable) and !s.has(.selected));
+    }
+
+    // Moving the selection is one signal on each of the two rows, which is
+    // the shape `radio.Group.choose` already has: the one that lost it and
+    // the one that gained it.
+    var out: [announced.len]StateChange = undefined;
+    const was = statesOf(&item, false);
+    item.state = .{ .selectable = true, .selected = true };
+    const now = statesOf(&item, false);
+    const changes = stateChangesBetween(was, now, &out);
+    try testing.expectEqual(@as(usize, 1), changes.len);
+    try testing.expectEqual(State.selected, changes[0].state);
+    try testing.expect(changes[0].on);
+    // The name is the library's, like the other six: `selected` appears
+    // verbatim in `libatspi.so.0`.
+    try testing.expectEqualStrings("selected", State.selected.changeName());
 }

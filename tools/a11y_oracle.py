@@ -119,5 +119,10 @@ for it in items:
     pos = AXUtilities.get_position_in_set(it)
     size = AXUtilities.get_set_size(it)
     says = f"{pos + 1} of {size}" if pos >= 0 else f"nothing (position {pos})"
+    sel = ""
+    if AXUtilitiesState.is_selectable(it):
+        # Orca announces a selection by its absence: "not selected" on a
+        # selectable item that is not selected, nothing on the one that is.
+        sel = "  SELECTED" if AXUtilitiesState.is_selected(it) else "  (Orca: not selected)"
     print(f"  {AXObject.get_name(it)!r:10} showing={AXUtilitiesState.is_showing(it)!s:5}"
-          f" visible={AXUtilitiesState.is_visible(it)!s:5} -> {says}")
+          f" visible={AXUtilitiesState.is_visible(it)!s:5} -> {says}{sel}")

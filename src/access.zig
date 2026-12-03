@@ -191,7 +191,20 @@ pub const State = packed struct(u8) {
     /// reports it only for a role that can be checked, so a stray bit on a
     /// label cannot reach the bus.
     checked: bool = false,
-    _rest: u4 = 0,
+    /// This is one of a set the user chooses from -- a row of a list that
+    /// has a current item, rather than a row of a list that is just rows.
+    ///
+    /// Not derived from the role, deliberately. A list of files to read and
+    /// a list of places to go are both `list_item`, and only the second has
+    /// a selection; a screen reader told that every row of the first is
+    /// *not selected* would say so on each of twenty rows, which is both
+    /// noise and false.
+    selectable: bool = false,
+    /// And it is the one chosen. Reported only together with `selectable`,
+    /// which is what makes the pair work the way `checkable`/`checked` does:
+    /// one bit says the question exists, the other answers it.
+    selected: bool = false,
+    _rest: u2 = 0,
 };
 
 /// Where a node's value is read from, each variant naming a live source in
