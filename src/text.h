@@ -14,6 +14,7 @@
 // since FreeType 2.10.
 #include <freetype/freetype.h>
 #include <freetype/ftlcdfil.h>
+#include <freetype/ftoutln.h>
 
 #include <hb.h>
 #include <hb-ft.h>

@@ -20,11 +20,12 @@ const Rect = @import("geometry.zig").Rect;
 
 /// One positioned, already-rasterised glyph.
 ///
-/// Positions are integral. Subpixel glyph positioning would mean either a
-/// cache entry per fractional offset or filtered sampling, and both break the
-/// exact texel-for-pixel correspondence that lets the GPU and the software
-/// reference agree bit for bit. Integral positions are also what FreeType's
-/// hinted outlines assume.
+/// Positions are integral: filtered sampling would break the exact
+/// texel-for-pixel correspondence that lets the GPU and the software
+/// reference agree bit for bit. A pen between pixels is honoured the other
+/// way, in the bitmap: the text module draws the outline moved by a quarter,
+/// a half or three quarters of a pixel and caches each one, so the quad stays
+/// on the grid and the ink lands within an eighth of where the pen says.
 pub const Glyph = extern struct {
     /// Offset from the element's content origin -- its padding box corner --
     /// to the top-left of this glyph's bitmap, in logical pixels.

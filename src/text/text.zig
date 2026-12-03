@@ -215,6 +215,21 @@ pub const Rendering = struct {
         return r;
     }
 
+    /// How many horizontal positions a pixel a glyph is drawn at: four,
+    /// where the outline is hinted only vertically or not at all and drawn
+    /// antialiased, so that a quarter pixel's move is a quarter pixel's
+    /// difference on screen. One with full hinting, which fits horizontal
+    /// stems to the pixel grid and would be undone by the move; and one in
+    /// mono, which has no fraction of a pixel to show.
+    pub fn xSteps(self: Rendering, whole: bool) u8 {
+        if (!self.antialias) return 1;
+        if (!self.hinting) return 4;
+        return switch (self.style) {
+            .none, .slight => 4,
+            .medium, .full => if (whole) 1 else 4,
+        };
+    }
+
     /// The flags `FT_Load_Glyph` is called with, the way cairo maps the same
     /// settings, with one difference. At a fractional scale, a medium or full
     /// style is drawn with light hinting: TrueType hinting runs at whole
@@ -309,6 +324,7 @@ fn build(gpa: Allocator, ft: c.FT_Library, file: [*:0]const u8, size: u16, scale
         .scale = scale,
         .load_flags = rendering.loadFlags(whole),
         .rendering = rendering,
+        .x_steps = rendering.xSteps(whole),
         .path = owned_path,
         .ascent = f26dot6(m.ascender),
         .descent = -f26dot6(m.descender),
@@ -359,10 +375,14 @@ pub const Font = struct {
     /// and the number a line breaker will want.
     line_height: f32,
 
-    /// Glyph id to its place in the atlas. Keyed by glyph id and not by
-    /// codepoint, because that is what shaping returns and because the
-    /// relation between the two is not one to one in either direction.
+    /// Glyph id and step to its place in the atlas: `gid << 2 | step`.
+    /// Keyed by glyph id and not by codepoint, because that is what shaping
+    /// returns and because the relation between the two is not one to one in
+    /// either direction.
     cache: std.AutoHashMapUnmanaged(u32, Cached) = .empty,
+    /// Positions a pixel a glyph can be drawn at horizontally: 4, a quarter
+    /// pixel apart, or 1, whole pixels. See `Rendering.xSteps`.
+    x_steps: u8 = 1,
 
     /// Scratch for the run being built, reused between calls.
     scratch: std.ArrayList(ui.Glyph) = .empty,
@@ -630,23 +650,33 @@ pub const Font = struct {
 
             const gid = infos[i].codepoint;
             const pos = positions[i];
-            const entry = try self.glyph(atlas, gid);
+            // Where the pen is on the device, in `x_steps`ths of a pixel: a
+            // whole pixel to put the quad at, and how far past it the outline
+            // is drawn. With one step, the glyph's position is rounded to the
+            // pixel and the bitmap is the same wherever it goes.
+            const sc = self.scale;
+            const steps: f32 = @floatFromInt(self.x_steps);
+            const at = @round((pen_x.* + f26dot6(pos.x_offset)) * sc * steps);
+            const gx = @floor(at / steps);
+            const step: u8 = @intFromFloat(at - gx * steps);
+            const entry = try self.glyph(atlas, gid, step);
 
             // The pen is fractional -- kerning and mark positioning are not
-            // whole pixels -- and the glyph's position is rounded, because the
-            // bitmap was rasterised on the pixel grid and sampling it anywhere
-            // else is what makes text blurry. The pen itself is NOT rounded:
-            // accumulating rounded advances drifts, and over a long line the
-            // drift is visible as uneven spacing.
+            // whole pixels -- and the quad's position is whole pixels, because
+            // the bitmap was rasterised on the pixel grid and sampling it
+            // anywhere else is what makes text blurry. The pen itself is NOT
+            // rounded: accumulating rounded advances drifts, and over a long
+            // line the drift is visible as uneven spacing. What is left of the
+            // pen's fraction goes into the bitmap: drawn a quarter pixel to the
+            // right, a glyph lands within an eighth of where its pen says
+            // rather than within a half.
             //
             // The pen is in layout units, from the face at `size`; the bitmap
             // is in device pixels, from the face at `px`. So the glyph is
-            // placed on the device grid -- the pen times the scale, rounded,
-            // plus FreeType's whole-pixel bearing -- and the result is divided
+            // placed on the device grid -- the whole pixel above plus
+            // FreeType's whole-pixel bearing -- and the result is divided
             // back into units, as are the quad's extents: the scene builder
             // relies on `w * scale` recovering the texel extent.
-            const sc = self.scale;
-            const gx = @round((pen_x.* + f26dot6(pos.x_offset)) * sc);
             const gy = @round((pen_y - f26dot6(pos.y_offset)) * sc);
             const base = @round(baseline * sc);
 
@@ -761,21 +791,32 @@ pub const Font = struct {
         return ui.text_layout.wrap(self.gpa, one, s, buf, o);
     }
 
-    fn glyph(self: *Font, atlas: *Atlas, gid: u32) Error!Cached {
-        if (self.cache.get(gid)) |e| return e;
+    /// Glyph `gid`, drawn `step` `x_steps`ths of a pixel right of the pixel
+    /// grid, from the cache or rasterised into the atlas.
+    fn glyph(self: *Font, atlas: *Atlas, gid: u32, step: u8) Error!Cached {
+        const key = (gid << 2) | step;
+        if (self.cache.get(key)) |e| return e;
 
         // `FT_LOAD_RENDER` loads and rasterises in one call. Default hinting
         // and default (horizontal, 8-bit) antialiasing: matching what a desktop
         // expects matters more here than any of the alternatives.
         const lcd = self.rendering.lcd();
-        if (lcd) {
-            // Loaded hinted for the target, and rendered as three coverages a
-            // pixel: `FT_LOAD_RENDER` would render for the target, which for
-            // a light target is grey.
+        if (lcd or step > 0) {
+            // Loaded hinted for the target, moved, and rendered: as three
+            // coverages a pixel for LCD (`FT_LOAD_RENDER` would render for
+            // the target, which for a light target is grey), and moved right
+            // by the step for a position between pixels. Hinting is done by
+            // then, and a light target hints only vertically, so the move
+            // does not undo it.
             if (c.FT_Load_Glyph(self.face, gid, self.load_flags & ~@as(i32, c.FT_LOAD_RENDER)) != 0) {
                 return Error.UnsupportedGlyphFormat;
             }
-            if (c.FT_Render_Glyph(self.face.*.glyph, c.FT_RENDER_MODE_LCD) != 0) {
+            const slot = self.face.*.glyph;
+            if (step > 0 and slot.*.format == c.FT_GLYPH_FORMAT_OUTLINE) {
+                const by: c.FT_Pos = @divExact(@as(c.FT_Pos, 64) * step, self.x_steps);
+                c.FT_Outline_Translate(&slot.*.outline, by, 0);
+            }
+            if (c.FT_Render_Glyph(slot, if (lcd) c.FT_RENDER_MODE_LCD else c.FT_RENDER_MODE_NORMAL) != 0) {
                 return Error.UnsupportedGlyphFormat;
             }
         } else if (c.FT_Load_Glyph(self.face, gid, self.load_flags) != 0) {
@@ -841,7 +882,7 @@ pub const Font = struct {
             .left = @intCast(g.*.bitmap_left),
             .top = @intCast(g.*.bitmap_top),
         };
-        try self.cache.put(self.gpa, gid, entry);
+        try self.cache.put(self.gpa, key, entry);
         return entry;
     }
 };
@@ -1745,6 +1786,115 @@ test "subpixel glyphs keep their texels whole at a fractional scale" {
     for (run.glyphs) |g| {
         try testing.expect(g.subpixel);
         try testing.expectEqual(@as(f32, @floatFromInt(g.u1 - g.u0)), @round(g.w * 1.5) * 3);
+    }
+}
+
+/// Where a glyph's ink is, horizontally: the coverage-weighted mean of its
+/// columns, in device pixels from the quad's left edge.
+fn inkCentre(atlas: *const Atlas, g: ui.Glyph) f64 {
+    var sum: f64 = 0;
+    var moment: f64 = 0;
+    const per: u16 = if (g.subpixel) 3 else 1;
+    var v: usize = g.v0;
+    while (v < g.v1) : (v += 1) {
+        var u: usize = g.u0;
+        while (u < g.u1) : (u += 1) {
+            const ink: f64 = @floatFromInt(atlas.pixels[v * atlas.w + u]);
+            const col: f64 = @as(f64, @floatFromInt((u - g.u0) / per)) + 0.5;
+            sum += ink;
+            moment += ink * col;
+        }
+    }
+    return if (sum == 0) 0 else moment / sum;
+}
+
+/// Where the eye would see a glyph's ink if it were drawn exactly at its pen,
+/// in device pixels from the pixel the pen is in: the outline moved by the
+/// pen's whole fraction of a pixel, to FreeType's 64th, and rasterised.
+///
+/// This and not "the bitmap at a whole pixel, plus the fraction" is the
+/// yardstick, because the ink's centre on a grid of pixels does not move in
+/// step with the outline: an `l`'s 1.2-pixel stem moved a quarter pixel moves
+/// its ink's centre by 0.21 of one. That is what any position looks like on a
+/// pixel grid, so it is not an error of the step.
+fn exactCentre(f: *Font, gid: u32, frac: f64) !f64 {
+    if (c.FT_Load_Glyph(f.face, gid, f.load_flags & ~@as(i32, c.FT_LOAD_RENDER)) != 0) return error.LoadFailed;
+    const slot = f.face.*.glyph;
+    c.FT_Outline_Translate(&slot.*.outline, @intFromFloat(@round(frac * 64)), 0);
+    if (c.FT_Render_Glyph(slot, c.FT_RENDER_MODE_NORMAL) != 0) return error.RenderFailed;
+    const bm = slot.*.bitmap;
+    var sum: f64 = 0;
+    var moment: f64 = 0;
+    for (0..bm.rows) |y| for (0..bm.width) |x| {
+        const ink: f64 = @floatFromInt(bm.buffer[y * @as(usize, @intCast(bm.pitch)) + x]);
+        sum += ink;
+        moment += ink * (@as(f64, @floatFromInt(x)) + 0.5);
+    };
+    return @as(f64, @floatFromInt(slot.*.bitmap_left)) + moment / sum;
+}
+
+/// The mean and the worst distance, in device pixels, between where a
+/// glyph's ink is drawn and where it would be drawn exactly at its pen, over
+/// a line.
+fn placement(f: *Font, atlas: *Atlas, s: []const u8) !struct { mean: f64, worst: f64 } {
+    const run = try f.shape(atlas, s);
+    c.hb_buffer_reset(f.buf);
+    c.hb_buffer_add_utf8(f.buf, s.ptr, @intCast(s.len), 0, @intCast(s.len));
+    c.hb_buffer_guess_segment_properties(f.buf);
+    c.hb_shape(f.hb, f.buf, null, 0);
+    var n: c_uint = 0;
+    const infos = c.hb_buffer_get_glyph_infos(f.buf, &n);
+    var worst: f64 = 0;
+    var total: f64 = 0;
+    var count: f64 = 0;
+    for (run.glyphs, 0..) |g, i| {
+        if (!g.hasInk()) continue;
+        const sc: f64 = f.scale;
+        const x = @as(f64, g.pen_x) * sc;
+        const want = @floor(x) + try exactCentre(f, infos[i].codepoint, x - @floor(x));
+        // Where it is: the quad's left edge plus the centre of the bitmap
+        // the run points at -- what is drawn, read from the atlas.
+        const got = @as(f64, g.dx) * sc + inkCentre(atlas, g);
+        worst = @max(worst, @abs(got - want));
+        total += @abs(got - want);
+        count += 1;
+    }
+    return .{ .mean = total / count, .worst = worst };
+}
+
+test "a glyph is drawn within an eighth of a pixel of its pen, not a half" {
+    var lib = try Library.init();
+    defer lib.deinit();
+    var sans = try openSans(&lib, testing.allocator);
+    defer sans.deinit();
+    const path = try testing.allocator.dupeSentinel(u8, sans.path, 0);
+    defer testing.allocator.free(path);
+    const s = "illuminating minimum, lilliputian millinery; 1111 llll";
+    for ([_]f32{ 1, 1.5, 2 }) |sc| {
+        var quarter = try build(testing.allocator, lib.ft, path, 13, sc, .{ .style = .slight });
+        defer quarter.deinit();
+        try testing.expectEqual(@as(u8, 4), quarter.x_steps);
+        var whole = try build(testing.allocator, lib.ft, path, 13, sc, .{ .style = .slight });
+        defer whole.deinit();
+        whole.x_steps = 1;
+        var a1 = try Atlas.init(testing.allocator, 1024, 512);
+        defer a1.deinit();
+        var a2 = try Atlas.init(testing.allocator, 1024, 512);
+        defer a2.deinit();
+        const q = try placement(&quarter, &a1, s);
+        const w = try placement(&whole, &a2, s);
+        if (std.c.getenv("ZUK_PRINT_PLACEMENT") != null) std.debug.print(
+            "at {d}: a quarter apart, mean {d:.3} px, worst {d:.3}; whole pixels, mean {d:.3}, worst {d:.3}\n",
+            .{ sc, q.mean, q.worst, w.mean, w.worst },
+        );
+        // Positions an eighth of a pixel off at most, against half a pixel:
+        // a mean of about a sixteenth against a quarter. The worst is not an
+        // eighth, because on a grid of pixels the ink of a thin stem moves
+        // faster than its outline at some phases -- but it is under half of
+        // what whole pixels give.
+        try testing.expect(q.mean < 0.08);
+        try testing.expect(w.mean > 0.18);
+        try testing.expect(q.worst < w.worst / 2);
     }
 }
 

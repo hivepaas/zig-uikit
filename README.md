@@ -15,7 +15,7 @@ A declarative GPU UI toolkit for Zig.
 zig build test                           # 322 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
-zig build test-text                      # 35 tests, needs a font installed
+zig build test-text                      # 36 tests, needs a font installed
 zig build test-input                     # 24 tests, needs xkbcommon and a layout
 zig build check-macos                    # type-checks the macOS sources, from Linux
 zig build test-gpu                       # Vulkan: 12 tests; Metal: 12 tests
@@ -266,7 +266,7 @@ discovered later.
 
 ## Text
 
-`zig build test-text` — 35 tests, and they need a font installed, which is why
+`zig build test-text` — 36 tests, and they need a font installed, which is why
 they are not in `zig build test`.
 
 **HarfBuzz is in the first slice of text, not a later one.** The tempting
@@ -916,6 +916,61 @@ Everything else under subpixel text on Linux behaves as before. `--focus` and
 the wheel script pass, sway's copy of the output matches the presented frame
 to the pixel at 1, 1.5 and 2, and the captures differ from the reference by
 at most 2, in pixels like the five above.
+
+### Glyphs between pixels
+
+A glyph's quad sits on a whole pixel, so that one pixel reads one texel and
+the GPU and the reference agree texel for texel. Its pen does not: it was
+rounded to the nearest pixel, so each glyph landed up to half a pixel from
+where its advance put it, and the gaps between letters varied by up to a
+pixel.
+
+Now a pixel has four horizontal positions. The pen's position on the device
+is rounded to a quarter of a pixel and split into a whole pixel, where the
+quad goes, and a step from 0 to 3. For a step above 0, the glyph is loaded
+without rendering, its outline is moved right by `step / 4` of a pixel
+(`FT_Outline_Translate`), and then it is rendered. The cache key is the glyph
+and the step, so a glyph can take up to four places in the atlas. The demo's
+atlas goes from 4.5% to 7.7% full. Quads and texel addressing are unchanged,
+so the GPU and the reference still agree as before.
+
+`Rendering.xSteps` turns it on only where it means something:
+
+- with slight hinting or none, where the outline is hinted only vertically
+  or not at all;
+- with full hinting at a fractional scale, which is drawn with light hinting
+  anyway.
+
+Full hinting at a whole scale fits stems to the pixel grid, and moving the
+outline would undo that. Mono has no fraction of a pixel to show, and an
+embedded bitmap cannot be moved. Those keep whole pixels.
+
+**Measured as the eye would see it.** The yardstick is each glyph's ink
+centre on the device, against the same glyph drawn with its outline moved by
+the pen's exact fraction, to FreeType's 64th of a pixel. It is not "the
+glyph at a whole pixel plus the fraction". On a grid of pixels a thin stem's
+ink does not move in step with its outline: an `l`'s 1.2-pixel stem moved a
+quarter pixel moves its ink by 0.21 of one. The first version of the test
+measured that as error. It is not error; it is how any position looks on a
+pixel grid. Over one line of 13-pixel text:
+
+| | Verdana (Mac) | DejaVu Sans (Linux) |
+|---|---|---|
+| whole pixels, mean / worst | 0.24-0.26 / 0.48-0.53 px | 0.22-0.27 / 0.47-0.57 px |
+| quarter pixels, mean / worst | 0.06-0.07 / 0.14-0.15 px | 0.05-0.07 / 0.14-0.21 px |
+
+These are ranges over scales 1, 1.5 and 2. The means are about a sixteenth
+against a quarter, which is what positions an eighth off at most and half a
+pixel off at most give. The worst is not an eighth, for the reason above.
+`test-text` measures the bitmap each glyph in the run actually points at,
+and requires a mean under 0.08 px, a whole-pixel mean over 0.18 (so the
+measure can tell the two apart), and a worst under half of what whole pixels
+give. Working out the step but drawing step 0 gives a mean of 0.378 px, and
+the test fails.
+
+`demo` and `gpu-demo` images change by about 4% of their pixels, all of them
+text. Layout does not change at all: the 205-element check passes at every
+scale. Everything else passes as before.
 
 ### Font fallback, and what a missing glyph looked like before it
 
