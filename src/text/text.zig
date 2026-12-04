@@ -1050,14 +1050,30 @@ test "a font opened for a 2x display draws the 26-pixel bitmaps where the 13-pix
     try testing.expectEqual(lay.ascent, got.ascent);
     try testing.expectEqual(lay.descent, got.descent);
     for (big.glyphs, got.glyphs, lay.glyphs) |w, g, l| {
-        // The same bitmap, hinted at 26 pixels, in the same atlas place...
-        try testing.expectEqual(w.u0, g.u0);
-        try testing.expectEqual(w.v0, g.v0);
-        try testing.expectEqual(w.u1, g.u1);
-        try testing.expectEqual(w.v1, g.v1);
         try testing.expectEqual(w.cluster, g.cluster);
-        try testing.expectEqual(w.w / 2, g.w);
+        // The same bitmap, hinted at 26 pixels: the same height exactly, and
+        // the same width to within one device pixel.
+        //
+        // It was the same bitmap in the same atlas place, byte for byte, and
+        // the quarter-pixel step took that away without taking anything
+        // real. A glyph's outline is translated by up to three quarters of a
+        // pixel before it is rendered, so its bitmap now depends on where
+        // its pen falls *between* pixels. These two pens round to the same
+        // whole pixel -- `l.pen_x == g.pen_x` below -- and their fractions
+        // differ, because hb-ft's advances are unhinted and a 13-pixel
+        // advance doubled is not a 26-pixel advance. So the two fonts can
+        // choose different steps, and at one of them the `ệ` of "tiếng Việt"
+        // spills into one more column: 15 device pixels where the 26-pixel
+        // pen gives 14. Asserting equality asserted that no glyph ever lands
+        // between pixels, which is exactly what stopped being true.
+        try testing.expectEqual(w.v1 - w.v0, g.v1 - g.v0);
+        try testing.expect(@abs(w.w - g.w * 2) <= 1);
         try testing.expectEqual(w.h / 2, g.h);
+        // And 26-pixel bitmaps rather than 13-pixel ones stretched, which is
+        // what this test is for. A font that reused the layout size's
+        // bitmaps would match `lay`'s atlas box here instead of being half
+        // again as tall; the step is horizontal, so a height cannot drift.
+        if (w.hasInk()) try testing.expect(g.v1 - g.v0 > l.v1 - l.v0);
         // ...on the device grid, where the 13-pixel pen puts it, which is
         // within a device pixel of where the 26-pixel pen did: hb-ft's
         // advances are unhinted, so the two pens differ only by 26.6
@@ -1069,7 +1085,25 @@ test "a font opened for a 2x display draws the 26-pixel bitmaps where the 13-pix
         // the 26-pixel font's: each size rounds its ascent on its own.
         try testing.expectEqual(w.dy + (@round(scaled.ascent * 2) - device.ascent), g.dy * 2);
     }
-    try testing.expectEqualSlices(u8, a1.pixels, a2.pixels);
+    // Byte for byte wherever the two fonts did choose the same step, which
+    // is nine of these ten glyphs. Rect by rect and not atlas by atlas: one
+    // glyph a pixel wider slides every glyph after it along the shelf
+    // without changing a texel of its own bitmap, so comparing the images
+    // whole would report nine false differences for one real one.
+    var compared: usize = 0;
+    for (big.glyphs, got.glyphs) |w, g| {
+        if (!w.hasInk() or w.u1 - w.u0 != g.u1 - g.u0) continue;
+        compared += 1;
+        const bw = w.u1 - w.u0;
+        for (0..g.v1 - g.v0) |row| {
+            const a = (@as(usize, w.v0) + row) * a1.w + w.u0;
+            const b = (@as(usize, g.v0) + row) * a2.w + g.u0;
+            try testing.expectEqualSlices(u8, a1.pixels[a..][0..bw], a2.pixels[b..][0..bw]);
+        }
+    }
+    // And the loop above has to have done something: a comparison that
+    // skipped every glyph would pass while proving nothing.
+    try testing.expect(compared >= 8);
 }
 
 test "clusters are byte offsets into the string that was shaped" {

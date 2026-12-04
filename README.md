@@ -970,7 +970,42 @@ the test fails.
 
 `demo` and `gpu-demo` images change by about 4% of their pixels, all of them
 text. Layout does not change at all: the 205-element check passes at every
-scale. Everything else passes as before.
+scale.
+
+#### One thing did not pass as before
+
+The paragraph above used to end "everything else passes as before", and that
+was wrong: `test-text` went from 35 of 35 to **35 of 36**. The step broke a
+test written two commits earlier, `a font opened for a 2x display draws the
+26-pixel bitmaps where the 13-pixel font lays them out`, which asserted that
+a font opened at 13 pixels for a 2x display and a font opened at 26 pixels
+fill their atlases **byte for byte alike**.
+
+They no longer do, and they should not. A glyph's bitmap now depends on where
+its pen falls between pixels. These two pens round to the same whole pixel —
+the test checks that, and it still holds — but their fractions differ,
+because hb-ft's advances are unhinted and a 13-pixel advance doubled is not a
+26-pixel advance. So the two fonts can pick different quarter-steps. Measured
+glyph by glyph over `tiếng Việt`, nine of ten bitmaps are identical and the
+`ệ` is one device pixel wider:
+
+```
+  dev texels=42x23 | scaled texels=45x23 | nominal texels=24x14
+```
+
+The old assertion said no glyph ever lands between pixels, which is exactly
+what stopped being true. What it was *for* survives and is asserted more
+directly now: the same bitmap height exactly, the same width to within one
+device pixel, a box bigger than the 13-pixel font's for every glyph with ink
+— that is the one that catches a font reusing the layout size's bitmaps —
+and the texels compared rect by rect rather than atlas by atlas, so that one
+glyph a pixel wider does not report nine false differences for one real one.
+A count guards the comparison itself, because a loop that skipped every glyph
+would pass while proving nothing. All four of those fail when broken on
+purpose.
+
+Not a defect of the step, and the step is unchanged. It is a claim that
+needed rewriting, found by running the suite rather than by reading it.
 
 ### Font fallback, and what a missing glyph looked like before it
 
