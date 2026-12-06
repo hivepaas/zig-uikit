@@ -87,6 +87,12 @@ def walk(obj, depth=0):
             continue
         rel = AXUtilitiesRelation.get_is_member_of(ch)
         tag = f"   member-of {len(rel)}" if rel else ""
+        # `False`: ancestors included. The default drops them, and an
+        # ancestor is exactly what a radio button's group label is, so the
+        # default would print nothing for the relation this tree sends.
+        lab = AXUtilitiesRelation.get_is_labelled_by(ch, False)
+        if lab:
+            tag += f"   labelled-by {[AXObject.get_name(x) for x in lab]}"
         print("  " * (depth + 1) + f"{AXObject.get_role_name(ch)}: {AXObject.get_name(ch)!r}{tag}")
         if AXUtilities.is_radio_button(ch):
             radios.append(ch)

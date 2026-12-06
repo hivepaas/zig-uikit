@@ -949,6 +949,28 @@ fn appendNodeRef(it: *c.DBusMessageIter, self: *Bridge, t: Target) void {
 /// reads the relation is told the grouping; a client that infers it from
 /// roles is right here by agreement rather than by being told, and `member-of`
 /// is where AT-SPI says to put the answer.
+/// `labelled-by`, pointing at whatever node's *name* labels this one.
+///
+/// One target and not a list: AT-SPI's relation holds an array and this
+/// toolkit has one answer, so the array is built with one thing in it rather
+/// than the field being a list nothing ever puts two things in.
+fn appendLabelledBy(arr: *c.DBusMessageIter, self: *Bridge, t: Target) void {
+    const id = switch (t) {
+        .app => return,
+        .node => |n| n,
+    };
+    const node = self.access.get(id) orelse return;
+    const label = node.labelled_by orelse return;
+    var entry: c.DBusMessageIter = undefined;
+    _ = c.dbus_message_iter_open_container(arr, c.DBUS_TYPE_STRUCT, null, &entry);
+    appendU32(&entry, @intFromEnum(a11y.Relation.labelled_by));
+    var targets: c.DBusMessageIter = undefined;
+    _ = c.dbus_message_iter_open_container(&entry, c.DBUS_TYPE_ARRAY, "(so)", &targets);
+    appendNodeRef(&targets, self, .{ .node = label });
+    _ = c.dbus_message_iter_close_container(&entry, &targets);
+    _ = c.dbus_message_iter_close_container(arr, &entry);
+}
+
 fn appendMemberOf(arr: *c.DBusMessageIter, self: *Bridge, t: Target) void {
     const id = switch (t) {
         .app => return,
@@ -1247,6 +1269,7 @@ fn handleAccessible(self: *Bridge, msg: ?*c.DBusMessage, t: Target, member: []co
         var arr: c.DBusMessageIter = undefined;
         _ = c.dbus_message_iter_open_container(&it, c.DBUS_TYPE_ARRAY, "(ua(so))", &arr);
         appendMemberOf(&arr, self, t);
+        appendLabelledBy(&arr, self, t);
         _ = c.dbus_message_iter_close_container(&it, &arr);
         send(self.conn, reply);
         return true;

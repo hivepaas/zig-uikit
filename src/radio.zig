@@ -257,6 +257,22 @@ pub const Group = struct {
             it.node = if (at) |a| try a.add(t, it.box, .{
                 .role = .radio_button,
                 .name = caption,
+                // The group, and **not** whatever text on screen says
+                // "Sắp xếp". That is the counter-intuitive half, and it was
+                // measured rather than reasoned: Orca reads this relation
+                // twice with different rules. `get_is_labelled_by` drops
+                // targets that are ancestors of the object by default, and
+                // that default is what the button's own name is built from;
+                // `_generate_radio_button_group` asks again with
+                // `exclude_ancestors=False` to find the group's label.
+                //
+                // So an ancestor target names the group and leaves the
+                // button's name alone, and a target beside the button does
+                // both -- which a screen reader reads out as the group label
+                // twice. Pointed at a label that is not an ancestor, Orca
+                // said "Gõ được thật Gõ được thật theo tên"; pointed here it
+                // says "Sắp xếp theo tên". See `tools/a11y_speech.py`.
+                .labelled_by = self.node,
                 .state = .{
                     .focusable = !it.state.disabled,
                     .disabled = it.state.disabled,
@@ -452,6 +468,39 @@ test "exactly one is chosen, in the widget and in the accessibility tree" {
     // A circle, not a rounded square: the radius is half the side.
     try testing.expectEqual(h.g.look.size / 2, h.t.paint(h.g.items[0].indicator).corner_radius);
     try testing.expectEqual(h.g.look.dot_size / 2, h.t.paint(h.g.items[0].dot).corner_radius);
+}
+
+test "each button is labelled by the group, which is its ancestor on purpose" {
+    var h: Harness = undefined;
+    try h.init(1);
+    defer h.deinit();
+
+    // Every button, and the group itself rather than anything beside it.
+    for (h.g.items) |it| {
+        try testing.expectEqual(@as(?access.NodeId, h.g.node), h.at.get(it.node).?.labelled_by);
+    }
+    // The target's name is what a client reads off the relation, so it has
+    // to be the group's label and not the button's caption -- Orca drops a
+    // label whose name equals the object's own.
+    try testing.expectEqualStrings("Kích thước", h.at.get(h.g.node).?.name);
+    try testing.expect(!std.mem.eql(u8, h.at.get(h.g.node).?.name, h.at.get(h.g.items[0].node).?.name));
+
+    // And it is an ancestor, which is the half that was measured rather than
+    // reasoned: Orca excludes ancestors when it builds the object's own
+    // name and includes them when it looks for the group's label, so this
+    // relation names the group exactly once. A target beside the button
+    // would be read out as the group label twice.
+    var up = h.at.parent(h.g.items[0].node);
+    var reaches_group = false;
+    while (up) |id| : (up = h.at.parent(id)) {
+        if (id == h.g.node) reaches_group = true;
+    }
+    try testing.expect(reaches_group);
+
+    // Nothing else claims a label: the group is labelled by its own name,
+    // not by itself, and a self-reference is the one thing every client
+    // filters out.
+    try testing.expectEqual(@as(?access.NodeId, null), h.at.get(h.g.node).?.labelled_by);
 }
 
 test "choosing one unchooses the other, and costs no layout" {

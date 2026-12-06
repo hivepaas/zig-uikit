@@ -249,6 +249,8 @@ pub const Node = struct {
     doc: ?*const Document = null,
     /// Where a scroll bar's value is read from. Null for every other role.
     value: ?ValueSource = null,
+    /// The node whose *name* labels this one, for AT-SPI's `labelled-by`.
+    labelled_by: ?NodeId = null,
     parent: NodeId,
     children: std.ArrayList(NodeId) = .empty,
     alive: bool = true,
@@ -260,6 +262,7 @@ pub const Info = struct {
     state: State = .{},
     doc: ?*const Document = null,
     value: ?ValueSource = null,
+    labelled_by: ?NodeId = null,
 };
 
 pub const Tree = struct {
@@ -327,6 +330,7 @@ pub const Tree = struct {
             .state = info.state,
             .doc = info.doc,
             .value = info.value,
+            .labelled_by = info.labelled_by,
             .parent = owner,
         });
         errdefer _ = self.nodes.pop();

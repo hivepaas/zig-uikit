@@ -12,7 +12,7 @@ A declarative GPU UI toolkit for Zig.
 > combo box. Expect the API to change without notice.
 
 ```sh
-zig build test                           # 324 tests, no platform dependencies
+zig build test                           # 325 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 36 tests, needs a font installed
@@ -23,6 +23,7 @@ zig build gpu-demo                       # renders on the GPU, diffs against the
 zig build window                         # opens a window and renders into it
 zig build a11y-probe                     # drives the accessibility bridge with no window
 python3 tools/a11y_oracle.py             # asks Orca what it makes of a held-open tree
+python3 tools/a11y_speech.py             # asks Orca's generator what it would say out loud
 ```
 
 `window` takes `--capture`, `--sweep`, `--type`, `--scroll` and
@@ -2930,6 +2931,94 @@ be checked by name in a way an enum value cannot. Guessing it would put a
 number on the wire that nothing here can falsify, which is the one thing
 this file is not for. It stays unwritten and named.
 
+## Asking what Orca would *say*, and a relation that is right for the wrong reason
+
+`tools/a11y_oracle.py` asks Orca's utilities what they **compute**: a role, a
+position in a set, a value, a state. There is one more step after that, and
+it is the one a blind user actually meets — the `SpeechGenerator`, which
+turns all of it into a sentence, in an order. A tree whose every part is
+right can still be read out wrongly, and nothing short of running that
+generator says so.
+
+`tools/a11y_speech.py` runs it. Orca's own `SpeechGenerator`, against the
+live tree; the only thing built by hand is the `SpeechGeneratorContext` a
+running Orca would have supplied, and it is built from the dataclass's own
+field list so that a field added by a future Orca is a missing-argument error
+here rather than a quietly different answer. Voices and pauses are dropped,
+because they are not words.
+
+Everything the last several chapters built, in sentences, off the running
+window:
+
+```
+  Tôi đồng ý check box checked
+  Đồng ý button
+  Trang chủ not selected 1 of 9
+  Tài liệu 3 of 9
+  Sắp xếp theo tên not selected radio button
+  Hàng thứ 1 — tiếng Việt đã được tạo hình, 37 KB, 12 tháng 11, 07:00 1 of 20
+  Danh sách vertical scroll bar 0 0 percent.
+  Danh sách horizontal scroll bar 0 0 percent.
+```
+
+`Tài liệu 3 of 9` with no word about selection, where the eight others say
+"not selected", is the `selectable` chapter arriving as sound. So is each
+bar's axis, and the row's third column, and the list's twenty.
+
+### The claim that was read and not run
+
+The chapter above ended: *the group's label goes unsent as a relation —
+reading `_generate_radio_button_group` says Orca falls back to walking up for
+the nearest named panel, but that is reading the code, not running it.*
+
+Run, it is true. Orca's generator walks up from each radio button, finds a
+`panel` named "Sắp xếp", and says `Sắp xếp theo tên selected radio button`.
+The fallback works, and it has always worked.
+
+### So the relation is sent for a different reason, and points somewhere surprising
+
+The walk works here by agreement rather than by being told, which is the same
+argument `member-of` was sent under. It also works only by a coincidence this
+tree is one edit away from losing: Orca's walk **stops at a `list`**
+(`generator.py`, `if AXUtilities.is_list(parent): break`), and the sidebar
+that holds this group is a `list`. The group's panel is found because it is
+the first ancestor; give the group no name and the next step up ends the
+search with nothing.
+
+The obvious target is wrong, and only running the generator shows it. Pointed
+at a label beside the buttons — the drawn "Sắp xếp" a sighted user reads —
+Orca says:
+
+```
+  Gõ được thật Gõ được thật theo tên selected radio button
+```
+
+The label twice. Orca reads this relation **twice with different rules**:
+`get_is_labelled_by` drops targets that are ancestors of the object *by
+default*, and that default is what the button's own name is built from;
+`_generate_radio_button_group` asks again with `exclude_ancestors=False` to
+find the group's. So a target beside the button is both its name and its
+group's label, and a target *above* it is only the group's.
+
+The relation therefore points at the **group**, which is an ancestor:
+
+```
+  Sắp xếp theo tên selected radio button
+      group label ['Sắp xếp']  labelled-by all=['Sắp xếp'] not-ancestors=[]
+```
+
+`all` and `not-ancestors` are both printed for exactly this reason. A tool
+that printed one of them would have hidden the thing worth knowing — and the
+first version of it printed the default, which says `nothing` about a
+relation that is there.
+
+Three ways of getting it wrong fail the unit test: no relation, a relation
+pointing at the button itself, and a group whose name is one of the captions
+(which Orca discards, `if name and name != AXObject.get_name(obj)`). The
+demo's windowless walk checks both halves — that every button says what
+labels it, and that what labels it is above it — because the second half is
+the one that is invisible in a tree dump.
+
 ## A bar you can see and drag, on the other axis
 
 The chapter above ended by saying no rendered image here showed a horizontal
@@ -3223,12 +3312,10 @@ become `list box` in the same commit, or the list shrinks to what fits.
 
 ### What a screen reader is still not told
 
-The group's *label* goes unsent as a relation: AT-SPI has `labelled-by` and
-this sends none, which the oracle confirms from the outside. Reading
-`_generate_radio_button_group` says Orca falls back to walking up for the
-nearest named panel, and the panel here is named "Sắp xếp" — but that is
-reading the code, not running it, which is the mistake the chapter above
-exists to correct. It is not measured.
+~~The group's *label* goes unsent as a relation… it is not measured.~~
+Measured, and sent — see "Asking what Orca would *say*" below. The fallback
+turned out to work, and the relation is sent for a different reason than the
+one that was guessed at.
 
 `popup-for` on the popover, for the reason two chapters up: the relation and
 the shape it implies are one piece of work, not two.

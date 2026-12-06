@@ -1864,6 +1864,27 @@ fn walkTreeShape(at: *const ui.access.Tree) u32 {
     // and none would leave the highlight on screen unexplained.
     check.is(nav_selected == 1, "and exactly one selected", &wrong);
 
+    // Each radio is labelled by its group, and the group is an ancestor of
+    // it. Both halves matter and only one of them is obvious: a relation
+    // pointing at the drawn "Sắp xếp" beside the group would be read out as
+    // the group's label *and* as part of each button's name, which a screen
+    // reader says twice. Measured with `tools/a11y_speech.py`, not reasoned.
+    if (sort_by) |*g| {
+        var labelled: u32 = 0;
+        var ancestor: u32 = 0;
+        for (g.items) |it| {
+            const n = at.get(it.node) orelse continue;
+            const by = n.labelled_by orelse continue;
+            labelled += 1;
+            var up = at.parent(it.node);
+            while (up) |id| : (up = at.parent(id)) {
+                if (id == by) ancestor += 1;
+            }
+        }
+        check.is(labelled == g.items.len, "every radio says what labels it", &wrong);
+        check.is(ancestor == labelled, "and what labels it is the group above it", &wrong);
+    }
+
     // The popover's contents hang under the popover.
     const pop = at.nodeFor(popover_el) orelse ui.access.no_node;
     const pop_node = at.get(pop);

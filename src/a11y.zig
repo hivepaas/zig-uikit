@@ -328,6 +328,10 @@ pub const Relation = enum(u32) {
     /// set the object is not in, and it says nothing at all rather than
     /// "2 of 3". That is measured in the README, by sending it both ways.
     member_of = 5,
+
+    /// "Object is labelled by one or more target objects." Read off
+    /// `Atspi.RelationType`, where `label_for` is 1 and this is 2.
+    labelled_by = 2,
 };
 
 /// What `access.State` means to AT-SPI, plus the states every live node has.
