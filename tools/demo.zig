@@ -76,6 +76,10 @@ pub var list_panel: Index = std.math.maxInt(Index);
 /// `list_panel`'s -- so the tools that scroll with the wheel or with a key
 /// need only call `refresh` and the thumb follows.
 pub var list_bar: ?ui.ScrollBar = null;
+/// The same box, scrolled the other way. Two bars over one element is the
+/// case AT-SPI's orientation states exist for: the roles and the names are
+/// identical and only `horizontal`/`vertical` tells a client them apart.
+pub var list_hbar: ?ui.ScrollBar = null;
 /// The sidebar's radio group, and the storage for its members.
 ///
 /// The widget allocates nothing: the caller owns the members, which is why
@@ -181,8 +185,29 @@ pub fn refreshEditable(t: *Tree) !void {
 ///
 /// Cheap to call every frame: `ScrollBar.refresh` writes only when the thumb
 /// would actually land somewhere else.
+/// The bars this interface has, in the order a pointer should be offered
+/// them. One list, so that hovering, pressing, dragging, refreshing and the
+/// windowless walk cannot disagree about how many there are -- which is the
+/// bug a second `if (list_hbar) |*b|` beside every `if (list_bar) |*b|`
+/// would be waiting to become.
+pub fn bars() []const *ui.ScrollBar {
+    const S = struct {
+        var buf: [2]*ui.ScrollBar = undefined;
+    };
+    var n: usize = 0;
+    if (list_bar) |*b| {
+        S.buf[n] = b;
+        n += 1;
+    }
+    if (list_hbar) |*b| {
+        S.buf[n] = b;
+        n += 1;
+    }
+    return S.buf[0..n];
+}
+
 pub fn refreshBars(t: *Tree) !void {
-    if (list_bar) |*b| _ = try b.refresh(t);
+    for (bars()) |b| _ = try b.refresh(t);
 }
 
 pub fn editableWrapWidth(t: *const Tree) f32 {
@@ -259,7 +284,7 @@ pub fn hoverControl(t: *Tree, el: Index) bool {
         _ = g.refresh(t);
         on = on or g.indexOf(t, el) != null;
     }
-    if (list_bar) |*b| {
+    for (bars()) |b| {
         // The *thumb*, not the bar: pointing at the groove is not pointing
         // at the thing you can drag, and lighting the thumb for it would
         // say it was. A drag keeps it lit wherever the pointer has got to,
@@ -295,33 +320,48 @@ pub const PointerKind = enum { down, dragged, up };
 /// window demos so that both of them and the walk in `main` drive the same
 /// code, which is the thing the `--focus` scripts cannot say of themselves.
 pub fn pointerToBar(t: *Tree, sc: *const ui.Scene, kind: PointerKind, p: ui.Point) !bool {
-    const bar = if (list_bar) |*b| b else return false;
     switch (kind) {
         .down => {
             // A press *is* routed by the scene, because a press is how a
-            // gesture starts and there is nothing yet to belong to.
+            // gesture starts and there is nothing yet to belong to. With two
+            // bars the scene is also what decides *which*: they do not
+            // overlap -- the corner between them is left blank for exactly
+            // this reason -- so at most one of them contains the element
+            // under the pointer and the order of this loop never matters.
             const el = sc.hitTest(p) orelse return false;
-            if (!bar.contains(t, el)) return false;
-            if (bar.press(t, p)) return true;
-            // On the groove: a page towards the pointer. Which of a page and
-            // a jump to the point a platform does by default is a real
-            // disagreement and one this repository has not measured, so the
-            // widget offers both and this picks the conservative one.
-            const page = bar.pageFrom(t, p);
-            if (page != 0) _ = try t.scrollBy(list_panel, 0, page);
-            // Taken either way: a press on the groove is not a press on
-            // whatever the bar happens to be drawn over.
-            return true;
+            for (bars()) |bar| {
+                if (!bar.contains(t, el)) continue;
+                if (bar.press(t, p)) return true;
+                // On the groove: a page towards the pointer, on that bar's
+                // own axis. Which of a page and a jump to the point a
+                // platform does by default is a real disagreement and one
+                // this repository has not measured, so the widget offers
+                // both and this picks the conservative one.
+                _ = try bar.page(t, p);
+                // Taken either way: a press on the groove is not a press on
+                // whatever the bar happens to be drawn over.
+                return true;
+            }
+            return false;
         },
+        // A drag and a release are routed by *holding*, not by the scene, so
+        // two bars need no arbitration here either: only one can be holding,
+        // because only one could have been pressed.
         .dragged => {
-            if (!bar.dragging()) return false;
-            _ = try bar.drag(t, p);
-            return true;
+            for (bars()) |bar| {
+                if (!bar.dragging()) continue;
+                _ = try bar.drag(t, p);
+                return true;
+            }
+            return false;
         },
         .up => {
-            if (!bar.dragging()) return false;
-            bar.release();
-            return true;
+            for (bars()) |bar| {
+                if (!bar.dragging()) continue;
+                bar.release();
+                return true;
+            }
+            return false;
         },
     }
 }
@@ -1092,19 +1132,29 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
     // does, so a bar parented to the box would slide away as the list moved.
     // `.align_items = .stretch` because this engine defaults it to `.start`,
     // and without it the bar has no height to be a track in.
-    const list_row = try t.appendChild(content, .{
+    // Two bars now, so two containers: a column holding the row, and the row
+    // holding the box and the vertical bar. The horizontal one goes under
+    // both, where a horizontal bar belongs.
+    const list_col = try t.appendChild(content, .{
+        .axis = .col,
+        .height = .{ .grow = 1 },
+        .gap = 6,
+        .align_items = .stretch,
+    });
+    // The column holding the box and *both* bars is the `scroll pane`, which
+    // is AT-SPI's shape for a scrolled view. Registered here rather than on
+    // the box that clips, because this is the element that has all three
+    // under it -- without it a bar's accessibility parent is whatever
+    // happened to be registered above, and a bar that belongs to nothing is
+    // what a screen reader was getting. It moved up one level when the
+    // second bar arrived, because the row no longer holds both.
+    _ = try register(t, list_col, .{ .role = .scroll_pane });
+    const list_row = try t.appendChild(list_col, .{
         .axis = .row,
         .height = .{ .grow = 1 },
         .gap = 6,
         .align_items = .stretch,
     });
-    // The row holding the box and its bar is the `scroll pane`, which is
-    // AT-SPI's shape for a scrolled view: the pane holds the content and the
-    // bars. Registered here rather than on the box that clips, because this
-    // is the element that has both of them under it -- without it the bar's
-    // accessibility parent is whatever happened to be registered above, and
-    // a bar that belongs to nothing is what a screen reader was getting.
-    _ = try register(t, list_row, .{ .role = .scroll_pane });
     const list = try t.appendChild(list_row, .{
         .axis = .col,
         .width = .{ .grow = 1 },
@@ -1128,8 +1178,14 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         .clip_children = true,
     });
     for (0..row_total) |i| {
+        // Wider than the box, which is what gives the horizontal bar
+        // something to be. 844 against a 636-unit viewport, chosen so that
+        // the name and the size still end exactly at the right edge and the
+        // column after them is the part you scroll to -- a file list's
+        // shape, and the reason a horizontal bar exists at all.
         const row = try t.appendChild(list, .{
             .axis = .row,
+            .width = .{ .fixed = 844 },
             .height = .{ .fixed = 26 },
             .flex_shrink = 0,
             .padding = 8,
@@ -1158,14 +1214,27 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         // as a GTK row's do -- so that flat review can still reach either
         // half; what changes is that there is now something above them
         // saying they are one row of twenty.
-        var item_buf: [128]u8 = undefined;
+        var when_buf: [32]u8 = undefined;
+        const when = try std.fmt.bufPrint(&when_buf, "12 tháng 11, {d:0>2}:{d:0>2}", .{
+            7 + (i % 12), (i * 7) % 60,
+        });
+        var item_buf: [160]u8 = undefined;
         _ = try register(t, row, .{
             .role = .list_item,
-            .name = try std.fmt.bufPrint(&item_buf, "{s}, {s}", .{ name, size }),
+            .name = try std.fmt.bufPrint(&item_buf, "{s}, {s}, {s}", .{ name, size, when }),
         });
         _ = try label(t, row, ui_font, atlas, name, bright);
         _ = try spacer(t, row);
         _ = try label(t, row, ui_font, atlas, size, dim);
+        // The column that starts exactly at the right edge of the box. It is
+        // in the row's accessible name above, because the row says it --
+        // a screen reader reads what is there, not what happens to be on
+        // screen, and this is the half of the row the bar exists to reach.
+        const when_cell = try t.appendChild(row, .{
+            .width = .{ .fixed = 200 },
+            .flex_shrink = 0,
+        });
+        _ = try label(t, when_cell, ui_font, atlas, when, dim);
     }
 
     // Built after the rows, because its thumb is worked out from how much
@@ -1173,12 +1242,26 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
     // is why `init` is happy before that and `refresh` is what writes.
     // Named, because the role alone would have a screen reader say only
     // "scroll bar 40%" with nothing to say what of.
-    list_bar = try ui.ScrollBar.init(t, access_tree, list_row, list, .vertical, "Danh sách", .{
+    const bar_look: ui.scroll_bar.Look = .{
         .track = Color.hex(0x24262B),
         .thumb = Color.hex(0x4A4F58),
         .thumb_hovered = hover_tint,
         .thumb_dragged = Color.hex(0x7A818E),
-    }, .{});
+    };
+    list_bar = try ui.ScrollBar.init(t, access_tree, list_row, list, .vertical, "Danh sách", bar_look, .{});
+    // The same box, the same name, the other axis. In a row of its own with
+    // an empty square after it, because `attach` gives a horizontal bar
+    // `grow = 1` and it would otherwise run the full width of the column --
+    // under the vertical bar's track, where the two would overlap. The
+    // corner where two bars meet belongs to neither of them, which is what
+    // every toolkit that draws both leaves blank.
+    const hbar_row = try t.appendChild(list_col, .{ .axis = .row, .gap = 6 });
+    list_hbar = try ui.ScrollBar.init(t, access_tree, hbar_row, list, .horizontal, "Danh sách", bar_look, .{});
+    _ = try t.appendChild(hbar_row, .{
+        .width = .{ .fixed = bar_look.thickness },
+        .height = .{ .fixed = bar_look.thickness },
+        .flex_shrink = 0,
+    });
 }
 
 pub const viewport: ui.Size = .{ .w = width, .h = height };
@@ -1245,6 +1328,34 @@ pub fn main() !void {
             .w = tail + 14,
             .h = b.h,
         }, 3, "docs/demo-composition.png");
+    }
+
+    // The list scrolled right, which is the half of the horizontal bar's
+    // story a still of the default state cannot tell: `docs/demo.png` shows
+    // the bar with its thumb at the left, and this shows the column that was
+    // off the right edge and the thumb that moved to reach it. A claim about
+    // pixels, so it gets a picture, like the one-pixel underline above.
+    if (list_hbar) |*h| {
+        _ = try t.scrollBy(list_panel, 10_000, 0);
+        try refreshBars(&t);
+        _ = t.flush();
+        _ = try sc.build(&t);
+        fb.clear(bg);
+        ui.raster.drawScene(&fb, &sc, fonts.atlas.view());
+        const lb = t.bounds(list_panel);
+        const hb = t.bounds(h.track);
+        try writeCrop(gpa, io, &fb, .{
+            .x = lb.x,
+            .y = lb.y,
+            .w = lb.w,
+            .h = hb.y + hb.h - lb.y,
+        }, 1, "docs/demo-scrolled.png");
+        // Put it back, so nothing after this sees a list someone scrolled
+        // for a photograph.
+        _ = try t.scrollBy(list_panel, -10_000, 0);
+        try refreshBars(&t);
+        _ = t.flush();
+        _ = try sc.build(&t);
     }
 
     // The Tab order, which no window is needed to decide. Printed as names
@@ -1665,31 +1776,38 @@ fn walkTreeShape(at: *const ui.access.Tree) u32 {
     const pane = at.get(pane_id);
     check.is(pane != null and pane.?.role == .scroll_pane, "whose parent is a `scroll pane`", &wrong);
 
-    // The bar is the pane's *other* child. AT-SPI's shape for a scrolled
-    // view is the pane holding the content and the bars, and the bar being a
-    // layout sibling of the box is what makes that fall out rather than
-    // having to be arranged.
-    const bar_node = if (list_bar) |b| b.node else ui.access.no_node;
-    check.is(
-        bar_node != ui.access.no_node and at.parent(bar_node) == pane_id,
-        "and whose other child is the scroll bar",
-        &wrong,
-    );
-
-    // And it says which way it runs. AT-SPI has one `scroll bar` role and
-    // two states beside it, so a bar sending neither is a bar a client
-    // cannot tell from the other one on screen -- Orca's spoken role name
-    // for anything with a value is a dispatch on exactly these two. Checked
-    // through `statesOf` rather than the node's bits, because there are no
-    // bits: the axis is read off where the bar reads its value.
-    if (at.get(bar_node)) |b| {
-        const st = ui.a11y.statesOf(b, false);
-        check.is(
-            st.has(.vertical) and !st.has(.horizontal),
-            "which says it is the vertical one",
-            &wrong,
-        );
+    // The bars are the pane's *other* children. AT-SPI's shape for a
+    // scrolled view is the pane holding the content and the bars, and each
+    // bar being a layout sibling of the box is what makes that fall out
+    // rather than having to be arranged. The pane moved up a level when the
+    // second bar arrived, and this is the line that would have caught it if
+    // it had not.
+    var under_pane: u32 = 0;
+    for (bars()) |b| {
+        if (b.node != ui.access.no_node and at.parent(b.node) == pane_id) under_pane += 1;
     }
+    check.is(bars().len == 2, "with two scroll bars over the one box", &wrong);
+    check.is(under_pane == bars().len, "both of them children of that pane", &wrong);
+
+    // And each says which way it runs -- one of each, which is the whole
+    // point. AT-SPI has one `scroll bar` role and two states beside it, and
+    // these two have the same role *and the same name*, so the states are
+    // the only thing that tells a client them apart: Orca's spoken role name
+    // for anything with a value is a dispatch on exactly these two. Checked
+    // through `statesOf` rather than the nodes' bits, because there are no
+    // bits: the axis is read off where each bar reads its value.
+    var vertical: u32 = 0;
+    var horizontal: u32 = 0;
+    var same_name = true;
+    for (bars()) |b| {
+        const n = at.get(b.node) orelse continue;
+        const st = ui.a11y.statesOf(n, false);
+        if (st.has(.vertical) and !st.has(.horizontal)) vertical += 1;
+        if (st.has(.horizontal) and !st.has(.vertical)) horizontal += 1;
+        if (!std.mem.eql(u8, n.name, "Danh sách")) same_name = false;
+    }
+    check.is(vertical == 1 and horizontal == 1, "one saying vertical and one horizontal", &wrong);
+    check.is(same_name, "both named for the list, so only the axis tells them apart", &wrong);
 
     var items: u32 = 0;
     var named: u32 = 0;
@@ -1881,6 +1999,61 @@ fn walkScroll(t: *Tree, sc: *const ui.Scene) u32 {
     check.is(long.thumb == bar.look.min_thumb, "a 20 000-unit list holds the thumb at its minimum", &wrong);
     check.is(@abs(long.offsetAt(long.pos) - 19_000) < 0.01, "and the position still round-trips to the offset", &wrong);
     check.is(long.pos + long.thumb <= long.track + 0.01, "and the thumb still fits inside the track", &wrong);
+
+    // --- the second bar, and the routing that now has to choose ---
+    //
+    // The arithmetic along either axis is one coordinate's and the unit
+    // tests run every assertion transposed. What is new here is that
+    // `pointerToBar` has two bars to offer a press to, so these are the
+    // lines about *choosing*: the wrong bar taking a press would scroll the
+    // list the wrong way with nothing else looking broken.
+    const hbar = if (list_hbar) |*h| h else return wrong;
+    _ = t.scrollBy(list_panel, -10_000, -10_000) catch return wrong + 1;
+    _ = t.flush();
+    for (bars()) |b| _ = b.refresh(t) catch {};
+    _ = t.flush();
+
+    const hm = hbar.metrics(t);
+    check.is(hm.needed(), "the list overflows sideways too, so the second bar has range", &wrong);
+    const ht = t.bounds(hbar.track);
+    const h_thumb: ui.Point = .{ .x = ht.x + hbar.look.padding + hm.pos + hm.thumb / 2, .y = ht.y + ht.h / 2 };
+    check.is(pointerToBar(t, sc, .down, h_thumb) catch false, "a press on its thumb is taken", &wrong);
+    check.is(hbar.dragging() and !bar.dragging(), "by *it*, and not by the vertical bar", &wrong);
+
+    const y_before = t.style(list_panel).scroll_y;
+    _ = pointerToBar(t, sc, .dragged, .{ .x = h_thumb.x + hm.travel(), .y = h_thumb.y }) catch false;
+    _ = t.flush();
+    check.is(t.style(list_panel).scroll_x > 0.01, "dragging it sideways scrolls the list sideways", &wrong);
+    // The assertion the whole axis business is for: one box, two offsets,
+    // and moving one must not move the other.
+    check.is(@abs(t.style(list_panel).scroll_y - y_before) < 0.01, "and does not move it up or down at all", &wrong);
+    _ = pointerToBar(t, sc, .up, h_thumb) catch false;
+    check.is(!hbar.dragging(), "and the release lets go", &wrong);
+
+    // A press on its groove pages by one viewport *width*, which is the
+    // number `ScrollBar.page` picks from its own axis. Paging the height
+    // here would be wrong by the difference between the two and pass any
+    // check that only asked whether something moved.
+    _ = t.scrollBy(list_panel, -10_000, 0) catch return wrong + 1;
+    _ = t.flush();
+    for (bars()) |b| _ = b.refresh(t) catch {};
+    _ = t.flush();
+    const hm1 = hbar.metrics(t);
+    const h_groove: ui.Point = .{ .x = ht.x + hbar.look.padding + hm1.pos + hm1.thumb + 4, .y = ht.y + ht.h / 2 };
+    check.is(pointerToBar(t, sc, .down, h_groove) catch false, "a press on its groove is taken as well", &wrong);
+    _ = t.flush();
+    const page_w = t.bounds(list_panel).w - t.style(list_panel).padding * 2;
+    check.is(
+        @abs(t.style(list_panel).scroll_x - @min(hm1.range, page_w)) < 0.01,
+        "and pages sideways by one viewport width, not one height",
+        &wrong,
+    );
+
+    // The blank square where the two bars meet belongs to neither, which is
+    // why the horizontal one is given a row of its own rather than the
+    // column's full width.
+    const corner: ui.Point = .{ .x = t.bounds(bar.track).x + 5, .y = ht.y + ht.h / 2 };
+    check.is(!(pointerToBar(t, sc, .down, corner) catch true), "the corner between them is neither bar's", &wrong);
     return wrong;
 }
 

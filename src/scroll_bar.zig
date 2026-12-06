@@ -390,13 +390,31 @@ pub const ScrollBar = struct {
         const at = self.along(t, p);
         const box = t.bounds(self.scrolls);
         const pad = t.style(self.scrolls).padding;
-        const page: f32 = switch (self.axis) {
+        const viewport: f32 = switch (self.axis) {
             .vertical => @max(0, box.h - pad * 2),
             .horizontal => @max(0, box.w - pad * 2),
         };
-        if (at < m.pos) return -page;
-        if (at > m.pos + m.thumb) return page;
+        if (at < m.pos) return -viewport;
+        if (at > m.pos + m.thumb) return viewport;
         return 0;
+    }
+
+    /// Pages the box one viewport towards `p`, and reports how far it moved.
+    ///
+    /// `pageFrom` is the same question without the scroll, for a caller that
+    /// wants the number. This exists so that the *axis* is decided once,
+    /// here, where it is a field: a caller holding two bars over one box
+    /// would otherwise have to work out which of `scrollBy`'s two arguments
+    /// each of them moves, and a caller that got it the wrong way round
+    /// would page the list sideways with nothing looking broken until it
+    /// did.
+    pub fn page(self: ScrollBar, t: *Tree, p: Point) !f32 {
+        const by = self.pageFrom(t, p);
+        if (by == 0) return 0;
+        return switch (self.axis) {
+            .vertical => (try t.scrollBy(self.scrolls, 0, by)).y,
+            .horizontal => (try t.scrollBy(self.scrolls, by, 0)).x,
+        };
     }
 
     /// Drags the thumb to follow `p`, scrolling the box, and reports how far
@@ -537,182 +555,301 @@ const Harness = struct {
     box: Index,
     bar: ScrollBar,
 
-    fn init(self: *Harness, rows: usize, row_h: f32, bar_look: Look) !void {
+    axis: Axis,
+
+    /// The same box and the same arithmetic along either axis. Built
+    /// transposed rather than with a second harness, so that a horizontal
+    /// bar is run by the same assertions as a vertical one instead of by a
+    /// weaker copy of them -- which is what the only-vertical version of
+    /// this left `ScrollBar`'s horizontal arm as for four widgets' worth of
+    /// history: compiled, and covered by nothing.
+    fn init(self: *Harness, axis: Axis, rows: usize, row_h: f32, bar_look: Look) !void {
         self.t = try Tree.init(testing.allocator);
         errdefer self.t.deinit();
+        self.axis = axis;
+        // The container runs across the bar: a vertical bar sits beside its
+        // box in a row, a horizontal one below it in a column. (`Axis` here
+        // is the bar's; the layout engine's is the other one.)
         const row = try self.t.appendChild(self.t.root(), .{
-            .axis = .row,
+            .axis = switch (axis) {
+                .vertical => .row,
+                .horizontal => .col,
+            },
+            .width = .{ .grow = 1 },
             .height = .{ .grow = 1 },
             .align_items = .stretch,
         });
         self.box = try self.t.appendChild(row, .{
-            .axis = .col,
+            .axis = switch (axis) {
+                .vertical => .col,
+                .horizontal => .row,
+            },
             .width = .{ .grow = 1 },
             .height = .{ .grow = 1 },
         });
         self.t.setPaint(self.box, .{ .clip_children = true });
         for (0..rows) |_| {
-            _ = try self.t.appendChild(self.box, .{
-                .height = .{ .fixed = row_h },
-                .flex_shrink = 0,
+            _ = try self.t.appendChild(self.box, switch (axis) {
+                .vertical => .{ .height = .{ .fixed = row_h }, .flex_shrink = 0 },
+                .horizontal => .{ .width = .{ .fixed = row_h }, .flex_shrink = 0 },
             });
         }
-        self.bar = try ScrollBar.init(&self.t, null, row, self.box, .vertical, "", bar_look, .{});
-        try self.t.setStyle(self.t.root(), .{ .axis = .col, .align_items = .stretch });
+        self.bar = try ScrollBar.init(&self.t, null, row, self.box, axis, "", bar_look, .{});
+        try self.t.setStyle(self.t.root(), .{
+            .axis = switch (axis) {
+                .vertical => .col,
+                .horizontal => .row,
+            },
+            .align_items = .stretch,
+        });
     }
 
     fn deinit(self: *Harness) void {
         self.t.deinit();
     }
 
-    /// A point on the bar, `d` units down its track.
+    /// A point on the bar, `d` units along its track.
     fn at(self: *Harness, d: f32) Point {
         const b = self.t.bounds(self.bar.track);
-        return .{ .x = b.x + b.w / 2, .y = b.y + self.bar.look.padding + d };
+        return switch (self.axis) {
+            .vertical => .{ .x = b.x + b.w / 2, .y = b.y + self.bar.look.padding + d },
+            .horizontal => .{ .x = b.x + self.bar.look.padding + d, .y = b.y + b.h / 2 },
+        };
+    }
+
+    /// Where the box is scrolled to, on the bar's axis.
+    fn offset(self: *Harness) f32 {
+        const st = self.t.style(self.box);
+        return switch (self.axis) {
+            .vertical => st.scroll_y,
+            .horizontal => st.scroll_x,
+        };
+    }
+
+    /// Scrolls the box `by` along the bar's axis.
+    fn scrollAlong(self: *Harness, by: f32) !void {
+        _ = switch (self.axis) {
+            .vertical => try self.t.scrollBy(self.box, 0, by),
+            .horizontal => try self.t.scrollBy(self.box, by, 0),
+        };
+    }
+
+    /// What the tree says the box can scroll, on the bar's axis.
+    fn range(self: *Harness) f32 {
+        const r = self.t.scrollRange(self.box);
+        return switch (self.axis) {
+            .vertical => r.h,
+            .horizontal => r.w,
+        };
+    }
+
+    /// The viewport the layout is run at, transposed with the axis, so that
+    /// both directions see the same 200-across-by-260-along box.
+    fn layout(self: *Harness, across: f32, along_len: f32) void {
+        self.t.layout(switch (self.axis) {
+            .vertical => .{ .w = across, .h = along_len },
+            .horizontal => .{ .w = along_len, .h = across },
+        });
     }
 };
 
 test "the bar reads the box it scrolls and does not remember anything" {
-    var h: Harness = undefined;
-    try h.init(20, 26, .{ .padding = 0, .min_thumb = 0 });
-    defer h.deinit();
-    h.t.layout(.{ .w = 200, .h = 260 });
-    _ = h.t.flush();
+    // Both directions, through the same assertions: the arithmetic is
+    // one coordinate's and the harness is built transposed, so a
+    // horizontal bar is not a weaker copy of this test but this test.
+    for ([_]Axis{ .vertical, .horizontal }) |axis| {
+        var h: Harness = undefined;
+        try h.init(axis, 20, 26, .{ .padding = 0, .min_thumb = 0 });
+        defer h.deinit();
+        h.layout(200, 260);
+        _ = h.t.flush();
 
-    // 20 rows of 26 is 520 of content in a 260-high box.
-    const m = h.bar.metrics(&h.t);
-    try testing.expectEqual(@as(f32, 260), m.track);
-    try testing.expectEqual(@as(f32, 130), m.thumb);
-    try testing.expectEqual(@as(f32, 260), m.range);
-    try testing.expectEqual(@as(f32, 0), m.pos);
+        // 20 rows of 26 is 520 of content in a 260-high box.
+        const m = h.bar.metrics(&h.t);
+        try testing.expectEqual(@as(f32, 260), m.track);
+        try testing.expectEqual(@as(f32, 130), m.thumb);
+        try testing.expectEqual(@as(f32, 260), m.range);
+        try testing.expectEqual(@as(f32, 0), m.pos);
 
-    // Scrolled by something that is not this bar -- a wheel, a key -- and
-    // the bar knows, because it never had its own copy to go stale.
-    _ = try h.t.scrollBy(h.box, 0, 260);
-    _ = h.t.flush();
-    const end = h.bar.metrics(&h.t);
-    try testing.expectEqual(@as(f32, 130), end.pos);
-    try testing.expectEqual(end.track, end.pos + end.thumb);
+        // Scrolled by something that is not this bar -- a wheel, a key -- and
+        // the bar knows, because it never had its own copy to go stale.
+        try h.scrollAlong(260);
+        _ = h.t.flush();
+        const end = h.bar.metrics(&h.t);
+        try testing.expectEqual(@as(f32, 130), end.pos);
+        try testing.expectEqual(end.track, end.pos + end.thumb);
+    }
 }
 
 test "the bar's range and the tree's are the same number" {
-    var h: Harness = undefined;
-    try h.init(20, 26, .{ .padding = 0, .min_thumb = 0 });
-    defer h.deinit();
-    h.t.layout(.{ .w = 200, .h = 260 });
-    _ = h.t.flush();
+    // Both directions, through the same assertions: the arithmetic is
+    // one coordinate's and the harness is built transposed, so a
+    // horizontal bar is not a weaker copy of this test but this test.
+    for ([_]Axis{ .vertical, .horizontal }) |axis| {
+        var h: Harness = undefined;
+        try h.init(axis, 20, 26, .{ .padding = 0, .min_thumb = 0 });
+        defer h.deinit();
+        h.layout(200, 260);
+        _ = h.t.flush();
 
-    // `metricsOf` works the range out from the viewport and the content it
-    // is handed, and `Tree.scrollRange` works it out from the tree. They are
-    // the same quantity computed twice, which is why this is asserted rather
-    // than assumed: the accessibility value interface reports the second one
-    // as a scroll bar's maximum, and a screen reader saying 100% a hundred
-    // units before the end would be the symptom.
-    try testing.expectEqual(h.t.scrollRange(h.box).h, h.bar.metrics(&h.t).range);
+        // `metricsOf` works the range out from the viewport and the content it
+        // is handed, and `Tree.scrollRange` works it out from the tree. They are
+        // the same quantity computed twice, which is why this is asserted rather
+        // than assumed: the accessibility value interface reports the second one
+        // as a scroll bar's maximum, and a screen reader saying 100% a hundred
+        // units before the end would be the symptom.
+        try testing.expectEqual(h.range(), h.bar.metrics(&h.t).range);
 
-    // Mid-scroll, and at the end, where an off-by-padding shows.
-    _ = try h.t.scrollBy(h.box, 0, 130);
-    _ = h.t.flush();
-    try testing.expectEqual(h.t.scrollRange(h.box).h, h.bar.metrics(&h.t).range);
-    _ = try h.t.scrollBy(h.box, 0, 10_000);
-    _ = h.t.flush();
-    try testing.expectEqual(h.t.scrollRange(h.box).h, h.bar.metrics(&h.t).range);
-    try testing.expectEqual(h.t.scrollRange(h.box).h, h.t.style(h.box).scroll_y);
+        // Mid-scroll, and at the end, where an off-by-padding shows.
+        try h.scrollAlong(130);
+        _ = h.t.flush();
+        try testing.expectEqual(h.range(), h.bar.metrics(&h.t).range);
+        try h.scrollAlong(10_000);
+        _ = h.t.flush();
+        try testing.expectEqual(h.range(), h.bar.metrics(&h.t).range);
+        try testing.expectEqual(h.range(), h.offset());
 
-    // With padding on the scrolled box, which is where an off-by-padding
-    // would be: both have to take it off the viewport, once.
-    var padded = h.t.style(h.box);
-    padded.padding = 12;
-    try h.t.setStyle(h.box, padded);
-    h.t.layout(.{ .w = 200, .h = 260 });
-    _ = h.t.flush();
-    const r = h.t.scrollRange(h.box).h;
-    try testing.expectEqual(r, h.bar.metrics(&h.t).range);
-    // And it is not the same number as before, so the assertion above is not
-    // passing because the padding went unread by both.
-    try testing.expectEqual(@as(f32, 520 - (260 - 24)), r);
+        // With padding on the scrolled box, which is where an off-by-padding
+        // would be: both have to take it off the viewport, once.
+        var padded = h.t.style(h.box);
+        padded.padding = 12;
+        try h.t.setStyle(h.box, padded);
+        h.layout(200, 260);
+        _ = h.t.flush();
+        const r = h.range();
+        try testing.expectEqual(r, h.bar.metrics(&h.t).range);
+        // And it is not the same number as before, so the assertion above is not
+        // passing because the padding went unread by both.
+        try testing.expectEqual(@as(f32, 520 - (260 - 24)), r);
+    }
 }
 
 test "dragging the thumb scrolls the box, keeping the grabbed point under the pointer" {
-    var h: Harness = undefined;
-    try h.init(20, 26, .{ .padding = 0, .min_thumb = 0 });
-    defer h.deinit();
-    h.t.layout(.{ .w = 200, .h = 260 });
-    _ = try h.bar.refresh(&h.t);
-    _ = h.t.flush();
+    // Both directions, through the same assertions: the arithmetic is
+    // one coordinate's and the harness is built transposed, so a
+    // horizontal bar is not a weaker copy of this test but this test.
+    for ([_]Axis{ .vertical, .horizontal }) |axis| {
+        var h: Harness = undefined;
+        try h.init(axis, 20, 26, .{ .padding = 0, .min_thumb = 0 });
+        defer h.deinit();
+        h.layout(200, 260);
+        _ = try h.bar.refresh(&h.t);
+        _ = h.t.flush();
 
-    // Taken hold of 100 units down a 130-long thumb, which is deliberately
-    // not its middle: a bar that re-centred the thumb on the pointer would
-    // pass every test that grabbed it in the middle.
-    try testing.expect(h.bar.press(&h.t, h.at(100)));
-    try testing.expectEqual(@as(?f32, 100), h.bar.grab);
+        // Taken hold of 100 units down a 130-long thumb, which is deliberately
+        // not its middle: a bar that re-centred the thumb on the pointer would
+        // pass every test that grabbed it in the middle.
+        try testing.expect(h.bar.press(&h.t, h.at(100)));
+        try testing.expectEqual(@as(?f32, 100), h.bar.grab);
 
-    // Pointer 30 further down: the thumb follows by 30, which on a travel of
-    // 130 and a range of 260 is 60 of content.
-    const moved = try h.bar.drag(&h.t, h.at(130));
-    _ = h.t.flush();
-    try testing.expectApproxEqAbs(@as(f32, 60), moved, 0.001);
-    try testing.expectApproxEqAbs(@as(f32, 60), h.t.style(h.box).scroll_y, 0.001);
-    // And the point that was grabbed is still under the pointer.
-    try testing.expectApproxEqAbs(@as(f32, 30), h.bar.metrics(&h.t).pos, 0.001);
+        // Pointer 30 further down: the thumb follows by 30, which on a travel of
+        // 130 and a range of 260 is 60 of content.
+        const moved = try h.bar.drag(&h.t, h.at(130));
+        _ = h.t.flush();
+        try testing.expectApproxEqAbs(@as(f32, 60), moved, 0.001);
+        try testing.expectApproxEqAbs(@as(f32, 60), h.offset(), 0.001);
+        // And the point that was grabbed is still under the pointer.
+        try testing.expectApproxEqAbs(@as(f32, 30), h.bar.metrics(&h.t).pos, 0.001);
 
-    // Dragged far past the end, the box stops at its end and says how much
-    // of the drag it could use.
-    _ = try h.bar.drag(&h.t, h.at(10_000));
-    _ = h.t.flush();
-    try testing.expectApproxEqAbs(@as(f32, 260), h.t.style(h.box).scroll_y, 0.001);
+        // Dragged far past the end, the box stops at its end and says how much
+        // of the drag it could use.
+        _ = try h.bar.drag(&h.t, h.at(10_000));
+        _ = h.t.flush();
+        try testing.expectApproxEqAbs(@as(f32, 260), h.offset(), 0.001);
 
-    h.bar.release();
-    try testing.expect(!h.bar.dragging());
-    // Let go, a pointer that keeps moving scrolls nothing.
-    try testing.expectEqual(@as(f32, 0), try h.bar.drag(&h.t, h.at(0)));
-    try testing.expectApproxEqAbs(@as(f32, 260), h.t.style(h.box).scroll_y, 0.001);
+        h.bar.release();
+        try testing.expect(!h.bar.dragging());
+        // Let go, a pointer that keeps moving scrolls nothing.
+        try testing.expectEqual(@as(f32, 0), try h.bar.drag(&h.t, h.at(0)));
+        try testing.expectApproxEqAbs(@as(f32, 260), h.offset(), 0.001);
+    }
+}
+
+test "a press on the groove pages the box, on whichever axis the bar is" {
+    // `pageFrom` answers the number and four tests already read it; nothing
+    // called `page`, which is the one that moves the box. Breaking its
+    // horizontal arm passed the whole suite until this existed.
+    for ([_]Axis{ .vertical, .horizontal }) |axis| {
+        var h: Harness = undefined;
+        try h.init(axis, 20, 26, .{ .padding = 0, .min_thumb = 0 });
+        defer h.deinit();
+        h.layout(200, 260);
+        _ = h.t.flush();
+
+        // Past the far end of the thumb: one viewport towards the pointer,
+        // and the box has really moved rather than only been asked to.
+        try testing.expectEqual(@as(f32, 260), try h.bar.page(&h.t, h.at(200)));
+        _ = h.t.flush();
+        try testing.expectEqual(@as(f32, 260), h.offset());
+
+        // That put the thumb under the pointer, so a second press there is
+        // on the thumb and pages nothing -- and the end of the content is
+        // also where a bar that kept paging would run past.
+        try testing.expectEqual(@as(f32, 0), try h.bar.page(&h.t, h.at(200)));
+        _ = h.t.flush();
+        try testing.expectEqual(@as(f32, 260), h.offset());
+
+        // And back, which is the arm that moves the offset the other way.
+        try testing.expectEqual(@as(f32, -260), try h.bar.page(&h.t, h.at(0)));
+        _ = h.t.flush();
+        try testing.expectEqual(@as(f32, 0), h.offset());
+    }
 }
 
 test "a press misses the thumb, and on content that fits it grabs nothing" {
-    var h: Harness = undefined;
-    try h.init(20, 26, .{ .padding = 0, .min_thumb = 0 });
-    defer h.deinit();
-    h.t.layout(.{ .w = 200, .h = 260 });
-    _ = h.t.flush();
+    // Both directions, through the same assertions: the arithmetic is
+    // one coordinate's and the harness is built transposed, so a
+    // horizontal bar is not a weaker copy of this test but this test.
+    for ([_]Axis{ .vertical, .horizontal }) |axis| {
+        var h: Harness = undefined;
+        try h.init(axis, 20, 26, .{ .padding = 0, .min_thumb = 0 });
+        defer h.deinit();
+        h.layout(200, 260);
+        _ = h.t.flush();
 
-    // The thumb is the top half, so the bottom half is groove.
-    try testing.expect(!h.bar.press(&h.t, h.at(200)));
-    try testing.expectEqual(@as(?f32, null), h.bar.grab);
-    try testing.expectEqual(@as(f32, 260), h.bar.pageFrom(&h.t, h.at(200)));
-    try testing.expectEqual(@as(f32, 0), h.bar.pageFrom(&h.t, h.at(60)));
+        // The thumb is the top half, so the bottom half is groove.
+        try testing.expect(!h.bar.press(&h.t, h.at(200)));
+        try testing.expectEqual(@as(?f32, null), h.bar.grab);
+        try testing.expectEqual(@as(f32, 260), h.bar.pageFrom(&h.t, h.at(200)));
+        try testing.expectEqual(@as(f32, 0), h.bar.pageFrom(&h.t, h.at(60)));
 
-    // Tall enough for all of it: nothing to grab and nothing to page.
-    h.t.layout(.{ .w = 200, .h = 600 });
-    try testing.expect(!h.bar.metrics(&h.t).needed());
-    try testing.expect(!h.bar.press(&h.t, h.at(100)));
-    try testing.expectEqual(@as(f32, 0), h.bar.pageFrom(&h.t, h.at(100)));
+        // Tall enough for all of it: nothing to grab and nothing to page.
+        h.layout(200, 600);
+        try testing.expect(!h.bar.metrics(&h.t).needed());
+        try testing.expect(!h.bar.press(&h.t, h.at(100)));
+        try testing.expectEqual(@as(f32, 0), h.bar.pageFrom(&h.t, h.at(100)));
+    }
 }
 
 test "a frame that scrolled nothing writes nothing" {
-    var h: Harness = undefined;
-    try h.init(20, 26, .{});
-    defer h.deinit();
-    h.t.layout(.{ .w = 200, .h = 260 });
-    _ = h.t.flush();
+    // Both directions, through the same assertions: the arithmetic is
+    // one coordinate's and the harness is built transposed, so a
+    // horizontal bar is not a weaker copy of this test but this test.
+    for ([_]Axis{ .vertical, .horizontal }) |axis| {
+        var h: Harness = undefined;
+        try h.init(axis, 20, 26, .{});
+        defer h.deinit();
+        h.layout(200, 260);
+        _ = h.t.flush();
 
-    // Sizing and moving the thumb are layout inputs, unlike the check box's
-    // mark, so the first refresh really does cost a reposition.
-    try testing.expect(try h.bar.refresh(&h.t));
-    try testing.expect(h.t.flush().total() > 0);
+        // Sizing and moving the thumb are layout inputs, unlike the check box's
+        // mark, so the first refresh really does cost a reposition.
+        try testing.expect(try h.bar.refresh(&h.t));
+        try testing.expect(h.t.flush().total() > 0);
 
-    // Asked again with nothing changed: no write, and so no layout.
-    try testing.expect(!try h.bar.refresh(&h.t));
-    try testing.expectEqual(@as(u32, 0), h.t.flush().total());
+        // Asked again with nothing changed: no write, and so no layout.
+        try testing.expect(!try h.bar.refresh(&h.t));
+        try testing.expectEqual(@as(u32, 0), h.t.flush().total());
 
-    // A hover is a colour and still only one write.
-    h.bar.setHovered(true);
-    try testing.expect(try h.bar.refresh(&h.t));
-    try testing.expect(!try h.bar.refresh(&h.t));
-    try testing.expectEqual(h.bar.look.thumb_hovered, h.t.paint(h.bar.thumb).background);
-    h.bar.grab = 4;
-    try testing.expect(try h.bar.refresh(&h.t));
-    try testing.expectEqual(h.bar.look.thumb_dragged, h.t.paint(h.bar.thumb).background);
+        // A hover is a colour and still only one write.
+        h.bar.setHovered(true);
+        try testing.expect(try h.bar.refresh(&h.t));
+        try testing.expect(!try h.bar.refresh(&h.t));
+        try testing.expectEqual(h.bar.look.thumb_hovered, h.t.paint(h.bar.thumb).background);
+        h.bar.grab = 4;
+        try testing.expect(try h.bar.refresh(&h.t));
+        try testing.expectEqual(h.bar.look.thumb_dragged, h.t.paint(h.bar.thumb).background);
+    }
 }
 
 test "a horizontal bar is the same arithmetic on the other coordinate" {

@@ -12,7 +12,7 @@ A declarative GPU UI toolkit for Zig.
 > combo box. Expect the API to change without notice.
 
 ```sh
-zig build test                           # 322 tests, no platform dependencies
+zig build test                           # 324 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 36 tests, needs a font installed
@@ -2930,11 +2930,119 @@ be checked by name in a way an enum value cannot. Guessing it would put a
 number on the wire that nothing here can falsify, which is the one thing
 this file is not for. It stays unwritten and named.
 
-**No rendered image shows a horizontal bar yet.** The probe draws nothing:
-it builds a tree, answers a bus and exits. Giving the window demo real
-horizontal overflow means twenty rows wider than their panel and a bar below
-them, which moves every pixel the `--focus` scripts and the GPU diff are
-written against. That is its own commit.
+## A bar you can see and drag, on the other axis
+
+The chapter above ended by saying no rendered image here showed a horizontal
+bar, and that giving the window demo real horizontal overflow would move
+every pixel the `--focus` scripts and the GPU diff are written against. This
+is that.
+
+![the demo's file list, scrolled to its right edge, showing a date column and
+the thumb at the end of its track](docs/demo-scrolled.png)
+
+The list's rows are 844 units wide in a 636-unit viewport, and the width is
+not arbitrary: the name and the size end exactly at the right edge, and the
+date after them is the part you scroll to. That is a file list's shape, and
+it is the reason a horizontal bar exists at all — not an empty gutter added
+so a widget would have something to do.
+
+The row's accessible name is all three: `'Hàng thứ 1 — tiếng Việt đã được
+tạo hình, 37 KB, 12 tháng 11, 07:00'`. A screen reader reads what the row
+says, not what happens to be on screen, so the column the bar exists to
+reach is in the name whether or not anything has scrolled.
+
+### Two bars over one box, which is what the states were for
+
+The previous commit sent `horizontal` and `vertical` because AT-SPI has one
+`scroll bar` role and a client could not otherwise tell two bars apart. There
+were not two bars. There are now, over the same element, with the same role
+**and the same name**, so the states are the only thing between them.
+Measured on the running window through Orca's own code:
+
+```
+2 objects carry the value interface; what Orca reads:
+  scroll bar 'Danh sách': min=0.0 max=436.86 cur=0.0
+      Orca calls it 'vertical scroll bar'    horizontal=False vertical=True
+  scroll bar 'Danh sách': min=0.0 max=208.0 cur=0.0
+      Orca calls it 'horizontal scroll bar'  horizontal=True  vertical=False
+```
+
+208 is 844 − 636, which is the arithmetic in the paragraph above arriving on
+a bus. The tree is 135 nodes, up from 114, and the `scroll pane` now holds
+three children rather than two:
+
+```
+    scroll pane: ''
+      list: 'Danh sách'
+      scroll bar: 'Danh sách'
+      scroll bar: 'Danh sách'
+```
+
+The pane moved up a level for that — it was registered on the row holding the
+box and the vertical bar, and the horizontal one is not in that row. The
+windowless walk has a line for it, because registration order *is* the tree
+and nothing else would have failed.
+
+### The corner belongs to neither of them
+
+`attach` gives a horizontal bar `grow = 1`, so dropped straight into the
+column it ran the full width — under the vertical bar's track, where the two
+overlap. Measured rather than noticed by eye: the track came out 668 wide
+against the list's 652.
+
+It gets a row of its own with an empty square after it. That is what every
+toolkit that draws both bars does, and here it also makes the routing
+trivial: the two never overlap, so at most one of them contains the element
+under the pointer and the order the loop offers them in cannot matter. A
+check presses the corner and requires that neither bar takes it.
+
+### The axis is decided once, where it is a field
+
+`pointerToBar` used to end a press on the groove with `t.scrollBy(list_panel,
+0, page)`. With two bars that line has to ask which of `scrollBy`'s two
+arguments to move, and a caller that got it the wrong way round would page
+the list sideways with nothing looking broken until it did. So `ScrollBar`
+grew `page`, beside `drag`, which does the scroll on its own axis; the demo
+calls it and decides nothing.
+
+`pageFrom` stays, because it is the same question without the scroll and four
+tests read it. That is also how `page` was found to be covered by nothing:
+breaking its horizontal arm passed all 323 tests. It has its own test now,
+and breaking the arm fails it.
+
+### Both directions through the same assertions
+
+`ScrollBar`'s test harness built a vertical bar and nothing else, which is
+what left the horizontal arm compiled and unrun for four widgets' worth of
+history. It is built transposed now and every test runs over both axes, so a
+horizontal bar is not a weaker copy of those tests but those tests.
+
+Three of the four ways to break the horizontal arm were already caught by
+that change alone — `drag` moving `y`, `metrics` reading the wrong extent,
+`along` taking the wrong coordinate. The fourth was `page`, which nothing
+called.
+
+The demo's walk gains the part the unit tests cannot have: the routing with
+two bars to choose between. A press on the horizontal thumb is taken *by it*
+and not by the vertical one; dragging it moves `scroll_x` and leaves
+`scroll_y` alone to within a hundredth; a press on its groove pages by one
+viewport **width**, which is not the same number as the height and would pass
+any check that only asked whether something moved.
+
+### What this cost, and what it did not
+
+The images in `docs/` are drawn again. A line in the list of what is not done
+said they still showed full hinting and were deliberately left alone, because
+they are drawn differently on each machine anyway — that was a reasoned call
+about a *rendering* change, and a layout change is a different matter: an
+interface that no longer exists is not a screenshot of anything. So they are
+current, and they now carry this machine's fontconfig (slight hinting, RGB
+subpixel) along with the bar. That line is corrected where it stands.
+
+The Tab order did not move: neither bar is a stop, and the twenty date labels
+are static text. `--focus` walks the same four controls in the same order,
+and the GPU still agrees with the software reference to within one unit of
+255 over all 504 000 pixels.
 
 ## Forty labels in a row, and the shape that makes them a list
 
@@ -4923,11 +5031,15 @@ clients.
 - Subpixel text on a translucent background. The dual-source blend gives
   the destination's alpha the largest of the three coverages, which is
   right over an opaque window and a guess over anything else.
-- The images in `docs/` other than the Retina capture still show full
-  hinting and grey text. They are drawn differently on each machine anyway,
-  with different fonts installed and, on Linux, subpixel text, so they were
-  not drawn again here. The Retina capture also shows whatever the real
-  pointer hovers over when it is taken.
+- ~~The images in `docs/` other than the Retina capture still show full
+  hinting and grey text.~~ They were drawn again two commits later, because
+  the demo's layout changed and a screenshot of an interface that no longer
+  exists is not a screenshot of anything. The reason they had been left — a
+  rendering change alone is not worth the churn, since they come out
+  differently on each machine — still holds, and is now a property of the
+  files in the repository: they carry this machine's fontconfig, slight
+  hinting and RGB subpixel. The Retina capture is still from the Mac, and
+  also shows whatever the real pointer hovers over when it is taken.
 - `Window.settleScale`'s two other endings. A compositor that offers
   fractional scaling but sends no scale once the window is shown, and one
   that shows nothing within half a second, were never met here. sway sends
