@@ -11,18 +11,15 @@ const ui = @import("zig-uikit");
 
 pub const Error = error{
     OutOfMemory,
-    /// The atlas has no room left.
-    ///
-    /// Not recoverable from inside here, and that is a design statement rather
-    /// than a shortcut. Growing the atlas moves every glyph already in it, so
-    /// every texel coordinate cached on every element in the tree becomes
-    /// wrong -- which means growth needs a re-shape pass over the whole tree,
-    /// driven by whatever owns both. Eviction has the same problem plus a
-    /// policy question. Both belong to the layer that owns the tree, and
-    /// failing loudly here is what keeps that decision from being made by
-    /// accident.
+    /// The atlas has no room left, and is already as large as it may grow
+    /// (`max_side` on both sides).
     AtlasFull,
 };
+
+/// The largest an atlas grows to on either side. Every desktop GPU this runs
+/// on samples 8192-texel images -- Vulkan guarantees 4096 and the drivers
+/// here offer 16384 -- and 64 MB of coverage is more text than a window has.
+pub const max_side: u16 = 8192;
 
 /// A rectangle in atlas texels. `u16` because an atlas larger than 65535 on a
 /// side exceeds `maxImageDimension2D` on every GPU this will run on.
@@ -59,6 +56,10 @@ pub const Atlas = struct {
     shelf_x: u16 = 0,
     shelf_y: u16 = 0,
     shelf_h: u16 = 0,
+    /// The column the shelves are in: the whole atlas until it has grown as
+    /// tall as it may, then each new strip added on the right.
+    col_x: u16 = 0,
+    col_w: u16 = 0,
 
     /// Texels actually handed out, for reporting how full the atlas is.
     used: u32 = 0,
@@ -73,12 +74,18 @@ pub const Atlas = struct {
     /// font has already rasterised changes nothing and uploads nothing.
     generation: u32 = 0,
 
+    /// Times the atlas has grown, for reporting.
+    grown: u32 = 0,
+    /// The largest it may grow to on either side: `max_side`, or less for a
+    /// test that wants to see the end.
+    max: u16 = max_side,
+
     pub fn init(gpa: Allocator, w: u16, h: u16) Error!Atlas {
         const pixels = try gpa.alloc(u8, @as(usize, w) * h);
         // Zero is "no coverage", so an empty atlas is a transparent one and a
         // slot nothing was blitted into draws nothing rather than garbage.
         @memset(pixels, 0);
-        return .{ .gpa = gpa, .pixels = pixels, .w = w, .h = h };
+        return .{ .gpa = gpa, .pixels = pixels, .w = w, .h = h, .col_w = w };
     }
 
     pub fn deinit(self: *Atlas) void {
@@ -106,14 +113,29 @@ pub const Atlas = struct {
             // caret position back to a byte offset.
             return .{ .u0 = 0, .v0 = 0, .u1 = 0, .v1 = 0 };
         }
-        if (w > self.w) return Error.AtlasFull;
+        // Wider than the column: a new column, wide enough, to the right.
+        if (w > self.col_w) try self.newColumn(w);
 
-        if (@as(u32, self.shelf_x) + w > self.w) {
-            self.shelf_y += self.shelf_h;
-            self.shelf_x = 0;
-            self.shelf_h = 0;
+        while (true) {
+            if (@as(u32, self.shelf_x) + w <= @as(u32, self.col_x) + self.col_w) {
+                // Beside the last glyph on the current shelf, which grows to
+                // the tallest glyph on it.
+                if (@as(u32, self.shelf_y) + h <= self.h) break;
+            } else if (@as(u32, self.shelf_y) + self.shelf_h + h <= self.h) {
+                self.shelf_y += self.shelf_h;
+                self.shelf_x = self.col_x;
+                self.shelf_h = 0;
+                break;
+            }
+            // No room. Taller first: the column goes on down, every shelf
+            // in it as wide as before, and nothing is wasted. At the tallest
+            // the atlas may be, a new column to the right, from the top.
+            // Widening instead and carrying on along the current shelf
+            // leaves the right of every shelf above it empty: measured, the
+            // demo grown from 64 texels that way was 14% full at 512x1024,
+            // where columns leave it as full as it was before growing.
+            if (self.h < self.max) try self.grow(self.w, self.h *| 2) else try self.newColumn(w);
         }
-        if (@as(u32, self.shelf_y) + h > self.h) return Error.AtlasFull;
 
         const slot: Slot = .{
             .u0 = self.shelf_x,
@@ -138,6 +160,48 @@ pub const Atlas = struct {
             const from = row * src_stride;
             @memcpy(self.pixels[dst..][0..w], src[from..][0..w]);
         }
+    }
+
+    /// Widens the atlas by a column at least `min_w` wide -- doubling it, or
+    /// more for a glyph wider than that -- and starts packing at its top.
+    fn newColumn(self: *Atlas, min_w: u16) Error!void {
+        const old_w = self.w;
+        const want = @max(@as(u32, old_w) * 2, @as(u32, old_w) + min_w);
+        if (@min(want, self.max) - @as(u32, old_w) < min_w) return Error.AtlasFull;
+        try self.grow(want, self.h);
+        self.col_x = old_w;
+        self.col_w = self.w - old_w;
+        self.shelf_x = self.col_x;
+        self.shelf_y = 0;
+        self.shelf_h = 0;
+    }
+
+    /// Makes the atlas `nw` by `nh`, larger in either or both, keeping every
+    /// texel at the coordinates it had.
+    ///
+    /// That is the whole reason growth is safe here: a glyph is addressed in
+    /// texels, not in fractions of the atlas, so a run shaped before the atlas
+    /// grew, and copied into the tree, still points at its own coverage
+    /// afterwards. Nothing is re-shaped and nothing is repacked. Rows added
+    /// below are a longer buffer with the same stride; columns added to the
+    /// right are a new stride, every row copied across. The GPU learns of it
+    /// from `generation`, like any other change, and makes a texture of the
+    /// new size.
+    fn grow(self: *Atlas, want_w: u32, want_h: u32) Error!void {
+        const nw: u16 = @intCast(@min(want_w, self.max));
+        const nh: u16 = @intCast(@min(want_h, self.max));
+        if (nw == self.w and nh == self.h) return Error.AtlasFull;
+        const pixels = try self.gpa.alloc(u8, @as(usize, nw) * nh);
+        @memset(pixels, 0);
+        for (0..self.h) |row| {
+            @memcpy(pixels[row * nw ..][0..self.w], self.pixels[row * self.w ..][0..self.w]);
+        }
+        self.gpa.free(self.pixels);
+        self.pixels = pixels;
+        self.w = nw;
+        self.h = nh;
+        self.grown += 1;
+        self.generation += 1;
     }
 
     pub fn fillRatio(self: *const Atlas) f32 {
@@ -168,13 +232,86 @@ test "shelves advance across and then down" {
     try testing.expectEqual(@as(u16, 8), s3.v0);
 }
 
-test "running out is an error, not a wrap" {
+fn fill(a: *Atlas, slot: Slot, base: u8) void {
+    var src: [256]u8 = undefined;
+    for (&src, 0..) |*b, i| b.* = base +% @as(u8, @truncate(i));
+    a.blit(slot, &src, slot.width());
+}
+
+fn same(a: *const Atlas, slot: Slot, base: u8) bool {
+    var i: usize = 0;
+    for (slot.v0..slot.v1) |v| for (slot.u0..slot.u1) |u| {
+        if (a.view().at(@intCast(u), @intCast(v)) != base +% @as(u8, @truncate(i))) return false;
+        i += 1;
+    };
+    return true;
+}
+
+test "running out adds rows below, and every texel stays where it was" {
     var a = try Atlas.init(testing.allocator, 8, 8);
     defer a.deinit();
+    const first = try a.reserve(8, 8);
+    fill(&a, first, 1);
+    const gen = a.generation;
+    const next = try a.reserve(3, 2);
+    try testing.expectEqual(@as(u16, 8), a.w);
+    try testing.expectEqual(@as(u16, 16), a.h);
+    try testing.expectEqual(@as(u16, 8), next.v0);
+    try testing.expect(a.generation > gen);
+    try testing.expectEqual(@as(u32, 1), a.grown);
+    // The first glyph's coverage, at the coordinates a run already holds.
+    try testing.expect(same(&a, first, 1));
+}
+
+test "a glyph wider than the atlas gets a column of its own, every row copied across" {
+    var a = try Atlas.init(testing.allocator, 8, 8);
+    defer a.deinit();
+    const s1 = try a.reserve(3, 2);
+    const s2 = try a.reserve(4, 3);
+    fill(&a, s1, 10);
+    fill(&a, s2, 100);
+    const wide = try a.reserve(20, 1);
+    // 8 + 20 wide, the glyph at the top of the new column.
+    try testing.expectEqual(@as(u16, 28), a.w);
+    try testing.expectEqual(@as(u16, 8), a.h);
+    try testing.expectEqual(@as(u16, 8), wide.u0);
+    try testing.expectEqual(@as(u16, 0), wide.v0);
+    try testing.expect(same(&a, s1, 10));
+    try testing.expect(same(&a, s2, 100));
+    // And what is right of the old width is empty, not the next row.
+    try testing.expectEqual(@as(u8, 0), a.view().at(8, 1));
+}
+
+test "at the tallest it may be, a new column starts at the top on the right" {
+    var a = try Atlas.init(testing.allocator, 8, 8);
+    defer a.deinit();
+    a.max = 16;
     _ = try a.reserve(8, 8);
+    _ = try a.reserve(8, 8); // rows below: 8x16
+    try testing.expectEqual(@as(u16, 16), a.h);
+    const s = try a.reserve(4, 4);
+    try testing.expectEqual(@as(u16, 16), a.w);
+    try testing.expectEqual(@as(u16, 16), a.h);
+    try testing.expectEqual(@as(u16, 8), s.u0);
+    try testing.expectEqual(@as(u16, 0), s.v0);
+    // The column packs down as the first did.
+    const t = try a.reserve(4, 4);
+    try testing.expectEqual(@as(u16, 12), t.u0);
+    const u = try a.reserve(8, 4);
+    try testing.expectEqual(@as(u16, 8), u.u0);
+    try testing.expectEqual(@as(u16, 4), u.v0);
+}
+
+test "growth stops at the largest side, and only then is it full" {
+    var a = try Atlas.init(testing.allocator, 8, 8);
+    defer a.deinit();
+    a.max = 16;
+    for (0..4) |_| _ = try a.reserve(8, 8);
+    try testing.expectEqual(@as(u16, 16), a.w);
+    try testing.expectEqual(@as(u16, 16), a.h);
+    try testing.expectEqual(@as(u32, 16 * 16), a.used);
     try testing.expectError(Error.AtlasFull, a.reserve(1, 1));
-    // Wider than the atlas can never fit on any shelf.
-    try testing.expectError(Error.AtlasFull, a.reserve(9, 1));
+    try testing.expectError(Error.AtlasFull, a.reserve(17, 1));
 }
 
 test "an empty glyph takes no space and still gets a slot" {

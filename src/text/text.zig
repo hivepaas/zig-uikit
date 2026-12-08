@@ -1932,6 +1932,43 @@ test "a glyph is drawn within an eighth of a pixel of its pen, not a half" {
     }
 }
 
+test "an atlas that grows under a run leaves the run pointing at its own glyphs" {
+    var lib = try Library.init();
+    defer lib.deinit();
+    var font = try openSans(&lib, testing.allocator);
+    defer font.deinit();
+    var small = try Atlas.init(testing.allocator, 32, 32);
+    defer small.deinit();
+    var big = try Atlas.init(testing.allocator, 2048, 512);
+    defer big.deinit();
+
+    // Shaped into a 32x32 atlas and kept, as `Tree.setText` keeps a run.
+    const first = try font.shape(&small, "Hello");
+    const kept = try testing.allocator.dupe(ui.Glyph, first.glyphs);
+    defer testing.allocator.free(kept);
+    const w0 = small.w;
+    const h0 = small.h;
+    // Enough new glyphs, at four steps each, to outgrow it several times.
+    _ = try font.shape(&small, "The quick brown fox jumps over the lazy dog, 0123456789 ÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚÝàáâãèéêìíòóôõùúýĂăĐđƠơƯư");
+    try testing.expect(small.grown > 0);
+    try testing.expect(@as(u32, small.w) * small.h > @as(u32, w0) * h0);
+
+    // The same five glyphs drawn into an atlas that never had to grow.
+    var fresh = try lib.open(testing.allocator, "sans", 15);
+    defer fresh.deinit();
+    const want = try fresh.shape(&big, "Hello");
+    for (kept, want.glyphs) |g, h| {
+        try testing.expectEqual(h.u1 - h.u0, g.u1 - g.u0);
+        try testing.expectEqual(h.v1 - h.v0, g.v1 - g.v0);
+        for (0..g.v1 - g.v0) |y| for (0..g.u1 - g.u0) |x| {
+            try testing.expectEqual(
+                big.view().at(@intCast(h.u0 + x), @intCast(h.v0 + y)),
+                small.view().at(@intCast(g.u0 + x), @intCast(g.v0 + y)),
+            );
+        };
+    }
+}
+
 test "a character no font has is counted, not hidden" {
     var lib = try Library.init();
     defer lib.deinit();

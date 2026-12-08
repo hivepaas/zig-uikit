@@ -71,6 +71,12 @@ pub var editable: ?ui.TextField = null;
 pub var ui_shaper: text.FontShaper = undefined;
 
 /// The clipped list, for the demo tools that scroll it without a pointer.
+/// The side the atlas starts at, when not the default: the window demos'
+/// `--atlas`, which starts it small so that it has to grow -- while the
+/// interface is built, and again in the middle of a run when typing brings
+/// glyphs it has not drawn yet.
+pub var atlas_side: ?u16 = null;
+
 pub var list_panel: Index = std.math.maxInt(Index);
 /// Its scroll bar. It keeps no scroll position of its own -- it is a view of
 /// `list_panel`'s -- so the tools that scroll with the wheel or with a key
@@ -483,7 +489,7 @@ pub const Fonts = struct {
     /// device size, so the atlas grows with the square of the scale.
     pub fn initScaled(gpa: std.mem.Allocator, scale: f32) !Fonts {
         var lib = try text.Library.init();
-        const side: u16 = @intFromFloat(512 * @ceil(scale));
+        const side: u16 = atlas_side orelse @intFromFloat(512 * @ceil(scale));
         return .{
             .lib = lib,
             .ui = try lib.openScaled(gpa, "sans", 13, scale),

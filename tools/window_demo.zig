@@ -540,6 +540,8 @@ const WheelStep = struct {
     },
     /// The list's offset after the step, or null for the end of it.
     expect: ?f32,
+    /// Its offset on the other axis.
+    expect_x: f32 = 0,
     /// How near: a fling is summed over a frame-dependent number of steps
     /// in f32, so it arrives within a hundredth rather than exactly.
     within: f32 = 1e-4,
@@ -557,7 +559,9 @@ const wheel_steps = [_]WheelStep{
     // there is no fling.
     .{ .what = "two fingers on a touchpad, in fractions of a unit, held still, then lifted", .act = .{ .swipe = .{ .d = &.{ 2.5, 3.75, 0.25, 1.0 / 256.0 }, .rest_ms = 200 } }, .expect = 51.5 + 1.0 / 256.0 },
     .{ .what = "the wheel over the OK button, where nothing scrolls", .over = .button, .act = .{ .wheel = 2 }, .expect = 51.5 + 1.0 / 256.0 },
-    .{ .what = "sideways over the list, which has nothing to the side", .act = .{ .sideways = 2 }, .expect = 51.5 + 1.0 / 256.0 },
+    // The list's rows are wider than it now, with a bar on the other axis.
+    .{ .what = "sideways over the list, which scrolls it on the other axis", .act = .{ .sideways = 2 }, .expect = 51.5 + 1.0 / 256.0, .expect_x = 30 },
+    .{ .what = "and sideways back", .act = .{ .sideways = -2 }, .expect = 51.5 + 1.0 / 256.0 },
     // 5 units every 10 ms is 500 a second at the lift, which carries on for
     // 0.325 s * (500 - 10): 159.25 units past the fingers' 25.
     .{ .what = "a flick, lifted while moving, which carries on", .act = .{ .swipe = .{ .d = &.{ 5, 5, 5, 5, 5 }, .every_ms = 10, .rest_ms = 5 } }, .expect = 51.5 + 1.0 / 256.0 + 25 + 159.25, .within = 0.01 },
@@ -748,6 +752,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // Draws the first frame at the scale the outputs suggest, as before
         // `Window.settleScale`, and rebuilds when the fractional one comes.
         if (std.mem.eql(u8, a, "--no-settle")) settle = false;
+        // `--atlas N`: start the glyph atlas N texels a side, so that it
+        // grows while the interface is built and again while `--type` types.
+        if (std.mem.eql(u8, a, "--atlas")) demo.atlas_side = try std.fmt.parseInt(u16, args.next() orelse return error.AtlasNeedsASide, 10);
     }
     // With `--virtual`, `--scroll` is a script through the compositor, each
     // step checked, rather than a count of steps fed to the window.
@@ -1409,16 +1416,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 const end = t.scrollExtent(demo.list_panel).h - (lb.h - pad * 2);
                 const want_y = st.expect orelse end;
                 const want_target: ui.Index = if (st.over == .list) demo.list_panel else 0;
-                const ok = @abs(list_style.scroll_y - want_y) < st.within and list_style.scroll_x == 0 and
+                const ok = @abs(list_style.scroll_y - want_y) < st.within and list_style.scroll_x == st.expect_x and
                     fling_stops - fling_stops_before == @intFromBool(st.ends_fling) and
                     got.axes - wheel_sent.axes == want_axes and
                     got.notches - wheel_sent.notches == want_notches and
                     got.stops - wheel_sent.stops == want_stops and
                     wheel_target == want_target;
                 if (!ok) wheel_wrong += 1;
-                std.debug.print("  {s} -- {s}: at {d}, want {d}; {d} axis, {d} discrete, {d} stop events; given to {s}\n", .{
+                std.debug.print("  {s} -- {s}: at {d}, want {d}; across {d}, want {d}; {d} axis, {d} discrete, {d} stop events; given to {s}\n", .{
                     st.what,                      if (ok) "ok" else "WRONG",
                     list_style.scroll_y,          want_y,
+                    list_style.scroll_x,          st.expect_x,
                     got.axes - wheel_sent.axes,   got.notches - wheel_sent.notches,
                     got.stops - wheel_sent.stops, if (wheel_target == demo.list_panel) "the list" else if (wheel_target == 0) "nothing" else if (wheel_target == unset) "(no wheel arrived)" else "another box",
                 });
@@ -1972,6 +1980,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     if (frames == 0) return;
+    if (fonts.atlas.grown > 0) std.debug.print(
+        "\nthe glyph atlas grew {d} times, to {d}x{d}, {d:.0}% full\n",
+        .{ fonts.atlas.grown, fonts.atlas.w, fonts.atlas.h, fonts.atlas.fillRatio() * 100 },
+    );
     if (win.scale_changes > 0 or rebuilds > 0) std.debug.print(
         "\nthe scale changed {d} times, to {d} last (from {s}); the tree was rebuilt for it {d} times\n",
         .{ win.scale_changes, win.scale, @tagName(win.scale_source), rebuilds },

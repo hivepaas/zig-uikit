@@ -836,6 +836,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     _ = args.next();
     while (args.next()) |a| {
         if (std.mem.eql(u8, a, "--capture")) capture = true;
+        // As in window_demo.zig: the atlas starts N texels a side and grows.
+        if (std.mem.eql(u8, a, "--atlas")) demo.atlas_side = try std.fmt.parseInt(u16, args.next() orelse return error.AtlasNeedsASide, 10);
         if (std.mem.eql(u8, a, "--sweep")) sweep = 180;
         if (std.mem.eql(u8, a, "--type")) type_test = true;
         if (std.mem.eql(u8, a, "--telex")) telex = true;
@@ -1729,6 +1731,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     if (frames == 0) return;
+    if (fonts.atlas.grown > 0) std.debug.print(
+        "\nthe glyph atlas grew {d} times, to {d}x{d}, {d:.0}% full\n",
+        .{ fonts.atlas.grown, fonts.atlas.w, fonts.atlas.h, fonts.atlas.fillRatio() * 100 },
+    );
     const elapsed_s = @as(f64, @floatFromInt(nowNs() - started)) / 1e9;
     std.debug.print(
         \\

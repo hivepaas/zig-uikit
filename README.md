@@ -15,7 +15,7 @@ A declarative GPU UI toolkit for Zig.
 zig build test                           # 327 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
-zig build test-text                      # 36 tests, needs a font installed
+zig build test-text                      # 40 tests, needs a font installed
 zig build test-input                     # 24 tests, needs xkbcommon and a layout
 zig build check-macos                    # type-checks the macOS sources, from Linux
 zig build test-gpu                       # Vulkan: 12 tests; Metal: 12 tests
@@ -267,7 +267,7 @@ discovered later.
 
 ## Text
 
-`zig build test-text` — 36 tests, and they need a font installed, which is why
+`zig build test-text` — 40 tests, and they need a font installed, which is why
 they are not in `zig build test`.
 
 **HarfBuzz is in the first slice of text, not a later one.** The tempting
@@ -374,11 +374,10 @@ glyphs**. A gutter exists to stop a filtered sampler reading a neighbour's
 texels; nothing here filters, so there is nothing for it to prevent. Exact
 texel addressing pays for itself twice: crisp text, and a denser atlas.
 
-Running out of atlas is `error.AtlasFull` and not a growth. Growing moves every
-glyph, so every texel coordinate cached on every element becomes wrong, which
-means growth needs a re-shape pass over the whole tree — a decision that
-belongs to whatever owns the tree, and failing loudly is what stops it being
-made by accident.
+Running out of atlas used to be `error.AtlasFull`, on the grounds that
+growing would move every glyph and so need a re-shape pass over the whole
+tree. That was true of an atlas addressed in fractions of its size, not of
+this one. Now it grows, and nothing moves: see "An atlas that grows".
 
 ### A font's line height is not its ascent plus its descent
 
@@ -1007,6 +1006,61 @@ purpose.
 
 Not a defect of the step, and the step is unchanged. It is a claim that
 needed rewriting, found by running the suite rather than by reading it.
+
+### An atlas that grows
+
+Subpixel text and quarter-pixel steps made glyphs cost more atlas space. An
+LCD glyph is three texels a pixel, and each glyph can be drawn at four steps.
+On Linux the demo filled 27.4% of its 512x512 atlas at scale 1, against
+7.8% for the same text in grey. A full atlas used to mean `AtlasFull` and
+text that stopped updating.
+
+**It grows now, and no glyph moves.** A glyph is addressed in texels, not in
+fractions of the atlas, so a run shaped before the atlas grew, and copied
+into the tree, still points at its own coverage afterwards. Nothing is
+re-shaped and nothing is repacked:
+
+- Rows are added below first, by doubling the height. The buffer gets longer
+  with the same stride, and every shelf keeps its width.
+- At the largest height (`max_side`, 8192), a **new column** is added on the
+  right, twice the width or wide enough for the glyph, and shelves start
+  again at its top.
+- A glyph wider than the column gets a column of its own.
+
+The GPU learns of the change from `generation`, like any other change, and
+both renderers already make a texture of the new size. Only at 8192 on both
+sides is the atlas full.
+
+Columns were the second attempt. The first doubled whichever side was
+shorter, to keep the atlas square, and carried on along the current shelf
+when it widened. That left the right of every shelf above empty: the demo,
+started at 64 texels, ended 14% full at 512x1024. With columns it ends 57%
+full at 64x2048, as full as it was before growing.
+
+The demos take `--atlas N` to start the atlas at N texels a side.
+
+- **Linux, under sway.** `--atlas 64 --type --capture` grows it five times
+  at 1 and seven times at 1.5, including while `--type` types, with five
+  or six re-uploads mid-run. The presented frame still matches the reference
+  within 2, and sway's copy of the output matches it to the pixel.
+- **Mac.** The Retina window grows it five times, to 64x2048, and matches
+  the reference within 1.
+
+`test-text` adds four atlas tests: rows added below with every texel kept, a
+column for a glyph wider than the atlas with every row copied across, a new
+column at full height, and full only at the largest side. It also has one
+with a real font: "Hello" is shaped into a 32x32 atlas and kept, a
+paragraph is shaped after it and the atlas grows several times, and the
+five glyphs are then compared texel for texel with the same word drawn into
+an atlas that never grew. Copying rows with the new stride fails the column
+test, and never growing fails all five.
+
+One thing found along the way, not caused by this. The wheel script's
+"sideways over the list, which has nothing to the side" had been failing
+since the list began scrolling on both axes (`02b4eff`, `074d263`): 7 of 12
+steps were wrong at HEAD, all after that step, because the list was 30 units
+along. The step now expects 30 across, and a step back brings it to 0.
+Thirteen steps pass at all five scales.
 
 ### Font fallback, and what a missing glyph looked like before it
 
@@ -4175,6 +4229,7 @@ at 1.
   two fingers on a touchpad, in fractions of a unit -- ok: at 51.503906, want 51.503906; 4 axis, 0 discrete, 1 stop events; given to the list
   the wheel over the OK button, where nothing scrolls -- ok: at 51.503906, want 51.503906; 2 axis, 2 discrete, 0 stop events; given to nothing
   sideways over the list, which has nothing to the side -- ok: at 51.503906, want 51.503906; 2 axis, 2 discrete, 0 stop events; given to the list
+  (since the list scrolls on both axes: "sideways ... scrolls it on the other axis", across 30, and "and sideways back")
   far past the end -- ok: at 429, want 429; 300 axis, 300 discrete, 0 stop events; given to the list
   and far back past the top -- ok: at 0, want 0; 400 axis, 400 discrete, 0 stop events; given to the list
 8 steps, 0 wrong; from the compositor: 713 axis, 709 discrete, 1 stop events
@@ -4427,7 +4482,8 @@ fractions came a millisecond apart (2000 units a second) now holds still for
 The flick is 5 units every 10 ms, which is 500 a second, so it should carry
 on for 0.325 * 490 = 159.25 units past the fingers' 25. It lands within
 10^-4 of that at 1, 1.25, 1.5, 1.75 and 2, and the script waits for each
-fling to end before checking. All twelve steps pass at all five scales, and
+fling to end before checking. All twelve steps (thirteen now, see "An atlas
+that grows") pass at all five scales, and
 with the scale changed from 1.5 to 2 during the run. Breaking it:
 
 | Broken how | Steps that fail |
