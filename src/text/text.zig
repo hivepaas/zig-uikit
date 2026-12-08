@@ -738,6 +738,13 @@ pub const Font = struct {
         defer c.FcPatternDestroy(matched);
         if (res != c.FcResultMatch) return null;
 
+        // macOS ships a font with a glyph for every codepoint, and fontconfig
+        // finds it: Apple's last resort, whose glyphs are pictures of "no
+        // glyph here", one per Unicode block. Taking it as a fallback would
+        // draw a box all the same and stop counting the character as
+        // missing, so it is not one.
+        if (isLastResort(matched)) return null;
+
         var file: [*c]c.FcChar8 = undefined;
         if (c.FcPatternGetString(matched, "file", 0, &file) != c.FcResultMatch) return null;
 
@@ -754,6 +761,18 @@ pub const Font = struct {
             return null;
         };
         return &self.fallbacks.items[self.fallbacks.items.len - 1];
+    }
+
+    /// Apple's last-resort font, by family: `.LastResort` as fontconfig
+    /// reads `/System/Library/Fonts/LastResort.otf`, or `LastResort`.
+    fn isLastResort(pat: *c.FcPattern) bool {
+        var family: [*c]c.FcChar8 = undefined;
+        var i: c_int = 0;
+        while (c.FcPatternGetString(pat, "family", i, &family) == c.FcResultMatch) : (i += 1) {
+            const name = std.mem.span(@as([*:0]const u8, @ptrCast(family)));
+            if (std.mem.eql(u8, std.mem.trimStart(u8, name, "."), "LastResort")) return true;
+        }
+        return false;
     }
 
     /// The number of glyphs shaping produces for a string. Separate from

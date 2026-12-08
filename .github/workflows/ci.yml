@@ -1,0 +1,129 @@
+# Every check that needs nothing but a machine, on every push and pull
+# request: the tests, the demos that compare against the software reference,
+# and the window checks under sway and Weston (`tools/compositor_checks.sh`).
+#
+# Linux runs in an Ubuntu 26.04 container, on both architectures, because
+# 24.04's sway (1.9) has no `ext-image-copy-capture-v1`, which the capture and
+# cursor checks read the compositor's picture with. The GPU is lavapipe and
+# the compositors are headless, so the runner needs no GPU and no display.
+# `fonts-droid-fallback` gives fontconfig a CJK font, without which the
+# fallback test has nothing to fall back to.
+#
+# macOS runs what a runner without a logged-in user can: the tests, the
+# Metal tests and the GPU demo. The window checks there move the real pointer
+# and switch the input source, and stay manual.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:26.04
+    timeout-minutes: 40
+    env:
+      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
+    steps:
+      - name: Packages
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            ca-certificates curl xz-utils git python3 pkg-config \
+            libvulkan-dev mesa-vulkan-drivers libwayland-dev wayland-protocols \
+            libharfbuzz-dev libfreetype-dev libfontconfig-dev \
+            fonts-dejavu-core fonts-droid-fallback \
+            libxkbcommon-dev xkb-data libdbus-1-dev \
+            sway weston adwaita-icon-theme
+
+      - uses: actions/checkout@v7
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
+      - name: zig build test
+        run: zig build test
+      - name: zig build demo
+        run: zig build demo
+      - name: zig build test-text
+        run: zig build test-text
+      - name: zig build test-input
+        run: zig build test-input
+      - name: zig build test-gpu
+        run: zig build test-gpu
+      - name: zig build gpu-demo
+        run: zig build gpu-demo
+      - name: zig build check-macos
+        run: zig build check-macos
+
+      - name: Window checks under sway and Weston
+        run: |
+          zig build install
+          ZUK_CHECK_DIR="$RUNNER_TEMP/compositor-checks" \
+            sh tools/compositor_checks.sh zig-out/bin/window_demo
+
+      - name: Keep what the checks wrote
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/compositor-checks
+            docs/*.png
+          if-no-files-found: ignore
+
+  macos:
+    name: macOS
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Packages
+        run: brew install harfbuzz freetype fontconfig pkgconf
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
+      - name: zig build test
+        run: zig build test
+      - name: zig build demo
+        run: zig build demo
+      - name: zig build test-text
+        run: zig build test-text
+      - name: zig build test-gpu
+        run: zig build test-gpu
+      - name: zig build gpu-demo
+        run: zig build gpu-demo
+
+      - name: Keep what the demos wrote
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: docs/*.png
+          if-no-files-found: ignore

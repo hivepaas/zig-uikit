@@ -1085,6 +1085,13 @@ any font at all, so a character nothing covers comes back as some font that
 does not have it either. When that happens the character is counted in
 `Font.missing` instead of quietly drawing a box.
 
+On macOS, matching found a font that does have every character: Apple's
+`LastResort.otf`, whose glyphs are pictures of "no glyph here", one for each
+Unicode block. Taken as a fallback, it drew a box anyway and counted nothing
+as missing, and "a character no font has is counted, not hidden" failed on
+every Mac. It is not taken as a fallback now, so the character is missing
+there too.
+
 Three things the implementation has to get right, each of which is a test:
 
 - **The clusters stay absolute.** The fallback is handed the whole string with
@@ -4836,6 +4843,41 @@ The script leaves out three things:
   (`tools/vnc_demo.sh`);
 - `--mutter`, which needs a GNOME session;
 - anything on the Mac.
+
+### On every push
+
+The script found nothing new on its first run, and it still depends on
+someone remembering to run it. `.github/workflows/ci.yml` runs it on every
+push to `main` and on every pull request.
+
+**Linux** runs on x86_64 and aarch64, in an Ubuntu 26.04 container. The
+container is there for sway: the runners' Ubuntu 24.04 ships sway 1.9, which
+has no `ext-image-copy-capture-v1`, so the capture and cursor checks could
+not read the compositor's picture. The job runs:
+
+- `test`, `demo`, `test-text`, `test-input`, `test-gpu`, `gpu-demo` and
+  `check-macos`;
+- all 30 compositor checks.
+
+The GPU is lavapipe and the compositors are headless, so the runner needs no
+GPU and no display. If a check fails, the job keeps its logs and images as an
+artifact.
+
+The container installs `fonts-droid-fallback`, because a system with only
+DejaVu has no font for `日本語`. Without it, "a character the family lacks is
+shaped by a font that has it" has nothing to fall back to. That missing font
+is also why the Linux VM here has always failed that one test.
+
+**macOS** runs `test`, `demo`, `test-text`, `test-gpu` and `gpu-demo`. The
+Mac window checks move the real pointer and switch the input source, so they
+stay manual.
+
+Before the workflow was committed, its aarch64 steps were run in the same
+container on an Apple-silicon Mac, and every step and all 30 checks passed.
+The x86_64 steps could not be tried there. Rosetta will not run the x86_64
+binaries Zig builds (`rosetta error: bss_size overflow`), and under it the
+image's own `tar` cannot extract Zig either (`Function not implemented`). So
+the x86_64 job, like the macOS one, ran for the first time on GitHub.
 
 ## A check that was not checking
 
