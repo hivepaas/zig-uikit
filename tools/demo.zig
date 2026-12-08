@@ -748,7 +748,21 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
     // rows, like the file list: the nine labels used to be nine direct
     // children of the window, in a row, with nothing saying that one of them
     // is where you are.
-    _ = try register(t, sidebar, .{ .role = .list, .name = "Điều hướng" });
+    //
+    // On an element of its own, holding nothing but the nine rows, and that
+    // is the whole point of the element. The `list` used to be on `sidebar`,
+    // which also holds a heading and the radio group -- so a client walking
+    // up from a radio button passed through a nine-item list on the way, and
+    // Orca read "Điều hướng, List with 9 items" before saying anything about
+    // the radio. A `list` whose children are not its items is a lie about
+    // both, and the layout box a sidebar needs is not the box a list is.
+    const nav_list = try t.appendChild(sidebar, .{
+        .axis = .col,
+        .flex_shrink = 0,
+        .gap = 4,
+        .align_items = .stretch,
+    });
+    _ = try register(t, nav_list, .{ .role = .list, .name = "Điều hướng" });
     const nav = [_][]const u8{
         "Trang chủ",
         "Dự án",
@@ -762,7 +776,7 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
     };
     for (nav, 0..) |name, i| {
         const selected = i == 2;
-        const row = try t.appendChild(sidebar, .{
+        const row = try t.appendChild(nav_list, .{
             .axis = .row,
             .height = .{ .fixed = 28 },
             .flex_shrink = 0,
@@ -1930,6 +1944,28 @@ fn walkTreeShape(at: *const ui.access.Tree) u32 {
         "with its heading, paragraphs and controls inside it",
         &wrong,
     );
+
+    // Every `list` holds nothing but its items. Not a style rule: Orca names
+    // an ancestor list and counts its children every time it reads anything
+    // inside one, and a `list` has no way out of that -- `is_layout_only`
+    // excuses an unnamed panel ("lacks name, description, and relations") and
+    // nothing excuses a list. So a `list` that also held a heading and a
+    // radio group made every radio read "Điều hướng, List with 9 items"
+    // first, and the count it said was wrong by the same two.
+    var lists: u32 = 0;
+    var impure: u32 = 0;
+    for (0..at.len()) |i| {
+        const id: ui.access.NodeId = @intCast(i);
+        const n = at.get(id) orelse continue;
+        if (n.role != .list) continue;
+        lists += 1;
+        for (at.children(id)) |child| {
+            const c = at.get(child) orelse continue;
+            if (c.role != .list_item) impure += 1;
+        }
+    }
+    check.is(lists >= 2, "both lists are registered", &wrong);
+    check.is(impure == 0, "and neither holds anything but its items", &wrong);
     return wrong;
 }
 

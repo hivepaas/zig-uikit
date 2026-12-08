@@ -3434,15 +3434,77 @@ order disagree. Restoring the depth-first walk fails the second — `326/327`
 
 ### What this did not do
 
-Nothing was done about the sidebar itself, and tabbing into the radio group
-still says `Điều hướng List with 9 items Sắp xếp panel …` for the same reason
-the check box used to: the sidebar is registered as a `list` and also holds a
-label and the radio group, which is a shape no screen reader should be asked
-to read. That is a demo bug, not a toolkit one, and it is the next thing.
+~~Nothing was done about the sidebar itself, and tabbing into the radio group
+still says `Điều hướng List with 9 items Sắp xếp panel …`~~ Done in the next
+chapter, which is also where the reason an *unnamed* ancestor costs nothing is
+measured. The sidebar was registered as a `list` and also held a label and the
+radio group, which is a shape no screen reader should be asked to read.
 
 `popup-for` has no macOS counterpart here. AppKit does not model a popup that
 way at all, and the adapter is still never told about a state change, which is
 a bigger hole than this one.
+
+## A list that holds only its items, and the excuse a panel has
+
+The chapter above ends by naming a demo bug: the sidebar was registered as a
+`list` called "Điều hướng" and it also held a heading and the radio group, so
+tabbing into a radio read the list out first. Measured, with Orca's generator
+and the `priorObj` a Tab from the button supplies:
+
+```
+before:  Điều hướng List with 9 items Sắp xếp panel Sắp xếp theo tên not selected radio button
+after:   Sắp xếp panel Sắp xếp theo tên not selected radio button
+```
+
+The fix is one element: a column that holds nothing but the nine rows, with
+the `list` on that instead of on the sidebar. 250 elements became 251 and
+`docs/demo.png` is byte-identical — same md5 before and after — because an
+unstyled column with the gap its parent already had lays out to nothing.
+
+### Why a list and not the sidebar, in Orca's words
+
+An ancestor is not always spoken. `speech_generator.py`'s
+`_generate_ancestors` walks up from the new object and skips a parent when
+`AXUtilities.is_layout_only(parent)`, and for a panel that predicate's own
+reason string is `"lacks name, description, and relations"`. So an unnamed
+panel in the chain is free.
+
+Falsified rather than assumed: the sidebar was registered as an unnamed
+`group` — a real node, on the bus, in the chain between the radio and the
+frame — and Orca said the *same sentence*, to the word. It is left
+unregistered anyway, because a node nobody reads is still a node the bridge
+serialises.
+
+A `list` has no such excuse. It is not a panel, it is not in `skip_roles`, and
+it is in `present_once = [BLOCK_QUOTE, LIST]`, which is the list of roles
+Orca announces *with their size* on the way past. A `list` is therefore read
+out every time anything inside it is read, and the count it gives is the
+number of its children — which, before this, was nine rows plus a heading
+plus a radio group, counted as nine items because the heading and the group
+had no `list_item` role to be counted as. Wrong by two in a number nobody
+could see.
+
+### A check for the class, not the instance
+
+The demo's windowless walk gained the invariant instead of the instance:
+every node with `role == .list` has nothing but `list_item` children,
+across the whole tree, both lists. Falsified by putting the `list` back on
+the sidebar — one line said `WRONG`, which is the only reason to believe the
+other 91 mean anything.
+
+The toolkit does not enforce it, and that is deliberate for now: there is no
+list widget yet, so there is no single place that could. When one exists it
+owns this rule, and the check moves into its tests.
+
+### What is still said twice
+
+`Sắp xếp panel Sắp xếp theo tên` says the group's label twice: once as the
+panel being entered, once as the group label Orca prefixes to each button's
+name. Both come from the same node, by two paths that do not know about each
+other — `_generate_new_ancestors` and `_generate_radio_button_group`. Taking
+the name off the panel would silence the first and ruin the second, which
+would leave the buttons called "theo tên" with nothing saying what of. It is
+measured, it is Orca's, and it is left alone.
 
 ## The Vulkan backend
 
