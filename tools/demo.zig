@@ -136,7 +136,9 @@ pub var ok_button: ?ui.Button = null;
 /// says is reading order -- so a control registered out of visual order is a
 /// Tab order that disagrees with the screen, and that is the bug this kind of
 /// wiring invites. The window demos' `--focus` scripts and `tabOrder` in this
-/// file both depend on this being the first thing Tab stops at.
+/// file both depend on where this sits in that order -- ~~the first thing Tab
+/// stops at~~ the second, since the sidebar became one stop of its own and
+/// the sidebar is registered first because it is drawn first.
 pub var agree: ?ui.CheckBox = null;
 /// The popover itself, for a window that tests what is hit where it covers
 /// other things.
@@ -396,6 +398,9 @@ pub const Activated = struct {
     /// The member that lost the choice and the one that gained it, in that
     /// order. One press moves two nodes, as the check box moves two.
     radio: ?[2]ui.radio.Group.Moved = null,
+    /// The same pair for the sidebar, where the bit is `selected` and not
+    /// `checked`. Two roles, two states, one shape.
+    list: ?[2]ui.list.List.Moved = null,
 };
 
 /// What a press on `node` *means* here, carried out.
@@ -420,6 +425,13 @@ pub fn activate(t: *Tree, node: ui.access.NodeId) Activated {
     // having a second path that means the same thing.
     if (sort_by) |*g| if (g.indexOfNode(node)) |i| {
         return .{ .radio = g.choose(t, access_tree, i) };
+    };
+    // A row of the sidebar, which an arrow reached the same way it reaches a
+    // radio: moving inside a group *is* choosing, on every desktop platform.
+    // The file list is `.none` and has no node here to match, so this cannot
+    // reach it.
+    if (nav_list) |*l| if (l.indexOfNode(node)) |i| {
+        return .{ .list = l.select(t, access_tree, i) };
     };
     const cb = if (agree) |*c| c else return .{};
     if (node != cb.node) return .{};
@@ -1565,7 +1577,7 @@ fn layoutAt(gpa: std.mem.Allocator, scale: f32, out: *std.ArrayList(ui.Rect)) !v
 /// ends in, and both images are written before it.
 fn walkKeyboard(t: *Tree, at: *ui.access.Tree) u32 {
     const Key = enum { tab, shift_tab, space, down, up };
-    const Stop = enum { check_box, button, field, radio };
+    const Stop = enum { check_box, button, field, radio, place };
     const Step = struct {
         key: Key,
         stop: Stop,
@@ -1575,8 +1587,25 @@ fn walkKeyboard(t: *Tree, at: *ui.access.Tree) u32 {
         /// stop is `radio`, which one has focus, because Tab arrives at the
         /// chosen one and an arrow chooses the one it moves to.
         chosen: usize,
+        /// The same thing for the sidebar: which row is selected, and where
+        /// focus is whenever the stop is `place`. It starts at 2, which is
+        /// the row the interface is built with selected.
+        place: usize = 2,
     };
     const steps = [_]Step{
+        // The sidebar is the first stop now, because it is the first thing
+        // registered and registration order is reading order. Tab arrives at
+        // the row that is *selected*, not at the first row: the same rule
+        // that puts Tab on the chosen radio, with `selected` in place of
+        // `checked`.
+        .{ .key = .tab, .stop = .place, .checked = true, .off = false, .chosen = 1, .place = 2 },
+        // Inside it the arrows move, and moving selects -- which is what
+        // every desktop list does, and the reason a row has no separate
+        // press: a Space that selected would be a second owner of what the
+        // arrows already move.
+        .{ .key = .down, .stop = .place, .checked = true, .off = false, .chosen = 1, .place = 3 },
+        .{ .key = .up, .stop = .place, .checked = true, .off = false, .chosen = 1, .place = 2 },
+        // And out the other side: nine places are **one** Tab stop.
         .{ .key = .tab, .stop = .check_box, .checked = true, .off = false, .chosen = 1 },
         .{ .key = .space, .stop = .check_box, .checked = false, .off = true, .chosen = 1 },
         // The button is disabled now, so Tab goes straight past it -- into
@@ -1615,9 +1644,10 @@ fn walkKeyboard(t: *Tree, at: *ui.access.Tree) u32 {
             // group member this answers null and the field gets them.
             .down, .up => if (ui.focus.arrow(at, focused, st.key == .up)) |n| {
                 focused = n;
-                if (sort_by) |*g| if (g.indexOfNode(n)) |i| {
-                    _ = g.choose(t, access_tree, i);
-                };
+                // What an arrow *means* is `activate`'s, the same function a
+                // press goes through: one place that knows a row is selected
+                // by arriving at it, rather than two.
+                _ = activate(t, n);
             },
         }
         const want: ui.access.NodeId = switch (st.stop) {
@@ -1625,6 +1655,7 @@ fn walkKeyboard(t: *Tree, at: *ui.access.Tree) u32 {
             .button => ok_button.?.node,
             .field => editable_node,
             .radio => sort_by.?.items[st.chosen].node,
+            .place => nav_list.?.items[st.place].node,
         };
         const node_off = at.get(ok_button.?.node).?.state.disabled;
         const node_checked = at.get(agree.?.node).?.state.checked;
@@ -1636,12 +1667,22 @@ fn walkKeyboard(t: *Tree, at: *ui.access.Tree) u32 {
             if (it.chosen != (i == st.chosen)) radio_ok = false;
             if (at.get(it.node).?.state.checked != (i == st.chosen)) radio_ok = false;
         }
-        const ok = focused == want and radio_ok and
+        // The same pair of questions for the sidebar, and the same reason
+        // for asking both: the widget's own idea of what is selected and the
+        // tree's are kept in step by `select`, and a check of one of them
+        // would pass if that stopped being true. Every row, not just the
+        // one: a second row left selected is exactly what exclusivity is.
+        var place_ok = nav_list.?.current() == st.place;
+        for (nav_list.?.items, 0..) |it, i| {
+            if (it.selected != (i == st.place)) place_ok = false;
+            if (at.get(it.node).?.state.selected != (i == st.place)) place_ok = false;
+        }
+        const ok = focused == want and radio_ok and place_ok and
             agree.?.checked == st.checked and node_checked == st.checked and
             ok_button.?.state.disabled == st.off and node_off == st.off;
         if (!ok) wrong += 1;
-        std.debug.print("  {t:<9} -> {t:<9} checked={} button_off={} chosen={d} -- {s}\n", .{
-            st.key, st.stop, st.checked, st.off, st.chosen, if (ok) "ok" else "WRONG",
+        std.debug.print("  {t:<9} -> {t:<9} checked={} button_off={} chosen={d} place={d} -- {s}\n", .{
+            st.key, st.stop, st.checked, st.off, st.chosen, st.place, if (ok) "ok" else "WRONG",
         });
     }
     return wrong;

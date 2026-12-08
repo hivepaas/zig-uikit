@@ -42,14 +42,20 @@
 //! no current item, which is a sentence that is both true and useless. The
 //! demo had this right by hand and the type now makes the other way hard.
 //!
-//! ## The keyboard is not here
+//! ## The keyboard, and the shape it borrows
 //!
-//! Neither list takes focus, so neither is a Tab stop and the arrows do not
-//! move inside one. That is not an oversight and it is not finished either:
-//! `focus.isOneOfAGroup` says `false` for `list_item` deliberately, and
-//! making a list focusable moves both platforms' focus scripts and needs the
-//! shape `radio.zig` already has -- one Tab stop with the arrows inside it.
-//! It is named here rather than half-built.
+//! A `.one` list is **one** Tab stop with the arrows inside it, which is the
+//! radio group's shape and for the radio group's reason: nine places to go
+//! are not nine Tabs to get past. `access.isOneOfAGroup` says so for
+//! `list_item` now, Tab arrives at the row that is selected, and an arrow
+//! moves focus and takes the selection with it -- which is what every desktop
+//! list does, and which is why there is no separate "press" on a row: a Space
+//! that selected would be a second owner of the selection the arrows already
+//! move.
+//!
+//! A `.none` list is not focusable at all. Its rows have nothing to pick, so
+//! there is nothing for an arrow to do and twenty of them would be twenty
+//! stops. The two halves are one rule: focusable exactly where selectable.
 //!
 //! It allocates nothing: `init` takes the caller's storage for the rows.
 
@@ -253,7 +259,18 @@ pub const List = struct {
             it.node = if (at) |a| try a.add(t, it.box, .{
                 .role = .list_item,
                 .name = item_name,
-                .state = .{ .selectable = selectable, .selected = it.selected },
+                // Focusable exactly when there is a selection for the arrows
+                // to move. A list you pick from is a list you have to be able
+                // to reach to pick from; a list of things has nothing for the
+                // keyboard to do in it, and twenty file rows that each took
+                // focus would be twenty Tab stops to get past -- which is
+                // what `isOneOfAGroup` stops being true of them for, and this
+                // is the other half of the same sentence.
+                .state = .{
+                    .focusable = selectable and !it.state.disabled,
+                    .selectable = selectable,
+                    .selected = it.selected,
+                },
             }) else access.no_node;
 
             it.applied = .{ .state = it.state, .selected = it.selected };
@@ -337,11 +354,18 @@ pub const List = struct {
         return self.items[row].node;
     }
 
+    /// Every bit of a row's accessibility state, not the ones that changed:
+    /// `access.Tree.setState` replaces the set, so a `stateOf` that left
+    /// `focusable` out would un-focus the row as a side effect of selecting
+    /// it -- and the tree drops its focus when the focused node stops being
+    /// focusable, so the next arrow would have had nowhere to come from.
     fn stateOf(self: List, i: ?usize) access.State {
         const row = i orelse return .{};
         const it = self.items[row];
+        const selectable = self.selection != .none;
         return .{
-            .selectable = self.selection != .none,
+            .focusable = selectable and !it.state.disabled,
+            .selectable = selectable,
             .selected = it.selected,
             .disabled = it.state.disabled,
         };
@@ -357,6 +381,7 @@ pub const List = struct {
 // ---------------------------------------------------------------------- tests
 
 const testing = std.testing;
+const focus = @import("focus.zig");
 
 const Harness = struct {
     t: Tree,
@@ -525,4 +550,72 @@ test "a row's geometry is the list's, and what is in it is the caller's" {
     // Still four rows, and the accessibility tree still has four children:
     // the cell is not a node, so it is not an item.
     try testing.expectEqual(@as(usize, 4), h.at.children(h.l.node).len);
+}
+
+test "a list you pick from is one Tab stop, at the row that is selected" {
+    var h: Harness = undefined;
+    try h.init(.{ .one = 2 }, .{});
+    defer h.deinit();
+
+    // One stop for four rows, and it is the selected one: the radio group's
+    // shape, for the radio group's reason.
+    var stops: usize = 0;
+    var at_row: ?NodeId = null;
+    var from = access.no_node;
+    while (focus.next(&h.at, from, false, .{})) |stop| {
+        if (at_row != null and stop == at_row.?) break;
+        if (at_row == null) at_row = stop;
+        stops += 1;
+        from = stop;
+        if (stops > 8) break;
+    }
+    try testing.expectEqual(@as(usize, 1), stops);
+    try testing.expectEqual(h.l.items[2].node, at_row.?);
+
+    // Moving the selection moves the stop with it, because the stop *is* the
+    // selection: a list Tab left on its third row is a list Tab comes back
+    // to on its third row.
+    _ = h.l.select(&h.t, &h.at, 0);
+    try testing.expectEqual(h.l.items[0].node, focus.next(&h.at, access.no_node, false, .{}).?);
+}
+
+test "a list of things is not in the Tab order at all" {
+    var h: Harness = undefined;
+    try h.init(.none, .{});
+    defer h.deinit();
+
+    // Not one stop, not four: none. Twenty file rows that each took focus
+    // would be twenty Tabs to get past, and there is nothing in them to pick.
+    try testing.expectEqual(@as(?NodeId, null), focus.next(&h.at, access.no_node, false, .{}));
+    for (h.l.items) |it| try testing.expect(!h.at.get(it.node).?.state.focusable);
+}
+
+test "an arrow moves inside the list, and selecting keeps the row focusable" {
+    var h: Harness = undefined;
+    try h.init(.{ .one = 1 }, .{});
+    defer h.deinit();
+
+    const second = h.l.items[1].node;
+    const third = focus.arrow(&h.at, second, false).?;
+    try testing.expectEqual(h.l.items[2].node, third);
+    // The arrow moves focus; what it *means* is the caller's, as it is for
+    // the radio group -- so the selection only follows because this asks it
+    // to.
+    _ = h.l.select(&h.t, &h.at, h.l.indexOfNode(third).?);
+    try testing.expectEqual(@as(?usize, 2), h.l.current());
+
+    // And the row it moved to is still focusable after being selected, which
+    // is the whole reason `stateOf` writes every bit and not the ones that
+    // changed: `setState` replaces the set, and a tree whose focused node
+    // stops being focusable drops its focus.
+    try testing.expect(h.at.get(third).?.state.focusable);
+    h.at.setFocus(third);
+    _ = h.l.select(&h.t, &h.at, 3);
+    try testing.expect(h.at.get(third).?.state.focusable);
+    try testing.expectEqual(third, h.at.focus);
+
+    // Up from the first wraps to the last, which is `focus.arrow`'s rule and
+    // not this widget's -- checked here because a list is the first thing to
+    // meet it with more than three members.
+    try testing.expectEqual(h.l.items[3].node, focus.arrow(&h.at, h.l.items[0].node, true).?);
 }

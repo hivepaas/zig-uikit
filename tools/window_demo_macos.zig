@@ -569,7 +569,10 @@ fn sleepNs(ns: u64) void {
 /// were still attached, and so that composing again after Shift+Tab shows it
 /// was attached again.
 const focus_steps = [_][]const u8{
-    "Tab moves focus to the check box, the first control in reading order",
+    "Tab moves focus into the sidebar, at the place that is selected",
+    "Down moves to the next place and selects it, and types nothing",
+    "Up goes back, and the place before it is selected again",
+    "Tab leaves the sidebar in one go: nine places are one stop",
     "Space unchecks it, types no space, and disables the button it governs",
     "Tab skips the button it just disabled and reaches the radio group",
     "Tab leaves the group in one go: three choices are one stop",
@@ -584,7 +587,8 @@ const focus_steps = [_][]const u8{
     "Up goes back to the one before it",
     "Shift-Tab goes back to the button",
     "Shift-Tab again to the check box",
-    "Shift-Tab once more reaches the field",
+    "Shift-Tab once more reaches the sidebar, at the place Up left selected",
+    "Shift-Tab past the sidebar wraps to the field",
     "Telex composes in it again: aa is â",
     "a click on the button presses it and leaves focus in the field",
     "a press on the button let go off it presses nothing",
@@ -592,7 +596,7 @@ const focus_steps = [_][]const u8{
     "a click on the check box toggles it and leaves focus in the field too",
     "a click on the button it disabled presses nothing and moves no focus",
     "a click on the check box enables the button again",
-    "Tab away from the field, to the check box",
+    "Tab away from the field wraps to the sidebar, which is the first stop now",
     "a click in the field focuses it and places the caret, in one click",
     "a click on the popover where it covers the field leaves the caret alone",
 };
@@ -1266,6 +1270,23 @@ pub fn main(init: std.process.Init.Minimal) !void {
                         return true;
                     }
                 }.f;
+                const l = &demo.nav_list.?;
+                // The same question for the sidebar, where the bit is
+                // `selected`, plus the row's `focusable` bit: a selection
+                // that wrote the whole state set and left that out would
+                // un-focus the row it had just moved to.
+                const onPlace = struct {
+                    fn f(lst: *const ui.List, tree: *const ui.access.Tree, node: ui.access.NodeId, want: usize) bool {
+                        if (node != lst.items[want].node or lst.current() != want) return false;
+                        for (lst.items, 0..) |it, k| {
+                            const st = (tree.get(it.node) orelse return false).state;
+                            if (it.selected != (k == want)) return false;
+                            if (st.selected != (k == want)) return false;
+                            if (!st.focusable) return false;
+                        }
+                        return tree.focus == node;
+                    }
+                }.f;
                 const checked = demo.agree.?.checked;
                 // The widget and the accessibility tree both, since what
                 // `setDisabled` is for is that the two cannot drift apart.
@@ -1273,41 +1294,53 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     at.get(demo.ok_button.?.node).?.state.disabled;
                 const same_text = std.mem.eql(u8, text_now, before);
                 const ok = switch (i) {
-                    0 => on_check and checked,
-                    1 => on_check and !checked and btn_off and focus.activated == 1 and same_text,
-                    2 => onRadio(g, &at, focus.node, 1),
-                    3 => on_field,
-                    4 => onRadio(g, &at, focus.node, 1),
-                    5 => on_check,
-                    6 => on_check and checked and !btn_off and focus.activated == 2 and same_text,
-                    7 => on_button,
-                    8 => focus.activated == 3 and same_text,
-                    9 => same_text,
-                    10 => onRadio(g, &at, focus.node, 1),
+                    // Tab arrives at the row that is *selected*. The option
+                    // this script forces on is about controls you press; a
+                    // list and a text field take Tab without it, which is
+                    // what the macOS setting's own wording says.
+                    0 => onPlace(l, &at, focus.node, 2),
+                    1 => onPlace(l, &at, focus.node, 3) and same_text,
+                    2 => onPlace(l, &at, focus.node, 2) and same_text,
+                    3 => on_check and checked,
+                    4 => on_check and !checked and btn_off and focus.activated == 3 and same_text,
+                    5 => onRadio(g, &at, focus.node, 1),
+                    6 => on_field,
+                    7 => onRadio(g, &at, focus.node, 1),
+                    8 => on_check,
+                    9 => on_check and checked and !btn_off and focus.activated == 4 and same_text,
+                    10 => on_button,
+                    11 => focus.activated == 5 and same_text,
+                    12 => same_text,
+                    13 => onRadio(g, &at, focus.node, 1),
                     // An arrow moves and chooses, and the key never reaches
                     // the field: the same four keys move its caret.
-                    11 => onRadio(g, &at, focus.node, 2) and focus.activated == 4 and same_text,
-                    12 => onRadio(g, &at, focus.node, 1) and focus.activated == 5 and same_text,
-                    13 => on_button,
-                    14 => on_check,
-                    15 => on_field,
-                    16 => on_field and std.mem.endsWith(u8, text_now, "â"),
+                    14 => onRadio(g, &at, focus.node, 2) and focus.activated == 6 and same_text,
+                    15 => onRadio(g, &at, focus.node, 1) and focus.activated == 7 and same_text,
+                    16 => on_button,
+                    17 => on_check,
+                    // Backwards into the sidebar, which is a stop in both
+                    // directions and still on the row the arrows left.
+                    18 => onPlace(l, &at, focus.node, 2),
+                    19 => on_field,
+                    20 => on_field and std.mem.endsWith(u8, text_now, "â"),
                     // A Mac's rule, and the reason `click_focuses_controls`
                     // is an option: the press fires and focus stays in the
                     // field, so what the user types next still goes there.
-                    17 => focus.activated == 6 and on_field,
-                    18 => focus.activated == 6,
-                    19 => on_field,
+                    21 => focus.activated == 8 and on_field,
+                    22 => focus.activated == 8,
+                    23 => on_field,
                     // The same rule with a value behind it: the check box
                     // toggles without taking the keyboard.
-                    20 => focus.activated == 7 and !checked and btn_off and on_field,
-                    21 => focus.activated == 7 and btn_off and on_field,
-                    22 => focus.activated == 8 and checked and !btn_off and on_field,
+                    24 => focus.activated == 9 and !checked and btn_off and on_field,
+                    25 => focus.activated == 9 and btn_off and on_field,
+                    26 => focus.activated == 10 and checked and !btn_off and on_field,
                     // Forward from the field, which is the last stop, so it
-                    // wraps to the first -- the check box, not the group.
-                    23 => on_check,
-                    24 => on_field and std.mem.startsWith(u8, text_now[doc.focus..], "ngang"),
-                    25 => on_field and focus.activated == 8 and
+                    // wraps to the first -- the sidebar now, not the check
+                    // box: a stop added at the top is a stop the wrap finds
+                    // first.
+                    27 => onPlace(l, &at, focus.node, 2),
+                    28 => on_field and std.mem.startsWith(u8, text_now[doc.focus..], "ngang"),
+                    29 => on_field and focus.activated == 10 and
                         doc.focus == focus_caret[0] and doc.anchor == focus_caret[1],
                     else => unreachable,
                 };
@@ -1330,64 +1363,71 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 @memcpy(focus_before[0..focus_before_len], doc.text());
                 switch (focus_at) {
                     0 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
-                    1 => win.sendKey(kVK_Space, " ", " ", .{}),
-                    2 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
+                    // The arrows inside the sidebar. The codes and the
+                    // private-use characters AppKit sends for them are
+                    // declared above, for the field's own key script.
+                    1 => win.sendKey(kVK_DownArrow, down_arrow, down_arrow, .{}),
+                    2 => win.sendKey(kVK_UpArrow, up_arrow, up_arrow, .{}),
                     3 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
-                    4 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
-                    5 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
-                    6 => win.sendKey(kVK_Space, " ", " ", .{}),
-                    7 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
-                    8 => win.sendKey(kVK_Space, " ", " ", .{}),
+                    4 => win.sendKey(kVK_Space, " ", " ", .{}),
+                    5 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
+                    6 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
+                    7 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
+                    8 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
+                    9 => win.sendKey(kVK_Space, " ", " ", .{}),
+                    10 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
+                    11 => win.sendKey(kVK_Space, " ", " ", .{}),
                     // Through the input source, as a person types: with no
                     // input context it reaches the application as a key.
-                    9 => win.sendKeyCode(letterCode('x'), .{}),
-                    10 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
+                    12 => win.sendKeyCode(letterCode('x'), .{}),
+                    13 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
                     // The codes and the private-use characters AppKit sends
                     // for the arrows are already declared above, for the
                     // field's own key script.
-                    11 => win.sendKey(kVK_DownArrow, down_arrow, down_arrow, .{}),
-                    12 => win.sendKey(kVK_UpArrow, up_arrow, up_arrow, .{}),
-                    13 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
-                    14 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
-                    15 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
-                    16 => {
-                        win.sendKeyCode(letterCode('a'), .{});
-                        win.sendKeyCode(letterCode('a'), .{});
-                    },
-                    17 => {
-                        win.sendMouse(button_mid, .down, 1, false);
-                        win.sendMouse(button_mid, .up, 1, false);
-                    },
-                    18 => {
-                        win.sendMouse(button_mid, .down, 1, false);
-                        win.sendMouse(label, .dragged, 1, false);
-                        win.sendMouse(label, .up, 1, false);
-                    },
-                    19 => {
-                        win.sendMouse(label, .down, 1, false);
-                        win.sendMouse(label, .up, 1, false);
-                    },
+                    14 => win.sendKey(kVK_DownArrow, down_arrow, down_arrow, .{}),
+                    15 => win.sendKey(kVK_UpArrow, up_arrow, up_arrow, .{}),
+                    16 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
+                    17 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
+                    18 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
+                    19 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
                     20 => {
-                        win.sendMouse(check_mid, .down, 1, false);
-                        win.sendMouse(check_mid, .up, 1, false);
+                        win.sendKeyCode(letterCode('a'), .{});
+                        win.sendKeyCode(letterCode('a'), .{});
                     },
-                    // On a button that is disabled: nothing arms, nothing
-                    // fires, and focus stays where it was.
                     21 => {
                         win.sendMouse(button_mid, .down, 1, false);
                         win.sendMouse(button_mid, .up, 1, false);
                     },
                     22 => {
+                        win.sendMouse(button_mid, .down, 1, false);
+                        win.sendMouse(label, .dragged, 1, false);
+                        win.sendMouse(label, .up, 1, false);
+                    },
+                    23 => {
+                        win.sendMouse(label, .down, 1, false);
+                        win.sendMouse(label, .up, 1, false);
+                    },
+                    24 => {
                         win.sendMouse(check_mid, .down, 1, false);
                         win.sendMouse(check_mid, .up, 1, false);
                     },
-                    23 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
+                    // On a button that is disabled: nothing arms, nothing
+                    // fires, and focus stays where it was.
+                    25 => {
+                        win.sendMouse(button_mid, .down, 1, false);
+                        win.sendMouse(button_mid, .up, 1, false);
+                    },
+                    26 => {
+                        win.sendMouse(check_mid, .down, 1, false);
+                        win.sendMouse(check_mid, .up, 1, false);
+                    },
+                    27 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
                     // Its own step: a key is queued for the frame and a
                     // click is handled as it arrives, so a Tab and a click
                     // in one frame happen click first.
                     // A word the popover does not cover: the next step is
                     // the part it does.
-                    24 => {
+                    28 => {
                         const at_word = std.mem.indexOf(u8, doc.text(), "ngang").?;
                         const r = demo.editableRangeRect(&t, .{ .start = at_word, .end = at_word + 1 });
                         const p: ui.Point = .{ .x = r.x + 1, .y = r.y + r.h / 2 };
@@ -1397,7 +1437,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     // Through the popover's own text, onto the field's under
                     // it: the press is the popover's, so it neither moves the
                     // caret nor starts a selection.
-                    25 => {
+                    29 => {
                         focus_caret = .{ doc.focus, doc.anchor };
                         const p = demo.popoverOverField(&t) orelse return error.PopoverNoLongerCoversTheField;
                         win.sendMouse(p, .down, 1, false);

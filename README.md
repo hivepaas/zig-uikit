@@ -9,11 +9,11 @@ A declarative GPU UI toolkit for Zig.
 > backends draw text; accessibility is Linux-only so far.
 > There are **six** widgets — a text field, a push button, a check box, a
 > scroll bar, a radio group and a list — and nothing else: no menu, no combo
-> box. The list is not keyboard-navigable yet, and that is named rather than
-> implied. Expect the API to change without notice.
+> box. The list has a keyboard and no pointer: arrows select, clicks do not.
+> Expect the API to change without notice.
 
 ```sh
-zig build test                           # 332 tests, no platform dependencies
+zig build test                           # 335 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 40 tests, needs a font installed
@@ -3678,10 +3678,11 @@ position in a listing reads like a missing relation, and it is not one.
 
 ### What this does not do
 
-No keyboard. Neither list takes focus, so neither is a Tab stop and the
+~~No keyboard. Neither list takes focus, so neither is a Tab stop and the
 arrows do not move inside one; `focus.isOneOfAGroup` still says `false` for
 `list_item` on purpose, and changing that moves both platforms' focus scripts
-and wants the shape `radio.zig` already has. No pointer either: the widget
+and wants the shape `radio.zig` already has.~~ Done in the next chapter, where
+turning it on found the rule it turns on was unreachable. No pointer: the widget
 has `setHovered` and the four interaction bits, and nothing in the demo calls
 them, so hovering a row still gets the window's generic tint. A file list
 that lit up under the pointer and could not be clicked would be a lie, and
@@ -3692,6 +3693,113 @@ The demo's windowless check that every `list` holds only `list_item` children
 stays where it is. It is now true by construction for both lists, which is
 exactly when a check is worth keeping: it is the thing that would notice the
 construction being got around.
+
+## Nine places, one Tab stop, and a rule that was unreachable
+
+The chapter above ends by saying the list has no keyboard and that
+`isOneOfAGroup` says `false` for `list_item` on purpose. It says `true` now.
+The interesting part is not the switch: it is that turning it on changed
+nothing, because the rule it turns on could not be reached.
+
+### The comment that predicted it, two years of code earlier
+
+`access.isOneOfAGroup`'s own doc said it:
+
+> Separate from `isPressable` because they are different questions that
+> happen to have the same answer for every role written so far: a check box
+> is pressed and is its own Tab stop, a radio button is pressed and is not.
+> **Menu items and list rows would be the other way round.**
+
+And `focus.takesTab` asked them in this order:
+
+```zig
+if (!n.state.focusable or n.state.disabled) return false;
+if (!access.isPressable(n.role)) return true;      // <- a list row leaves here
+if (!opt.tab_to_controls) return false;
+return !access.isOneOfAGroup(n.role) or isGroupStop(at, id);
+```
+
+A list row is not pressed, so it returned `true` on the second line and never
+met the group rule. Nine rows were nine Tab stops — the exact thing the role
+exists to avoid — and the only reason nothing had noticed is that no row was
+focusable until this chapter. The two questions are now asked the way they
+are actually meant: the `tab_to_controls` gate applies to pressed controls,
+and the group rule applies to everything.
+
+That gate reads better for it. The macOS setting it models is the one whose
+own wording is **"text boxes and lists only"**, so a text field and a list row
+taking Tab with it off is the platform's rule rather than a convenience here.
+
+### Two states, two roles, one question
+
+Tab arrives at the current member of a group. For a radio that is `checked`;
+for a row it is `selected`, and `isGroupStop` asked only the first. The
+question is now asked once, in `access.isCurrentInGroup`:
+
+```zig
+return n.state.checked or (n.state.selectable and n.state.selected);
+```
+
+`selectable` is required alongside `selected` for the same reason it is on the
+bus: a `selected` bit on a row of a list that has no current row is a bit
+nothing set. And because the Tab stop *is* the selection, a list the user
+left on its third row is a list Tab comes back to on its third row, with no
+state kept anywhere for it.
+
+### Focusable exactly where selectable
+
+A `.one` list's rows are focusable; a `.none` list's are not. One rule, both
+halves of the same sentence: there is nothing for an arrow to do in a list
+with nothing to pick, and twenty file rows that each took focus would be
+twenty Tabs to get past. The file list stays out of the Tab order entirely,
+which a test asserts by asking for `focus.next` and expecting **null** —
+not one stop, not twenty.
+
+### The bit that would have been dropped on the floor
+
+`access.Tree.setState` replaces a node's whole state set. `List.stateOf`
+returns every bit and not the ones that changed, and that is not tidiness: a
+`stateOf` that left `focusable` out would un-focus the row it had just
+selected, and the tree drops its focus when the focused node stops being
+focusable — so the next arrow would have had nowhere to come from. Falsified
+by removing that one field: two tests fail, and the script's `onPlace` asks
+for it on every row of the list rather than on the one that moved.
+
+### The scripts, 29 steps to 33, and the counter that caught the renumbering
+
+A Tab stop added at the top of the order moves every step of both `--focus`
+scripts. The Linux one gained four — enter the sidebar, Down, Up, leave it —
+plus one more Shift-Tab, because walking back from the check box now reaches
+the sidebar and it takes another to wrap round to the field.
+
+The first run after renumbering said **10 wrong of 33**, and every one of
+them was an `activated` count: the two new arrows select, selecting goes
+through the same `activate` the presses go through, so every later assertion
+about how many activations had happened was short by two. That is the
+renumbering being checked by something other than my reading of it, which is
+the entire reason those counts are in the assertions. With them shifted:
+
+```
+33 steps, 0 wrong; 10 control presses, 0 pointer events dropped
+```
+
+Run here, on this machine's compositor. Falsified too: with
+`isCurrentInGroup` forgetting `selected`, Tab enters the sidebar at the first
+row instead of the selected one and the script says **4 wrong of 33**.
+
+The macOS script went from 26 steps to 30 and has still never been run. One
+thing in it is worth writing down because it changed meaning: its last Tab
+leaves the field, which is the last stop, so it wraps to the first — and the
+first is the sidebar now, not the check box. That assertion is reasoning from
+the code, like the rest of that file.
+
+### What this still does not do
+
+The pointer. A row cannot be clicked, and `setHovered` is still called by
+nothing. Arrows select, which is what every desktop list does, and a row has
+no press of its own on purpose: a Space that selected would be a second owner
+of what the arrows already move, and this repository has one rule about two
+owners of one value.
 
 ## The Vulkan backend
 

@@ -110,14 +110,27 @@ pub const Role = enum {
 /// Menu items and list rows would be the other way round.
 pub fn isOneOfAGroup(r: Role) bool {
     return switch (r) {
-        .radio_button => true,
-        // A list's items would be the other way round once a list is
-        // focusable -- one Tab stop with the arrows inside it, like the radio
-        // group -- but nothing here takes focus into a list yet, and a role
-        // that claimed to be one stop while being none would be a Tab order
-        // that disagrees with itself.
-        .window, .group, .static_text, .text_field, .button, .check_box, .scroll_bar, .scroll_pane, .list, .list_item => false,
+        // Twenty rows of a file list are twenty Tab stops on no platform.
+        // This was `false` while nothing took focus into a list, because a
+        // role claiming to be one stop while being none is a Tab order that
+        // disagrees with itself; `list.List` makes its rows focusable when
+        // there is a selection for them to move, and that is what changed.
+        .radio_button, .list_item => true,
+        .window, .group, .static_text, .text_field, .button, .check_box, .scroll_bar, .scroll_pane, .list => false,
     };
+}
+
+/// Whether this node is the member of its group that a Tab arrives at.
+///
+/// Two states mean "this is the one", for two roles, and they are not
+/// interchangeable: `checked` is a radio button's and `selected` is a list
+/// row's. AT-SPI reports each only for the role it belongs to -- see
+/// `statesOf` -- so asking for both here is asking one question, not
+/// collapsing two. `selectable` is required with `selected` for the same
+/// reason it is on the bus: a `selected` bit on a row of a list with no
+/// current row is a bit nothing set.
+pub fn isCurrentInGroup(n: Node) bool {
+    return n.state.checked or (n.state.selectable and n.state.selected);
 }
 
 /// The roles that are pressed: armed on a press and fired on a release over

@@ -32,6 +32,11 @@ pub const Options = struct {
     /// Whether Tab stops at a control you press -- a button, a check box.
     /// Always, except on a Mac without keyboard navigation turned on.
     ///
+    /// It governs *pressed* controls only, which is not a simplification: the
+    /// macOS setting this models is the one whose own wording is "text boxes
+    /// and lists only", so a text field and a list row taking Tab with this
+    /// off is what the platform does rather than what is convenient here.
+    ///
     /// Named for controls and not for buttons since there are two of them.
     /// It is one System Settings switch on a Mac and AppKit applies it per
     /// control, so the two roles are treated alike here; **only the button
@@ -49,12 +54,19 @@ pub const Options = struct {
 
 fn takesTab(at: *const access.Tree, id: NodeId, n: *const access.Node, opt: Options) bool {
     if (!n.state.focusable or n.state.disabled) return false;
-    if (!access.isPressable(n.role)) return true;
-    if (!opt.tab_to_controls) return false;
-    // A run of radio buttons is **one** stop, not one each: Tab arrives at
-    // the chosen one and leaves the group, and the arrows move inside it.
-    // Tabbing through five choices to get past them is what this avoids,
-    // and every desktop platform does it.
+    // The two questions in the order they are actually asked. This used to
+    // return `true` for anything that is not pressed, *before* the group
+    // rule, which was right while the only group was radio buttons -- they
+    // are pressed as well as grouped. A list row is grouped and not pressed,
+    // and under the old order every row of a nine-row list was its own Tab
+    // stop; the group rule was unreachable for exactly the role the comment
+    // in `access.isOneOfAGroup` said would need it.
+    if (access.isPressable(n.role) and !opt.tab_to_controls) return false;
+    // A run of radio buttons, or of list rows, is **one** stop and not one
+    // each: Tab arrives at the current member and leaves the group, and the
+    // arrows move inside it. Tabbing through five choices -- or twenty rows
+    // -- to get past them is what this avoids, and every desktop platform
+    // does it.
     return !access.isOneOfAGroup(n.role) or isGroupStop(at, id);
 }
 
@@ -76,9 +88,9 @@ fn isGroupStop(at: *const access.Tree, id: NodeId) bool {
         const n = at.get(c) orelse continue;
         if (n.role != role or !n.state.focusable or n.state.disabled) continue;
         if (first == no_node) first = c;
-        // The first chosen one wins, so two checked by mistake still give
+        // The first current one wins, so two marked by mistake still give
         // exactly one Tab stop rather than none or two.
-        if (n.state.checked) return c == id;
+        if (access.isCurrentInGroup(n.*)) return c == id;
     }
     return first == id;
 }
