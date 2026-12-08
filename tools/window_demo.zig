@@ -106,7 +106,15 @@ fn checkPresentedFrame(
         "presented frame vs software reference, {d}x{d} pixels at scale {d}: largest channel difference {d}\nwrote docs/demo-window.png\n\n",
         .{ w, h, swapchain.scale, worst },
     );
+    if (max_difference) |most| if (worst > most) {
+        std.debug.print("that is more than --max-difference {d}\n", .{most});
+        return error.PresentedFrameDiffers;
+    };
 }
+
+/// `--max-difference`: the most a presented frame may differ from the
+/// software reference, or null to report the difference without judging it.
+var max_difference: ?u32 = null;
 
 /// The compositor's own picture, read back over VNC, against the frame this
 /// window presented: what the compositor did with the buffer -- at which
@@ -755,6 +763,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // `--atlas N`: start the glyph atlas N texels a side, so that it
         // grows while the interface is built and again while `--type` types.
         if (std.mem.eql(u8, a, "--atlas")) demo.atlas_side = try std.fmt.parseInt(u16, args.next() orelse return error.AtlasNeedsASide, 10);
+        // `--max-difference N`: with `--capture`, fail when a presented
+        // frame differs from the software reference by more than N in any
+        // channel, rather than only saying by how much. Off by default: the
+        // bound depends on the driver's rounding, and a machine that has
+        // not measured its own has no number to hold it to.
+        if (std.mem.eql(u8, a, "--max-difference")) max_difference = try std.fmt.parseInt(u32, args.next() orelse return error.MaxDifferenceNeedsANumber, 10);
     }
     // With `--virtual`, `--scroll` is a script through the compositor, each
     // step checked, rather than a count of steps fed to the window.

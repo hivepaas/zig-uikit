@@ -25,6 +25,7 @@ zig build window                         # opens a window and renders into it
 zig build a11y-probe                     # drives the accessibility bridge with no window
 python3 tools/a11y_oracle.py             # asks Orca what it makes of a held-open tree
 python3 tools/a11y_speech.py             # asks Orca's generator what it would say out loud
+sh tools/compositor_checks.sh zig-out/bin/window_demo   # 30 window checks under sway and Weston
 ```
 
 `window` takes `--capture`, `--sweep`, `--type`, `--scroll` and
@@ -4636,6 +4637,97 @@ with the scale changed from 1.5 to 2 during the run. Breaking it:
 - stamps that wrap the 32-bit millisecond clock.
 
 `test-input` drives the listeners.
+
+### Every compositor check, in one command
+
+The checks above that need a compositor lived in shell scripts outside the
+repository, run by hand. Two things went wrong with that:
+
+- When the demo's list began to scroll on both axes, the wheel script's
+  sideways step started expecting the wrong thing, and 7 of its 12 steps
+  failed at HEAD. Nothing reported it until the script was next run by hand.
+- Later, the scripts themselves were deleted with the scratch directory they
+  lived in.
+
+They are in `tools/` now, beside `vnc_demo.sh`:
+
+- `sway_demo.sh` runs the demo under a headless sway of its own.
+- `weston_demo.sh` runs it under a headless Weston.
+- `compositor_checks.sh` runs every check, each under a fresh compositor:
+
+```sh
+zig build install
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+    sh tools/compositor_checks.sh ./zig-out/bin/window_demo
+```
+
+```
+ok    sway-1-focus                 5s  29 steps, 0 wrong
+ok    sway-1-wheel                 4s  13 steps, 0 wrong
+ok    sway-1-capture               1s  reference within 2; compositor: 0 pixels differ
+ok    sway-1-cursor-shape          2s  6 steps, 0 wrong
+  ... the same four at 1.25, 1.5, 1.75 and 2 ...
+ok    sway-rescale                 5s  reference within 2; compositor: 0 pixels differ; the scale changed 1 times, to 1.75 last (from fractional)
+ok    sway-atlas                   6s  reference within 2; compositor: 0 pixels differ; the glyph atlas grew 7 times, to 130x4096, 30% full
+ok    weston-1-capture             0s  reference within 2
+ok    weston-1-focus               8s  29 steps, 0 wrong
+ok    weston-1-scroll             14s  200 scrolls
+ok    weston-1-sweep               6s  180 frames
+  ... the same four at 2 ...
+
+30 passed, 0 failed, 0 skipped; logs and images in /tmp/zuk-checks-b
+```
+
+It takes about two minutes on the Linux VM, under lavapipe. Each check runs
+in a directory of its own, so the repository's `docs/` is never written. The
+directory keeps the check's log and the images it wrote. A pattern picks
+checks by name, so `'wheel|rescale'` runs six.
+
+A check passes when the demo exits with 0. Two checks also need something to
+have happened, and they fail if the demo does not say it did:
+
+- `sway-rescale` needs the scale to change while the window is up.
+- `sway-atlas` needs the atlas to grow.
+
+`--capture` used to report its difference from the software reference
+without judging it. `--max-difference N` now makes it fail above `N`. The
+checks pass 2, which is what lavapipe gives here at every scale with LCD
+text. The flag is off by default, because the bound belongs to a driver, and
+a machine that has not measured its own has no number to hold it to.
+
+To compare two builds, run the checks once with each and diff the images:
+
+```sh
+ZUK_CHECK_DIR=/tmp/before sh tools/compositor_checks.sh ./before/window_demo
+ZUK_CHECK_DIR=/tmp/after  sh tools/compositor_checks.sh ./zig-out/bin/window_demo
+python3 tools/png_diff.py /tmp/before /tmp/after
+```
+
+`png_diff.py` needs only the standard library, because neither machine here
+has PIL. It exits with 1 if any pair differs or has different sizes, and with
+2 if a file is missing. The committed images make a poor baseline: fonts, the
+driver and where a real pointer rests all change them from one machine to
+another. Two runs of one build, compared this way, give 18 identical
+images. sway and Weston at scale 1 also draw the same frame, to the pixel.
+
+Breaking it:
+
+| Broken how | What the script says |
+|---|---|
+| `axis_discrete` acted on as well as `axis`, so a notch counts twice | all five `wheel` checks fail: `WheelScriptDiverged; 13 steps, 8 wrong`; exit 1 |
+| The scale changed ten seconds in, after the window has closed | `sway-rescale` fails: `never printed /the scale changed [1-9]/` |
+| `--max-difference 1` | `PresentedFrameDiffers`, from a frame within 2 |
+| `ZUK_TIMEOUT=2` on a 14-second check | `timed out` |
+| `/bin/false` as the demo | every check fails with `exit 1` |
+| No `sway` on the `PATH` | sway's checks are skipped; with nothing else run, exit 2 |
+| A pattern that matches no check | `nothing was checked`, exit 2 |
+
+The script leaves out three things:
+
+- the VNC checks, which need Weston's VNC backend and a user with a password
+  (`tools/vnc_demo.sh`);
+- `--mutter`, which needs a GNOME session;
+- anything on the Mac.
 
 ## A check that was not checking
 
