@@ -109,29 +109,35 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // AT-SPI's shape for a scrolled view: a pane holding the box and the bars.
     _ = try at.add(&t, pane, .{ .role = .scroll_pane });
     const list_row = try t.appendChild(pane, .{ .axis = .row, .align_items = .stretch });
-    const list = try t.appendChild(list_row, .{
-        .width = .{ .fixed = 200 },
-        .height = .{ .fixed = 100 },
-    });
-    _ = try at.add(&t, list, .{ .role = .list, .name = "Danh sách" });
     // Eight items in a box that shows two, which is the case that matters:
     // six of them are scrolled out of sight, and whether a client is told
     // that is the question the README's chapter on `showing` is about.
-    for (0..8) |i| {
-        // Wider than the box as well as taller, so there is a horizontal
-        // range to read. Until this line `ValueSource.scroll_x` was written
-        // and never once constructed.
-        const row_el = try t.appendChild(list, .{
-            .width = .{ .fixed = 320 },
-            .height = .{ .fixed = 50 },
-            .flex_shrink = 0,
-        });
-        var buf: [32]u8 = undefined;
-        _ = try at.add(&t, row_el, .{
-            .role = .list_item,
-            .name = try std.fmt.bufPrint(&buf, "Hàng {d}", .{i + 1}),
-        });
-    }
+    //
+    // The rows are wider than the box as well as taller, so there is a
+    // horizontal range to read too; `ValueSource.scroll_x` was written and
+    // never once constructed before that.
+    var row_store: [8][16]u8 = undefined;
+    var row_names: [8][]const u8 = undefined;
+    for (0..8) |i| row_names[i] = try std.fmt.bufPrint(&row_store[i], "Hàng {d}", .{i + 1});
+    var rows: [8]ui.list.Item = @splat(.{});
+    // `.one`, so there is a `selected` bit to move: this is the only list in
+    // either tool that a selection can be driven through, and the capture of
+    // that is below.
+    var places: ui.List = try .init(&t, &at, list_row, "Danh sách", &rows, &row_names, .{ .one = 0 }, .{
+        .row_width = .{ .fixed = 320 },
+        .row_height = 50,
+        // No inset, no gap and no radius: this list is here to be read off
+        // the bus, and 8 x 50 in a box of 100 is what makes the bar's
+        // maximum exactly 300.
+        .spacing = 0,
+        .padding = 0,
+        .gap = 0,
+        .corner_radius = 0,
+    }, .{
+        .width = .{ .fixed = 200 },
+        .height = .{ .fixed = 100 },
+    });
+    const list = places.box;
     var bar: ui.ScrollBar = try .init(&t, &at, list_row, list, .vertical, "Danh sách", .{}, .{});
     var hbar: ui.ScrollBar = try .init(&t, &at, pane, list, .horizontal, "Danh sách", .{}, .{});
 
@@ -227,6 +233,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
     std.debug.print("chose it again: nothing moved\n", .{});
     for (sort.choose(&t, &at, 0)) |m| bridge.stateChanged(m.node, m.state);
     std.debug.print("chose \"theo tên\"\n", .{});
+
+    // A list you pick from. The shape is the radio group's -- two nodes
+    // moving in opposite directions -- but the state is `selected` and not
+    // `checked`, and it is the only bit a list contributes to the bus.
+    for (places.select(&t, &at, 3)) |m| bridge.stateChanged(m.node, m.state);
+    std.debug.print("selected \"Hàng 4\"\n", .{});
+    for (places.select(&t, &at, 3)) |m| bridge.stateChanged(m.node, m.state);
+    std.debug.print("selected it again: nothing moved\n", .{});
+    // And off, which a list allows and a radio group does not: `null` is a
+    // list you pick from that nothing is picked from. One node moves.
+    for (places.select(&t, &at, null)) |m| bridge.stateChanged(m.node, m.state);
+    std.debug.print("selected nothing\n", .{});
 
     // The value interface, which is the first thing here a client has to
     // *ask* for rather than be told. `--hold` plus `tools/a11y_oracle.py` is

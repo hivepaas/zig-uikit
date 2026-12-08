@@ -29,16 +29,29 @@
 //! which is why `init` takes a `[]Radio` buffer rather than an allocator, and
 //! why there is no `deinit` to forget.
 //!
-//! ## The relations are not implemented
+//! ## The relations, which were not implemented when this was written
 //!
-//! AT-SPI ties a group together with `member-of` relations, and this sends
-//! none: the accessibility tree has no notion of a relation at all. What a
-//! screen reader gets instead is a `panel` -- AT-SPI has no radio *group*
+//! ~~AT-SPI ties a group together with `member-of` relations, and this sends
+//! none: the accessibility tree has no notion of a relation at all.~~ It has
+//! two now, and both are sent: `member-of` between the buttons, and
+//! `labelled-by` from each button to the **group**. The second is the
+//! counter-intuitive one and it was measured rather than reasoned -- see the
+//! comment at the `labelled_by` below, and `tools/a11y_speech.py`.
+//!
+//! What a screen reader gets is a `panel` -- AT-SPI has no radio *group*
 //! role, which was read off the library rather than recalled -- containing
 //! nodes with the `radio button` role, `checkable`, and `checked` on exactly
-//! one of them. That is enough to announce "radio button, checked, 2 of 3"
-//! in Orca only as far as the role and state go; the "2 of 3" comes from the
-//! relations, and it will not say it. Named rather than hidden.
+//! one of them. ~~That is enough to announce "radio button, checked, 2 of 3"
+//! only as far as the role and state go; the "2 of 3" comes from the
+//! relations, and it will not say it.~~ It says all of it: "Sắp xếp theo cỡ
+//! not selected radio button 2 of 3", measured with `tools/a11y_speech.py`.
+//!
+//! The position is spoken for the **focused** button only --
+//! `_generate_radio_button` returns before `_generate_position_in_list`
+//! unless `AXUtilities.is_focused(obj)` -- so a listing of every control
+//! shows it on one of the three and nothing on the other two. That is Orca's
+//! rule, not a gap here, and it is worth knowing before reading a listing as
+//! though a missing position meant a missing relation.
 
 const std = @import("std");
 

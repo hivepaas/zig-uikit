@@ -97,6 +97,22 @@ pub var list_hbar: ?ui.ScrollBar = null;
 pub var sort_items: [3]ui.radio.Radio = .{ .{}, .{}, .{} };
 pub var sort_by: ?ui.RadioGroup = null;
 
+/// The two lists, and the caller-owned storage for their rows. Both were
+/// hand-rolled here until a measurement said the shape was wrong in a way
+/// nothing on screen could show; `src/list.zig` has the sentence Orca read
+/// out. The widget owns the box, the rows and the rule that the box holds
+/// nothing but rows. What is *in* a row is still this file's, which is why
+/// these two lists can be the same widget at all: one row is a swatch and a
+/// caption, the other is a dot, a name, a size and a date.
+pub var nav_rows: [9]ui.list.Item = @splat(.{});
+pub var nav_list: ?ui.List = null;
+/// Not selectable, unlike the sidebar: there is no current file, and twenty
+/// rows each reporting "not selected" would be saying something untrue
+/// twenty times. `list.Selection` is a union so that this is a choice of
+/// shape rather than a flag left unset.
+pub var file_rows: [row_total]ui.list.Item = @splat(.{});
+pub var file_list: ?ui.List = null;
+
 /// The accessibility tree `buildUi` registers its nodes in, when the caller
 /// wants one: a screen reader's view of the same interface. Null for the
 /// software and GPU demos, which have no screen reader to talk to.
@@ -750,26 +766,14 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         .align_items = .stretch,
     });
     t.setPaint(sidebar, .{ .background = panel });
-    // A list of places to go, with a current one. Registered before its
-    // rows, like the file list: the nine labels used to be nine direct
-    // children of the window, in a row, with nothing saying that one of them
-    // is where you are.
-    //
-    // On an element of its own, holding nothing but the nine rows, and that
-    // is the whole point of the element. The `list` used to be on `sidebar`,
-    // which also holds a heading and the radio group -- so a client walking
-    // up from a radio button passed through a nine-item list on the way, and
-    // Orca read "Điều hướng, List with 9 items" before saying anything about
-    // the radio. A `list` whose children are not its items is a lie about
-    // both, and the layout box a sidebar needs is not the box a list is.
-    const nav_list = try t.appendChild(sidebar, .{
-        .axis = .col,
-        .flex_shrink = 0,
-        .gap = 4,
-        .align_items = .stretch,
-    });
-    _ = try register(t, nav_list, .{ .role = .list, .name = "Điều hướng" });
-    const nav = [_][]const u8{
+    // A list of places to go, with a current one. The box holding the rows is
+    // the widget's and not this file's, which is the point: the `list` role
+    // used to sit on `sidebar`, which also holds a heading and the radio
+    // group, so a client walking up from a radio button passed through a
+    // nine-item list and Orca said "Điều hướng, List with 9 items" before
+    // mentioning the radio. A box the caller owns is a box the caller can put
+    // a heading in.
+    const nav_names = [_][]const u8{
         "Trang chủ",
         "Dự án",
         "Tài liệu",
@@ -780,30 +784,20 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         "Thùng rác",
         "Cài đặt",
     };
-    for (nav, 0..) |name, i| {
-        const selected = i == 2;
-        const row = try t.appendChild(nav_list, .{
-            .axis = .row,
-            .height = .{ .fixed = 28 },
-            .flex_shrink = 0,
-            .padding = 7,
-            .gap = 8,
-            .align_items = .center,
-        });
-        t.setPaint(row, .{
-            .background = if (selected) accent else Color.transparent,
-            .corner_radius = 6,
-        });
-        // `selectable` on every row and `selected` on one. The file list's
-        // rows are *not* selectable and that is the point of the pair: there
-        // is no current file, and a screen reader told that twenty rows were
-        // each "not selected" would be saying something untrue twenty times.
-        // Here the highlight on screen is exactly what the bit means.
-        const row_node = try register(t, row, .{
-            .role = .list_item,
-            .name = name,
-            .state = .{ .selectable = true, .selected = selected },
-        });
+    // `.one` and not `.none`: every row reports `selectable` and one reports
+    // `selected`, and the highlight on screen is exactly what that bit means.
+    nav_list = try ui.List.init(t, access_tree, sidebar, "Điều hướng", &nav_rows, &nav_names, .{ .one = 2 }, .{
+        .row_height = 28,
+        .padding = 7,
+        .gap = 8,
+        .spacing = 4,
+        .corner_radius = 6,
+        .row_selected = accent,
+    }, .{ .flex_shrink = 0, .align_items = .stretch });
+    for (nav_list.?.items, nav_names) |it, name| {
+        const selected = it.selected;
+        const row = it.box;
+        const row_node = it.node;
         const icon = try t.appendChild(row, .{
             .width = .{ .fixed = 14 },
             .height = .{ .fixed = 14 },
@@ -1192,21 +1186,56 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         .gap = 6,
         .align_items = .stretch,
     });
-    const list = try t.appendChild(list_row, .{
-        .axis = .col,
+    // Every row's three cells, and the one name the row has, built before the
+    // widget because it takes them all at once. `access.Tree.add` copies a
+    // name, so these buffers only have to outlive the call.
+    var name_store: [row_total][64]u8 = undefined;
+    var size_store: [row_total][32]u8 = undefined;
+    var when_store: [row_total][40]u8 = undefined;
+    var full_store: [row_total][176]u8 = undefined;
+    var names: [row_total][]const u8 = undefined;
+    var sizes: [row_total][]const u8 = undefined;
+    var whens: [row_total][]const u8 = undefined;
+    var fulls: [row_total][]const u8 = undefined;
+    for (0..row_total) |i| {
+        names[i] = try std.fmt.bufPrint(&name_store[i], "Hàng thứ {d} — tiếng Việt đã được tạo hình", .{i + 1});
+        sizes[i] = try std.fmt.bufPrint(&size_store[i], "{d} KB", .{(i + 1) * 37});
+        whens[i] = try std.fmt.bufPrint(&when_store[i], "12 tháng 11, {d:0>2}:{d:0>2}", .{
+            7 + (i % 12), (i * 7) % 60,
+        });
+        // The item's name is the whole row, all three cells, because that is
+        // what the row says. The cells stay nodes of their own underneath it
+        // -- as a GTK row's do -- so that flat review can still reach any one
+        // of them; what the item adds is something saying they are one row of
+        // twenty.
+        fulls[i] = try std.fmt.bufPrint(&full_store[i], "{s}, {s}, {s}", .{ names[i], sizes[i], whens[i] });
+    }
+    // Rows wider than the box, which is what gives the horizontal bar
+    // something to be. 844 against a 636-unit viewport, chosen so that the
+    // name and the size still end exactly at the right edge and the column
+    // after them is the part you scroll to -- a file list's shape, and the
+    // reason a horizontal bar exists at all.
+    //
+    // `.none`: no row is current and none can be. The sidebar's `.one` is
+    // the other half of the pair.
+    file_list = try ui.List.init(t, access_tree, list_row, "Danh sách", &file_rows, &fulls, .none, .{
+        .row_width = .{ .fixed = 844 },
+        .row_height = 26,
+        .padding = 8,
+        .gap = 10,
+        .spacing = 4,
+        .corner_radius = 5,
+        // Striped, which the widget works out from each row's own position
+        // rather than from a colour written in here per row.
+        .row_alt = row_alt,
+    }, .{
         .width = .{ .grow = 1 },
         .height = .{ .grow = 1 },
         .padding = 8,
-        .gap = 4,
         .align_items = .stretch,
     });
+    const list = file_list.?.box;
     list_panel = list;
-    // Registered before the rows, so that they are its children: a node's
-    // parent is its nearest registered ancestor, which makes registration
-    // order the tree's shape. Before this the twenty rows' forty labels were
-    // siblings of the window -- forty labels in a row with nothing saying
-    // which two of them were one row, let alone that there were twenty.
-    _ = try register(t, list, .{ .role = .list, .name = "Danh sách" });
     t.setPaint(list, .{
         .background = card,
         .border_color = line,
@@ -1214,25 +1243,11 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         .corner_radius = 10,
         .clip_children = true,
     });
-    for (0..row_total) |i| {
-        // Wider than the box, which is what gives the horizontal bar
-        // something to be. 844 against a 636-unit viewport, chosen so that
-        // the name and the size still end exactly at the right edge and the
-        // column after them is the part you scroll to -- a file list's
-        // shape, and the reason a horizontal bar exists at all.
-        const row = try t.appendChild(list, .{
-            .axis = .row,
-            .width = .{ .fixed = 844 },
-            .height = .{ .fixed = 26 },
-            .flex_shrink = 0,
-            .padding = 8,
-            .gap = 10,
-            .align_items = .center,
-        });
-        t.setPaint(row, .{
-            .background = if (i % 2 == 0) row_alt else Color.transparent,
-            .corner_radius = 5,
-        });
+    for (file_list.?.items, 0..) |it, i| {
+        const row = it.box;
+        const name = names[i];
+        const size = sizes[i];
+        const when = whens[i];
         const d = try t.appendChild(row, .{
             .width = .{ .fixed = 8 },
             .height = .{ .fixed = 8 },
@@ -1241,24 +1256,6 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         t.setPaint(d, .{
             .background = if (i % 3 == 0) accent else dim,
             .corner_radius = 4,
-        });
-        var name_buf: [64]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "Hàng thứ {d} — tiếng Việt đã được tạo hình", .{i + 1});
-        var size_buf: [32]u8 = undefined;
-        const size = try std.fmt.bufPrint(&size_buf, "{d} KB", .{(i + 1) * 37});
-        // The item's name is the whole row, both labels, because that is what
-        // the row says. Its labels stay nodes of their own underneath it --
-        // as a GTK row's do -- so that flat review can still reach either
-        // half; what changes is that there is now something above them
-        // saying they are one row of twenty.
-        var when_buf: [32]u8 = undefined;
-        const when = try std.fmt.bufPrint(&when_buf, "12 tháng 11, {d:0>2}:{d:0>2}", .{
-            7 + (i % 12), (i * 7) % 60,
-        });
-        var item_buf: [160]u8 = undefined;
-        _ = try register(t, row, .{
-            .role = .list_item,
-            .name = try std.fmt.bufPrint(&item_buf, "{s}, {s}, {s}", .{ name, size, when }),
         });
         _ = try label(t, row, ui_font, atlas, name, bright);
         _ = try spacer(t, row);

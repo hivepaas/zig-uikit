@@ -7,12 +7,13 @@ A declarative GPU UI toolkit for Zig.
 > stack, a keyboard and input methods on both platforms that type into one
 > document, and an AT-SPI accessibility tree, exist and are tested. Both
 > backends draw text; accessibility is Linux-only so far.
-> There are **five** widgets — a text field, a push button, a check box, a
-> scroll bar and a radio group — and nothing else: no list, no menu, no
-> combo box. Expect the API to change without notice.
+> There are **six** widgets — a text field, a push button, a check box, a
+> scroll bar, a radio group and a list — and nothing else: no menu, no combo
+> box. The list is not keyboard-navigable yet, and that is named rather than
+> implied. Expect the API to change without notice.
 
 ```sh
-zig build test                           # 327 tests, no platform dependencies
+zig build test                           # 332 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 40 tests, needs a font installed
@@ -3019,6 +3020,10 @@ window:
 "not selected", is the `selectable` chapter arriving as sound. So is each
 bar's axis, and the row's third column, and the list's twenty.
 
+The radio button with no `1 of 3` after it is not the relation failing: Orca
+speaks a radio's position only for the **focused** one, and nothing here is
+focused. Measured later; see "A radio button's position" below.
+
 ### The claim that was read and not run
 
 The chapter above ended: *the group's label goes unsent as a relation —
@@ -3546,9 +3551,12 @@ across the whole tree, both lists. Falsified by putting the `list` back on
 the sidebar — one line said `WRONG`, which is the only reason to believe the
 other 91 mean anything.
 
-The toolkit does not enforce it, and that is deliberate for now: there is no
-list widget yet, so there is no single place that could. When one exists it
-owns this rule, and the check moves into its tests.
+~~The toolkit does not enforce it, and that is deliberate for now: there is no
+list widget yet, so there is no single place that could.~~ There is one in the
+next chapter, and it owns the rule by owning the box: `list.List.init` makes
+its own container and hands back rows, so a caller has nothing to put a
+heading in. The check stays in the walk anyway, because a rule true by
+construction is exactly the rule worth watching for a way around.
 
 ### What is still said twice
 
@@ -3559,6 +3567,130 @@ other — `_generate_new_ancestors` and `_generate_radio_button_group`. Taking
 the name off the panel would silence the first and ruin the second, which
 would leave the buttons called "theo tên" with nothing saying what of. It is
 measured, it is Orca's, and it is left alone.
+
+## The sixth widget, written because a measurement asked for it
+
+Every widget before this one existed because the interface needed a control.
+This one exists because the chapter above found that a hand-rolled list had
+been wrong twice in a way nothing on screen could show, and that the fix
+belonged somewhere a demo cannot put it. `src/list.zig` is that place.
+
+### What it owns, and the one thing that is the point
+
+The container, the rows, and the fact that those are the **only** children of
+the container. `init` makes its own box and hands back rows; the caller never
+gets the box the role sits on, which is the difference between a rule written
+in a comment and a rule a caller cannot break. The `list` that read out nine
+items when it had eleven children was a box this file had made and then put a
+heading in.
+
+What it does not own is what goes *in* a row. The sidebar's rows are a swatch
+and a caption; the file list's are a dot, a name, a size and a date in a
+column of its own. A widget that owned both would be a layout engine wearing
+a list's name, so a row is an element the caller fills — and both lists in
+the demo are now the same widget, which is the only evidence that it is not
+shaped around one caller.
+
+### Selection is a union, because the wrong default is a lie twenty times over
+
+```zig
+pub const Selection = union(enum) {
+    none,
+    one: ?usize,
+};
+```
+
+`.none` is a list of things and its rows do not report `selectable` at all;
+`.one` is a list you pick from, and `null` inside it is a list nothing has
+been picked from yet. Not a `bool` plus an index: twenty file rows reporting
+`selectable` would have a screen reader say "not selected" twenty times about
+a list that has no current item, which is the mistake the demo had got right
+by hand and which the type now makes hard. `radio.zig` deliberately refuses
+the `null` case — a radio group always has a choice — and the two widgets
+disagreeing about that is the correct outcome, not an inconsistency.
+
+### The same picture, to the byte
+
+Both lists were rebuilt on the widget and `docs/demo.png` has the same md5 it
+had before — `e383282…` — at 251 elements, which is the count the previous
+chapter's extra column box brought it to. That is the whole claim worth
+making about the rewrite: a widget that changed one pixel of a picture this
+careful would have changed something nobody asked it to.
+
+### `selected`, on the wire
+
+The probe's list is `.one` and a selection is driven through the bridge, so
+the state has a capture of its own:
+
+```
+member=StateChanged  detail=selected  detail1=0     -- row 1 lost it
+member=StateChanged  detail=selected  detail1=1     -- row 4 gained it
+                                                    -- selecting row 4 again: nothing
+member=StateChanged  detail=selected  detail1=0     -- selecting nothing: one node moves
+```
+
+The shape is the radio group's — two nodes moving in opposite directions, the
+one that lost it first — and the gap where a re-selection would be is the
+bridge sending nothing for an empty difference, which the caller never has to
+check for.
+
+### Five tests, and what each one fails for
+
+The tests are only worth their lines if they fail for the thing they are
+about, so each was made to:
+
+| what was broken | what failed |
+| --- | --- |
+| the stripe painted after selection | `selection beats the stripe` |
+| a row not told its own position | `selection beats the stripe` |
+| `selectable` set on every list | `a list you pick from…` |
+| the losing row's state not written | `selecting moves two rows` |
+| the role put on the caller's box | all five, 327/332 |
+| the row gap not the list's spacing | `a row's geometry is the list's` |
+
+The fourth line is the one worth keeping: putting the role back on a box the
+caller owns breaks every test in the file, which is what a widget's central
+claim should do.
+
+### A radio button's position, and why a listing looked like it disagreed
+
+A side finding, from checking a claim rather than from the widget. Two
+chapters disagree on their face: one has a table where Orca answers `1 of 3`,
+`2 of 3`, `3 of 3` for the radio group, and the next prints a listing where
+every radio reads `Sắp xếp theo tên not selected radio button` with no
+position at all.
+
+Both are right. `_generate_radio_button` returns before it reaches
+`_generate_position_in_list` unless `AXUtilities.is_focused(obj)`, so the
+position is spoken for the focused button and no other. Measured by leaving
+one focused and asking again:
+
+```
+  Sắp xếp theo tên  selected      radio button
+  Sắp xếp theo cỡ   not selected  radio button 2 of 3     <- the focused one
+  Sắp xếp theo ngày not selected  radio button
+```
+
+The oracle never showed this because it asks `get_position_in_set` directly,
+which has no opinion about focus. It is written down because a missing
+position in a listing reads like a missing relation, and it is not one.
+
+### What this does not do
+
+No keyboard. Neither list takes focus, so neither is a Tab stop and the
+arrows do not move inside one; `focus.isOneOfAGroup` still says `false` for
+`list_item` on purpose, and changing that moves both platforms' focus scripts
+and wants the shape `radio.zig` already has. No pointer either: the widget
+has `setHovered` and the four interaction bits, and nothing in the demo calls
+them, so hovering a row still gets the window's generic tint. A file list
+that lit up under the pointer and could not be clicked would be a lie, and
+which of those two lists should answer a click is a decision nothing has
+measured yet.
+
+The demo's windowless check that every `list` holds only `list_item` children
+stays where it is. It is now true by construction for both lists, which is
+exactly when a check is worth keeping: it is the thing that would notice the
+construction being got around.
 
 ## The Vulkan backend
 
