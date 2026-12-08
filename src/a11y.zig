@@ -332,6 +332,19 @@ pub const Relation = enum(u32) {
     /// "Object is labelled by one or more target objects." Read off
     /// `Atspi.RelationType`, where `label_for` is 1 and this is 2.
     labelled_by = 2,
+
+    /// "Object is a popup for another object", read off
+    /// `Atspi.RelationType` at 15.
+    ///
+    /// Orca reads it in exactly one place -- `scripts/toolkits/gtk/
+    /// script.py:_on_showing_changed`, to announce a popup the moment it is
+    /// shown -- and that is a *GTK* script, which a toolkit answering to its
+    /// own name does not get. So this changes nothing Orca says here. It is
+    /// sent on the same grounds as `member_of`: a client should be told,
+    /// not left to be right by agreement. What changes what Orca says is
+    /// the popup's place in the tree, which is a separate thing and is
+    /// measured in the README.
+    popup_for = 15,
 };
 
 /// What `access.State` means to AT-SPI, plus the states every live node has.

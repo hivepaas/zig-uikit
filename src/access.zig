@@ -251,6 +251,9 @@ pub const Node = struct {
     value: ?ValueSource = null,
     /// The node whose *name* labels this one, for AT-SPI's `labelled-by`.
     labelled_by: ?NodeId = null,
+    /// What this node pops up *for*: the control it is anchored to, for
+    /// AT-SPI's `popup-for`. Null for everything that is not a popup.
+    popup_for: ?NodeId = null,
     parent: NodeId,
     children: std.ArrayList(NodeId) = .empty,
     alive: bool = true,
@@ -263,6 +266,30 @@ pub const Info = struct {
     doc: ?*const Document = null,
     value: ?ValueSource = null,
     labelled_by: ?NodeId = null,
+    popup_for: ?NodeId = null,
+
+    /// Where to hang this node, when that is **not** where layout puts it.
+    ///
+    /// Everything else in this tree gets its parent from the layout tree:
+    /// the nearest ancestor element that already carries a node. That rule
+    /// is what makes `register` order the tree's shape, and what makes the
+    /// accessibility tree impossible to get quietly out of step with what is
+    /// on screen -- there is no second structure to keep in sync, because
+    /// there is no second structure.
+    ///
+    /// This is the one way out of it, and it exists for one reason. A popup
+    /// is anchored to the control that opened it, so in layout it is a child
+    /// of that control -- which is what makes it follow the control when the
+    /// list under it scrolls. AT-SPI wants the opposite: a popup is a
+    /// sibling near the top, with a `popup_for` relation back to the anchor.
+    /// Both are right about different things, and only one of them can be the
+    /// parent.
+    ///
+    /// Use it for popups and for nothing else. A node that sets this is a
+    /// node whose place in the accessibility tree no longer follows from
+    /// where it is drawn, and the cost of that is exactly the drift the rule
+    /// above prevents.
+    parent: ?NodeId = null,
 };
 
 pub const Tree = struct {
@@ -312,11 +339,19 @@ pub const Tree = struct {
     pub fn add(self: *Tree, layout: *const LayoutTree, el: Index, info: Info) Allocator.Error!NodeId {
         std.debug.assert(!self.by_element.contains(el));
         var owner: NodeId = root;
-        var up = layout.parentOf(el);
-        while (up != tree_mod.none) : (up = layout.parentOf(up)) {
-            if (self.by_element.get(up)) |p| {
-                owner = p;
-                break;
+        if (info.parent) |explicit| {
+            // See `Info.parent`: the escape hatch, for a popup and nothing
+            // else. Asserted alive rather than trusted, because a stale id
+            // here would silently reparent a subtree.
+            std.debug.assert(self.get(explicit) != null);
+            owner = explicit;
+        } else {
+            var up = layout.parentOf(el);
+            while (up != tree_mod.none) : (up = layout.parentOf(up)) {
+                if (self.by_element.get(up)) |p| {
+                    owner = p;
+                    break;
+                }
             }
         }
         const id: NodeId = @intCast(self.nodes.items.len);
@@ -331,6 +366,7 @@ pub const Tree = struct {
             .doc = info.doc,
             .value = info.value,
             .labelled_by = info.labelled_by,
+            .popup_for = info.popup_for,
             .parent = owner,
         });
         errdefer _ = self.nodes.pop();
@@ -465,6 +501,13 @@ pub const Tree = struct {
         }
         const n = self.get(id) orelse return;
         if (n.state.focusable) self.focus = id;
+    }
+
+    /// How many ids have been handed out, live or not. The bound for a walk
+    /// in registration order, which is what `focus.next` is: a dead node's
+    /// slot is kept, so the ids of the ones around it do not move.
+    pub fn len(self: *const Tree) usize {
+        return self.nodes.items.len;
     }
 
     /// Live nodes, counted. The bulk question AT-SPI's `Cache.GetItems` asks.

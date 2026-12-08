@@ -971,6 +971,27 @@ fn appendLabelledBy(arr: *c.DBusMessageIter, self: *Bridge, t: Target) void {
     _ = c.dbus_message_iter_close_container(arr, &entry);
 }
 
+/// `popup-for`, pointing at the control the popup is anchored to.
+///
+/// The same single-target shape as `labelled-by`, for the same reason: the
+/// relation holds an array and this toolkit has one answer.
+fn appendPopupFor(arr: *c.DBusMessageIter, self: *Bridge, t: Target) void {
+    const id = switch (t) {
+        .app => return,
+        .node => |n| n,
+    };
+    const node = self.access.get(id) orelse return;
+    const anchor = node.popup_for orelse return;
+    var entry: c.DBusMessageIter = undefined;
+    _ = c.dbus_message_iter_open_container(arr, c.DBUS_TYPE_STRUCT, null, &entry);
+    appendU32(&entry, @intFromEnum(a11y.Relation.popup_for));
+    var targets: c.DBusMessageIter = undefined;
+    _ = c.dbus_message_iter_open_container(&entry, c.DBUS_TYPE_ARRAY, "(so)", &targets);
+    appendNodeRef(&targets, self, .{ .node = anchor });
+    _ = c.dbus_message_iter_close_container(&entry, &targets);
+    _ = c.dbus_message_iter_close_container(arr, &entry);
+}
+
 fn appendMemberOf(arr: *c.DBusMessageIter, self: *Bridge, t: Target) void {
     const id = switch (t) {
         .app => return,
@@ -1270,6 +1291,7 @@ fn handleAccessible(self: *Bridge, msg: ?*c.DBusMessage, t: Target, member: []co
         _ = c.dbus_message_iter_open_container(&it, c.DBUS_TYPE_ARRAY, "(ua(so))", &arr);
         appendMemberOf(&arr, self, t);
         appendLabelledBy(&arr, self, t);
+        appendPopupFor(&arr, self, t);
         _ = c.dbus_message_iter_close_container(&it, &arr);
         send(self.conn, reply);
         return true;

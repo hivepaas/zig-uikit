@@ -121,47 +121,50 @@ pub fn arrow(at: *const access.Tree, from: NodeId, backward: bool) ?NodeId {
     return if (after != no_node) after else first;
 }
 
-/// Where Tab moves focus from `from` -- Shift+Tab with `backward` -- in tree
-/// order, wrapping at either end. From `no_node`, the first (or last). Null
-/// when nothing takes focus. `from` itself is the answer when it is the only
+/// Where Tab moves focus from `from` -- Shift+Tab with `backward` --
+/// wrapping at either end. From `no_node`, the first (or last). Null when
+/// nothing takes focus. `from` itself is the answer when it is the only
 /// thing that does, which is a Tab that goes nowhere and says so.
+///
+/// **In registration order, which is node id order.** That is what this
+/// repository has always said focus order is, and for a long time it was
+/// only incidentally true: this walked the accessibility tree depth-first,
+/// which gives the same sequence exactly as long as the tree's shape is the
+/// layout's. A popup is the one thing that breaks that -- AT-SPI wants it
+/// hung near the top of the tree, while on screen it is where its anchor is
+/// -- and walking the tree moved its controls to the end of the Tab order,
+/// which the demo's windowless check caught the moment it happened.
+///
+/// Registration order follows the build, which follows layout, which is
+/// reading order. So the id is the order, and a node's place in the
+/// accessibility tree is now free to be something else.
 pub fn next(at: *const access.Tree, from: NodeId, backward: bool, opt: Options) ?NodeId {
-    var w: Walk = .{ .from = from, .backward = backward, .opt = opt };
-    w.visit(at, access.Tree.root);
-    if (w.found) |f| return f;
-    // Wrapped: the first going forward, the last going back.
-    return if (backward) w.last else w.first;
-}
+    var first: ?NodeId = null;
+    var last: ?NodeId = null;
+    var before: ?NodeId = null;
+    var found: ?NodeId = null;
+    var passed = false;
 
-const Walk = struct {
-    from: NodeId,
-    backward: bool,
-    opt: Options,
-    passed: bool = false,
-    first: ?NodeId = null,
-    last: ?NodeId = null,
-    /// Going back: the last candidate before `from`.
-    before: ?NodeId = null,
-    found: ?NodeId = null,
-
-    fn visit(self: *Walk, at: *const access.Tree, id: NodeId) void {
-        if (self.found != null and !self.backward) return;
-        const n = at.get(id) orelse return;
-        const candidate = takesTab(at, id, n, self.opt);
+    for (0..at.len()) |i| {
+        const id: NodeId = @intCast(i);
+        const n = at.get(id) orelse continue;
+        const candidate = takesTab(at, id, n, opt);
         if (candidate) {
-            if (self.first == null) self.first = id;
-            self.last = id;
+            if (first == null) first = id;
+            last = id;
         }
-        if (id == self.from) {
-            self.passed = true;
-            if (self.backward and self.before != null) self.found = self.before;
+        if (id == from) {
+            passed = true;
+            if (backward and before != null) found = before;
         } else if (candidate) {
-            if (!self.passed) self.before = id;
-            if (!self.backward and self.passed and self.found == null) self.found = id;
+            if (!passed) before = id;
+            if (!backward and passed and found == null) found = id;
         }
-        for (at.children(id)) |c| self.visit(at, c);
     }
-};
+    if (found) |f| return f;
+    // Wrapped: the first going forward, the last going back.
+    return if (backward) last else first;
+}
 
 /// The node a press on layout element `el` lands on: the one it carries, or
 /// the nearest registered ancestor's. A click on the field's text lands on
@@ -303,6 +306,98 @@ test "Tab goes through what takes focus in reading order, and wraps" {
     try testing.expectEqual(@as(?NodeId, f.button), next(&f.at, f.field2, true, .{}));
     try testing.expectEqual(@as(?NodeId, f.field2), next(&f.at, f.field, true, .{}));
     try testing.expectEqual(@as(?NodeId, f.field2), next(&f.at, no_node, true, .{}));
+}
+
+test "a popup hung at the top keeps its place in the Tab order" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    // A popup anchored to the card: in layout it is inside the card, and in
+    // the accessibility tree it hangs off the root, which is what AT-SPI
+    // wants and what `access.Info.parent` exists for.
+    const pop_el = try f.lt.appendChild(f.lt.parentOf(f.button), .{});
+    const pop = try f.at.add(&f.lt, pop_el, .{
+        .role = .group,
+        .name = "popup",
+        .parent = access.Tree.root,
+        .popup_for = f.card,
+    });
+    // Its contents are registered after it and find it the ordinary way --
+    // the override moves one node, not a subtree.
+    const inner_el = try f.lt.appendChild(pop_el, .{});
+    const inner = try f.at.add(&f.lt, inner_el, .{
+        .role = .button,
+        .name = "Close",
+        .state = .{ .focusable = true },
+    });
+    try testing.expectEqual(@as(?NodeId, access.Tree.root), f.at.parent(pop));
+    try testing.expectEqual(@as(?NodeId, pop), f.at.parent(inner));
+    try testing.expectEqual(@as(?NodeId, f.card), f.at.get(pop).?.popup_for);
+
+    // And the Tab order is registration order, so the popup's button comes
+    // after `field2` -- where it was registered -- and not wherever a walk
+    // of the tree would now put it. Walking the tree would visit the root's
+    // children in order and reach the popup last; it is last here too only
+    // because it was registered last, which is the distinction this test is
+    // for. The next one moves it.
+    try testing.expectEqual(@as(?NodeId, inner), next(&f.at, f.field2, false, .{}));
+    try testing.expectEqual(@as(?NodeId, f.field), next(&f.at, inner, false, .{}));
+    try testing.expectEqual(@as(?NodeId, f.field2), next(&f.at, inner, true, .{}));
+}
+
+test "registration order is the Tab order, not the shape of the tree" {
+    // The structure that tells the two orders apart, which is the one the
+    // demo has. A popup is hung at the root early; its contents are
+    // registered next; *then* more controls are registered inside the
+    // sibling that came before it. A depth-first walk reaches that sibling's
+    // controls first, because the sibling is the root's earlier child.
+    // Registration order reaches the popup's first, because they were built
+    // first. Only one of those is reading order, and it is the second.
+    var lt = try LayoutTree.init(testing.allocator);
+    defer lt.deinit();
+    var at = try access.Tree.init(testing.allocator, "w");
+    defer at.deinit();
+
+    const focusable: access.State = .{ .focusable = true };
+    const side_el = try lt.appendChild(lt.root(), .{});
+    const side = try at.add(&lt, side_el, .{ .role = .group, .name = "sidebar" });
+
+    // Anchored inside the sidebar on screen, hung at the root in the tree.
+    const pop_el = try lt.appendChild(side_el, .{});
+    _ = try at.add(&lt, pop_el, .{ .role = .group, .name = "popup", .parent = access.Tree.root });
+    const inner_el = try lt.appendChild(pop_el, .{});
+    const inner = try at.add(&lt, inner_el, .{ .role = .button, .name = "in popup", .state = focusable });
+
+    // Registered after the popup's contents, and *under the sidebar*, which
+    // the root reaches before the popup.
+    const below_el = try lt.appendChild(side_el, .{});
+    const below = try at.add(&lt, below_el, .{ .role = .button, .name = "below", .state = focusable });
+
+    try testing.expect(inner < below);
+    try testing.expectEqual(@as(?NodeId, side), at.parent(below));
+    try testing.expectEqual(@as(?NodeId, access.Tree.root), at.parent(at.nodeFor(pop_el).?));
+
+    // Registration order: the popup's button, then the one below it. A walk
+    // of the tree gives the opposite, and that is the bug this guards.
+    try testing.expectEqual(@as(?NodeId, below), next(&at, inner, false, .{}));
+    try testing.expectEqual(@as(?NodeId, inner), next(&at, below, false, .{}));
+    try testing.expectEqual(@as(?NodeId, inner), next(&at, no_node, false, .{}));
+    try testing.expectEqual(@as(?NodeId, below), next(&at, no_node, true, .{}));
+    try testing.expectEqual(@as(?NodeId, inner), next(&at, below, true, .{}));
+
+    // And the popup's subtree really did move: nothing of it is under the
+    // sidebar, which is what makes the order above a claim about
+    // registration and not about a tree that happens to agree.
+    try testing.expectEqual(@as(usize, 1), countIn(&at, side));
+}
+
+/// How many nodes hang under `id`, for a test that cares that a subtree
+/// moved rather than that a parent pointer changed.
+fn countIn(at: *const access.Tree, id: NodeId) usize {
+    var n: usize = 0;
+    for (at.children(id)) |c| n += 1 + countIn(at, c);
+    return n;
 }
 
 test "on a Mac without keyboard navigation, Tab skips the button" {

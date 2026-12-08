@@ -12,7 +12,7 @@ A declarative GPU UI toolkit for Zig.
 > combo box. Expect the API to change without notice.
 
 ```sh
-zig build test                           # 325 tests, no platform dependencies
+zig build test                           # 327 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 36 tests, needs a font installed
@@ -3285,6 +3285,11 @@ whole thing impossible to get subtly out of step with the layout. A popover
 is the first thing that wants out of that, and it is named here rather than
 worked around.
 
+~~named here rather than worked around~~ Worked around since, with one
+documented escape hatch and a rewritten Tab walk — see "A popup where AT-SPI
+wants it" below. The sibling shape is what bought back the nine words this
+one was costing; the relation, which was already being sent, bought none.
+
 ### A lie the client requires
 
 Six of the probe's eight rows are scrolled out of sight, and all eight tell a
@@ -3317,8 +3322,10 @@ Measured, and sent — see "Asking what Orca would *say*" below. The fallback
 turned out to work, and the relation is sent for a different reason than the
 one that was guessed at.
 
-`popup-for` on the popover, for the reason two chapters up: the relation and
-the shape it implies are one piece of work, not two.
+~~`popup-for` on the popover, for the reason two chapters up: the relation and
+the shape it implies are one piece of work, not two.~~ Both done — and they
+were one piece of work, in that the relation alone measured as changing
+nothing.
 
 Neither list takes focus, so their items are not a Tab stop and the arrow
 keys do not move between them — the sidebar's selection is something a screen
@@ -3342,6 +3349,100 @@ One macOS-specific doubt worth writing down: with a radio focused the field is
 not the text target, so an arrow should arrive as an ordinary key the way
 Space already does with the button focused. That is reasoning from the code,
 not a measurement, and the macOS script has never been run.
+
+## A popup where AT-SPI wants it, and the nine words that cost
+
+Two chapters ago the popover's shape was named as wrong and left that way:
+its accessibility parent was the row it is anchored to, because that is
+where layout puts it, and AT-SPI wants a popup to be a **sibling** with a
+`popup-for` relation back to its anchor. This is that piece of work. It is
+one piece and not two, because the relation on its own turns out to change
+nothing at all.
+
+### The nine words a Tab was costing
+
+What a blind user hears when Tab leaves the text field for the check box is
+`generate_context` plus `generate_speech`, in that order, and the first of
+those reads the new object's ancestors. Run against the real window, with
+the popover under the row:
+
+```
+context: ['Điều hướng', 'List with 9 items', 'Tài liệu',
+          'Thư mục này nằm trong hộp cuộn nhưng vẫn vẽ được ra ngoài.', …, 'panel']
+```
+
+`Điều hướng` is the navigation sidebar and `List with 9 items` is its size.
+Neither has anything to do with the check box; they are there because the
+check box was, transitively, inside a list item. Hung at the window instead:
+
+```
+context: ['Tài liệu',
+          'Thư mục này nằm trong hộp cuộn nhưng vẫn vẽ được ra ngoài.', …, 'panel']
+```
+
+The sidebar and its count are gone and the popover's own name is first. Both
+readings are `orca.speech_generator.SpeechGenerator.generate_context` on the
+running window, not a model of it — the measurement is in
+`tools/a11y_speech.py`'s generator, with the `priorObj` a Tab from the field
+would supply.
+
+### The relation was already there, and changed nothing
+
+The honest version of the before/after above is that `popup-for` was sent in
+*both* runs. Only the parent differed:
+
+```
+before   parent : list item 'Tài liệu'     relations: 1  type 15 -> [('list item', 'Tài liệu')]
+after    parent : frame 'zig-uikit demo'   relations: 1  type 15 -> [('list item', 'Tài liệu')]
+```
+
+So the relation is not what bought those nine words back. Orca reads
+`popup-for` in exactly one place — `scripts/toolkits/gtk/script.py`'s
+`_on_showing_changed` — and that is a *GTK* script, which a toolkit answering
+to its own name does not get. The relation is sent because it is what the
+protocol asks for and because a client that is not Orca may read it, and it
+is documented in `src/a11y.zig` as read by nobody here. What changed what
+Orca says is the popup's **place in the tree**.
+
+### One escape hatch, and what it may be used for
+
+A node's parent is its nearest registered ancestor in layout. That rule is
+what makes registration order the tree and what makes the tree impossible to
+get quietly out of step with the thing on screen, so breaking it needed a
+reason rather than a convenience. `access.Info.parent` is the one way out,
+it asserts the node it names exists, and its doc comment says what it is
+for: a popup is anchored to the control that opened it and belongs beside it,
+not beneath it. Nothing else in the demo uses it.
+
+### Registration order *is* the Tab order — now literally
+
+`focus.next` walked the accessibility tree depth-first. That equals
+registration order only while the tree's shape is layout's, which is exactly
+the invariant the escape hatch breaks, and the demo's windowless walk said so
+before anything else did: the popover was reparented, nothing else was
+touched, and the line that checks the Tab order said `WRONG` on the next run.
+The check box and the button live inside the popover, so moving it moved them
+in the walk and not on screen.
+
+`next` iterates node ids instead, `0..at.len()`, skipping the dead ones. The
+README has claimed registration order is focus order since the second widget;
+it is now true by construction rather than by the two orders happening to
+agree. Two tests hold it: one puts a popup at the root and checks it keeps its
+place between its neighbours, and one builds a tree whose shape and whose id
+order disagree. Restoring the depth-first walk fails the second — `326/327`
+— which is the only reason to believe it is a test.
+
+### What this did not do
+
+Nothing was done about the sidebar itself, and tabbing into the radio group
+still says `Điều hướng List with 9 items Sắp xếp panel …` for the same reason
+the check box used to: the sidebar is registered as a `list` and also holds a
+label and the radio group, which is a shape no screen reader should be asked
+to read. That is a demo bug, not a toolkit one, and it is the next thing.
+
+`popup-for` has no macOS counterpart here. AppKit does not model a popup that
+way at all, and the adapter is still never told about a state change, which is
+a bigger hole than this one.
 
 ## The Vulkan backend
 

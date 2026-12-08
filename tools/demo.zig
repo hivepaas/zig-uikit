@@ -779,7 +779,7 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         // is no current file, and a screen reader told that twenty rows were
         // each "not selected" would be saying something untrue twenty times.
         // Here the highlight on screen is exactly what the bit means.
-        _ = try register(t, row, .{
+        const row_node = try register(t, row, .{
             .role = .list_item,
             .name = name,
             .state = .{ .selectable = true, .selected = selected },
@@ -827,7 +827,24 @@ pub fn buildUi(t: *Tree, fonts: ?*Fonts) !void {
         // popover is the one thing on screen whose contents a screen reader
         // most needs to hear as a unit, because sighted users are told it is
         // one by its shadow.
-        _ = try register(t, pop, .{ .role = .group, .name = "Tài liệu" });
+        // Hung on the window rather than on the row, which is the one place
+        // in this interface where the accessibility tree is *not* the layout
+        // tree. In layout the popover is a child of this row, because that
+        // is what makes it follow the row; in AT-SPI a popup is a sibling
+        // near the top with a relation back to its anchor. Without the
+        // override, tabbing into the check box inside it made Orca say
+        // "Điều hướng, List with 9 items" and then read the popover's whole
+        // body, because the check box was nine-items deep in the navigation.
+        //
+        // `popup_for` is the other half, and it is sent for conformance
+        // rather than for effect: Orca reads that relation only in its GTK
+        // script. The thing that changes what it says is the line above.
+        _ = try register(t, pop, .{
+            .role = .group,
+            .name = "Tài liệu",
+            .parent = ui.access.Tree.root,
+            .popup_for = row_node,
+        });
         _ = try label(t, pop, strong_font, atlas, "Tài liệu", Color.white);
         // One paragraph, broken by the line breaker. It used to be two labels
         // with the break typed in by hand, which is what a toolkit with no
@@ -1889,6 +1906,25 @@ fn walkTreeShape(at: *const ui.access.Tree) u32 {
     const pop = at.nodeFor(popover_el) orelse ui.access.no_node;
     const pop_node = at.get(pop);
     check.is(pop_node != null and pop_node.?.role == .group, "the popover is a group of its own", &wrong);
+
+    // Hung at the window and not inside the row it is anchored to. Tabbing
+    // into it used to make Orca read "Điều hướng, List with 9 items" and the
+    // popover's whole body before reaching the control, because the control
+    // was nine items deep in the navigation list.
+    check.is(at.parent(pop) == ui.access.Tree.root, "hung at the window, not inside the row", &wrong);
+    // And the relation back to the anchor, which is the half AT-SPI asks for
+    // and Orca reads only in its GTK script.
+    const anchored = if (pop_node) |n| n.popup_for else null;
+    check.is(
+        anchored != null and at.get(anchored.?) != null and at.get(anchored.?).?.role == .list_item,
+        "with `popup-for` back to the row it belongs to",
+        &wrong,
+    );
+    check.is(
+        anchored != null and at.get(anchored.?).?.state.selected,
+        "which is the selected one",
+        &wrong,
+    );
     check.is(
         pop_node != null and at.children(pop).len >= 4,
         "with its heading, paragraphs and controls inside it",
