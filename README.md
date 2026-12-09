@@ -13,7 +13,7 @@ A declarative GPU UI toolkit for Zig.
 > Expect the API to change without notice.
 
 ```sh
-zig build test                           # 335 tests, no platform dependencies
+zig build test                           # 339 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 40 tests, needs a font installed
@@ -3916,6 +3916,27 @@ the entire reason those counts are in the assertions. With them shifted:
 Run here, on this machine's compositor. Falsified too: with
 `isCurrentInGroup` forgetting `selected`, Tab enters the sidebar at the first
 row instead of the selected one and the script says **4 wrong of 33**.
+
+And run the other way, which is the half that matters for a step sent as a
+key rather than fed to a queue. `tools/compositor_checks.sh` is **31 of 31**
+with this change, the five `sway-*-focus` among them — the same script
+through a headless sway's *virtual pointer and keyboard*, at 1, 1.25, 1.5,
+1.75 and 2. Falsified there as well, since passing under one path says
+nothing about the other: the same broken `isCurrentInGroup` gives
+
+```
+FAIL  sway-1-focus    exit 1: error: FocusScriptDiverged; 33 steps, 4 wrong
+```
+
+One thing about running the suite by hand, learned by leaving a stray demo
+up: no check gets a bus of its own. `sway-at-point` uses whatever
+accessibility bus is there — CI hands the whole run a private one with
+`dbus-run-session`, a run here gets the session's — and it is the only check
+that asks that bus anything, so it is the only one another copy of the demo
+can break. It refuses rather than guess: `2 applications on the bus are
+called 'zig-uikit demo'; want one`, which the suite counts as a failure and
+which is not one. The window each check drives is sealed inside a compositor
+of its own; the bus it registers on is not.
 
 The macOS script went from 26 steps to 30 and has still never been run. One
 thing in it is worth writing down because it changed meaning: its last Tab
