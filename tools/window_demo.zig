@@ -435,6 +435,10 @@ const focus_steps = [_][]const u8{
     "two clicks 100 ms apart select a word: counted here, not by the compositor",
     "a click 600 ms later is one click again",
     "a drag onto the next line selects across the break",
+    "a click on a place selects it and focuses it, both at once",
+    "a click on the place already selected moves nothing",
+    "a click on a file row selects nothing and leaves focus where it was",
+    "the pointer lights the place it is on, and the window tints nothing",
 };
 
 /// A point inside the character at byte `b` of the field, `frac` of the way
@@ -443,6 +447,21 @@ fn charPoint(t: *const ui.Tree, s: []const u8, b: usize, frac: f32) ui.Point {
     const n = std.unicode.utf8ByteSequenceLength(s[b]) catch 1;
     const r = demo.editableRangeRect(t, .{ .start = b, .end = b + n });
     return .{ .x = r.x + r.w * frac, .y = r.y + r.h / 2 };
+}
+
+/// The middle of a sidebar row, over its caption rather than its swatch. A
+/// press there lands on what the caller put in the row, so it reaches the row
+/// only by the walk `focus.choosesOnPress` does -- which is the half of a
+/// click on a row that a unit test cannot tell apart from the easy case.
+fn placePoint(t: *const ui.Tree, i: usize) ui.Point {
+    const r = t.bounds(demo.nav_list.?.items[i].box);
+    return .{ .x = r.x + r.w * 0.6, .y = r.y + r.h / 2 };
+}
+
+/// The middle of a file row, whose parts are each a node of their own.
+fn filePoint(t: *const ui.Tree, i: usize) ui.Point {
+    const r = t.bounds(demo.file_list.?.items[i].box);
+    return .{ .x = r.x + r.w * 0.2, .y = r.y + r.h / 2 };
 }
 
 /// Where `--focus` puts its input: straight into the window's queues, as the
@@ -467,7 +486,17 @@ const Driver = struct {
         // units already, so a point goes as it is at any scale.
         const s = self.win.scale;
         if (self.virt) |v| return v.moveTo(p.x, p.y, self.win.width, self.win.height);
-        if (self.vnc) |v| try v.move(p.x * s, p.y * s) else self.win.feedMotion(p.x, p.y);
+        if (self.vnc) |v| {
+            try v.move(p.x * s, p.y * s);
+        } else {
+            // The enter a compositor sends before any motion. Without it the
+            // window holds `pointer_inside` false and the hover highlight
+            // never asks what is under the pointer, so a hover step passes
+            // under sway and fails fed straight into the queues -- which is
+            // how this was found.
+            self.win.feedPointerIn(p.x, p.y);
+            self.win.feedMotion(p.x, p.y);
+        }
     }
 
     /// `ms` is the time the window is given: by the direct path, and by the
@@ -1344,6 +1373,32 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     30 => on_field and std.mem.eql(u8, s[sel.start..sel.end], "này"),
                     31 => on_field and sel.start == sel.end and sel.start >= nay and sel.start <= nay + "này".len,
                     32 => on_field and sel.start == nay and sel.end == std.mem.indexOf(u8, s, "dòng.").?,
+                    // A click chooses the row and focuses it in one press.
+                    // Before `focus.choosesOnPress`, focus moved here and the
+                    // selection stayed on the third place, which left the
+                    // group's one Tab stop behind on a row nobody had
+                    // touched. `onPlace` asks both questions, so this step
+                    // fails either way round.
+                    33 => onPlace(l, &ax, focus.node, 0) and focus.activated == 11,
+                    // Choosing the row that is already chosen is a call that
+                    // moves nothing: `select` returns the states both rows
+                    // still have, and `stateChanged` sends nothing for a
+                    // difference that is empty.
+                    34 => onPlace(l, &ax, focus.node, 0) and focus.activated == 12,
+                    // A list you cannot pick from takes no clicks: no
+                    // selection, no activation, and focus left on the place
+                    // the last click put it. The row is not focusable, so
+                    // `onPress` walks past it and finds nothing above it that
+                    // is either.
+                    35 => onPlace(l, &ax, focus.node, 0) and focus.activated == 12 and
+                        demo.file_list.?.current() == null,
+                    // The list owns the highlight on its rows, so the
+                    // window's generic tint is on nothing at all -- the
+                    // second-owner bug `src/button.zig` measured, not
+                    // repeated for a sixth widget. The file row the pointer
+                    // left is dark again, and the one it sat on never lit.
+                    36 => demo.nav_rows[1].state.hovered and !demo.nav_rows[0].state.hovered and
+                        hovered == 0 and !demo.file_rows[1].state.hovered,
                     else => unreachable,
                 };
                 if (!ok) focus_wrong += 1;
@@ -1433,6 +1488,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
                         try driver.move(to);
                         try driver.button(false, ms + 300);
                     },
+                    // The sidebar's first place, which the keyboard left
+                    // unselected: step 19 left the selection on the third.
+                    33 => try driver.click(placePoint(&t, 0), ms),
+                    34 => try driver.click(placePoint(&t, 0), ms),
+                    // A row of the file list, which is `.none`.
+                    35 => try driver.click(filePoint(&t, 1), ms),
+                    36 => try driver.move(placePoint(&t, 1)),
                     else => unreachable,
                 }
                 focus_at += 1;
@@ -1697,6 +1759,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
             switch (ev.kind) {
                 .down => {
                     if (ui.focus.onPress(&ax, node, Focus.options)) |n| focus.set(n);
+                    // A row is chosen by the press, not armed by it, and
+                    // `activate` is the same path an arrow takes: moving
+                    // inside a group is choosing, and so is pressing inside
+                    // one. `press.down` below arms nothing here, because a
+                    // row is not pressable -- which is exactly why this line
+                    // has to exist for a click on a row to do anything.
+                    if (ui.focus.choosesOnPress(&ax, node)) |row| focus.activate(row);
                     _ = focus.press.down(&ax, node);
                 },
                 .dragged => focus.press.moved(&ax, node),

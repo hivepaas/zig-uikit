@@ -702,6 +702,26 @@ pub const Window = struct {
         self.kinetic.cancel();
     }
 
+    /// The pointer arrived in the window at `x`, `y`, in surface units. What
+    /// `wl_pointer.enter` calls, less the cursor work that needs the
+    /// compositor's serial.
+    ///
+    /// A test that feeds motion without this one first is feeding a sequence
+    /// no compositor sends, and the window believes the pointer is still
+    /// outside: `pointer_inside` is the bit the hover highlight asks before
+    /// it asks what is under the pointer.
+    ///
+    /// Measured, by taking this call back out and running both paths: a
+    /// `--focus` whose hover step passes under sway, where the compositor's
+    /// own pointer enters the surface, and fails under Weston, whose checks
+    /// feed the window's queues directly -- `sway-1-focus 37 steps, 0 wrong`
+    /// against `weston-1-focus ... 37 steps, 1 wrong`.
+    pub fn feedPointerIn(self: *Window, x: f32, y: f32) void {
+        self.pointer_inside = true;
+        self.pointer_x = x;
+        self.pointer_y = y;
+    }
+
     /// The pointer moved to `x`, `y` in surface units: a drag, with the
     /// button down. What `wl_pointer.motion` calls, and what a test calls to
     /// move a pointer the compositor has not got.

@@ -308,6 +308,21 @@ pub fn hoverControl(t: *Tree, el: Index) bool {
         _ = g.refresh(t);
         on = on or g.indexOf(t, el) != null;
     }
+    // Both lists, and the whole of each list's box rather than only its rows.
+    // The sidebar lights the row under the pointer; the file list is `.none`
+    // and lights nothing, and answers yes anyway -- the rows and the gaps
+    // between them are the list's paint either way, and a generic tint over
+    // them would be the second owner `src/button.zig` measured.
+    if (nav_list) |*l| {
+        l.setHovered(t, el);
+        _ = l.refresh(t);
+        on = on or l.contains(t, el);
+    }
+    if (file_list) |*l| {
+        l.setHovered(t, el);
+        _ = l.refresh(t);
+        on = on or l.contains(t, el);
+    }
     for (bars()) |b| {
         // The *thumb*, not the bar: pointing at the groove is not pointing
         // at the thing you can drag, and lighting the thumb for it would

@@ -57,6 +57,32 @@
 //! there is nothing for an arrow to do and twenty of them would be twenty
 //! stops. The two halves are one rule: focusable exactly where selectable.
 //!
+//! ## The pointer, which chooses on the press
+//!
+//! A click selects the row under it, and the *press* does it rather than the
+//! release: `focus.choosesOnPress`. A row is not pressable, so `focus.Press`
+//! arms nothing on it, and before that function existed a click moved focus
+//! to a row and left the selection where it was -- which in a list is not a
+//! small discrepancy, because the group's one Tab stop *is* the selection,
+//! so tabbing out and back threw the clicked row away.
+//!
+//! Hover follows the same rule as focus: **lit exactly where pickable**. A
+//! `.none` list lights nothing, since a row a click cannot choose has no
+//! business looking like it is about to be chosen. `contains` is the
+//! question a window asks before tinting what is under the pointer, and it
+//! is not `indexOf`: the gap between two rows is this widget's paint too.
+//!
+//! Selection beats hover. `control.fillFor` on its own does not do that --
+//! it folds selection into *resting* and puts hover above resting -- so
+//! `rowPaintFor` passes the selected colour as the hovered one. A press
+//! still beats both.
+//!
+//! What the pointer does **not** do: arm a row. Nothing sets that bit, and
+//! `Look.row_armed` is painted only for a caller that tracks a press itself.
+//! Nor a drag across rows, a rubber band, a Shift-click range or a
+//! Control-click toggle: `Selection` is `one` or `none`, and a range is a
+//! third shape in that union rather than a flag on this one.
+//!
 //! It allocates nothing: `init` takes the caller's storage for the rows.
 
 const std = @import("std");
@@ -167,7 +193,14 @@ pub fn rowPaintFor(look: Look, st: State, selected: bool, index: usize) Paint {
     return .{
         .background = control.fillFor(.{
             .resting = resting,
-            .hovered = look.row_hovered,
+            // Selection beats hover, which `fillFor` on its own does not do:
+            // it folds selection into *resting*, and hover sits above
+            // resting, so the pointer used to wipe the selection colour off
+            // the row that was selected. Measured by a test written to check
+            // the opposite. A press still beats both, because a press on the
+            // selected row is the one gesture that has something to say
+            // about it.
+            .hovered = if (selected) look.row_selected else look.row_hovered,
             .armed = look.row_armed,
             .disabled = look.row_disabled,
         }, st),
@@ -299,8 +332,27 @@ pub const List = struct {
         };
     }
 
+    /// Whether `el` is this list's box or anything inside it -- a row, what a
+    /// caller put in a row, or the background between two rows.
+    ///
+    /// Not the same question as `indexOf`, and the difference matters to a
+    /// window that tints whatever is under the pointer unless a widget says
+    /// it owns the paint there: the gap between two rows is the list's, and a
+    /// generic highlight on it would be a second owner of a colour this
+    /// widget decides.
+    pub fn contains(self: List, t: *const Tree, el: Index) bool {
+        return el != tree_mod.none and t.isWithin(el, self.box);
+    }
+
+    /// Lights the row under the pointer, and unlights the rest.
+    ///
+    /// A `.none` list lights nothing, which is the same rule as `focusable`
+    /// and for the same reason: *lit exactly where pickable*. A row that a
+    /// click cannot choose and an arrow cannot reach has no business looking
+    /// like it is about to be chosen, and twenty file rows that lit under the
+    /// pointer would promise twenty times that something would happen.
     pub fn setHovered(self: *List, t: *const Tree, el: Index) void {
-        const on = self.indexOf(t, el);
+        const on = if (self.selection == .none) null else self.indexOf(t, el);
         // Every row is told, not just the one under the pointer: leaving one
         // is as much a change as arriving on another.
         for (self.items, 0..) |*it, i| it.state.hovered = (on != null and on.? == i);
@@ -618,4 +670,87 @@ test "an arrow moves inside the list, and selecting keeps the row focusable" {
     // not this widget's -- checked here because a list is the first thing to
     // meet it with more than three members.
     try testing.expectEqual(h.l.items[3].node, focus.arrow(&h.at, h.l.items[0].node, true).?);
+}
+
+test "a press chooses the row under the pointer, and the Tab stop comes with it" {
+    var h: Harness = undefined;
+    try h.init(.{ .one = 0 }, .{});
+    defer h.deinit();
+
+    // What this measured before `focus.choosesOnPress` existed: pressing the
+    // fourth row focused it, left the selection on the first, and left the
+    // list's one Tab stop on the first -- so tabbing out and back threw away
+    // the row the user had clicked. Focus and selection in a list are one
+    // thing, and a press has to move both.
+    const row3 = h.l.items[3].node;
+    const chosen = focus.choosesOnPress(&h.at, row3).?;
+    try testing.expectEqual(row3, chosen);
+    _ = h.l.select(&h.t, &h.at, h.l.indexOfNode(chosen).?);
+
+    try testing.expectEqual(@as(?usize, 3), h.l.current());
+    try testing.expectEqual(row3, focus.next(&h.at, access.no_node, false, .{}).?);
+    // And the row that lost it is still a row a Tab can reach *through* the
+    // group, which is what `stateOf` writing every bit is for.
+    try testing.expect(h.at.get(h.l.items[0].node).?.state.focusable);
+    try testing.expect(!h.at.get(h.l.items[0].node).?.state.selected);
+}
+
+test "the pointer lights the row it is on, and nothing in a list you cannot pick" {
+    var h: Harness = undefined;
+    try h.init(.{ .one = 0 }, .{});
+    defer h.deinit();
+
+    h.l.setHovered(&h.t, h.l.items[2].box);
+    for (h.l.items, 0..) |it, i| try testing.expectEqual(i == 2, it.state.hovered);
+    // `setHovered` moves the bits and `refresh` writes the paint, which is
+    // the shape every other widget here has: a caller that forgets the
+    // second call changes nothing on screen.
+    _ = h.l.refresh(&h.t);
+    try testing.expectEqual(h.l.look.row_hovered, h.t.paint(h.l.items[2].box).background);
+
+    // Leaving one is as much a change as arriving on another: a pointer that
+    // has left the list lights nothing, and a version that returned on the
+    // first hit would leave the old row lit.
+    h.l.setHovered(&h.t, tree_mod.none);
+    for (h.l.items) |it| try testing.expect(!it.state.hovered);
+
+    // Selection wins over hover on the row that has both, and a press still
+    // wins over selection. The first of those three was wrong until this
+    // test asked: `fillFor` puts hover above resting and `rowPaintFor` folds
+    // selection into resting, so pointing at the selected row un-coloured it.
+    h.l.setHovered(&h.t, h.l.items[0].box);
+    _ = h.l.refresh(&h.t);
+    try testing.expectEqual(h.l.look.row_selected, h.t.paint(h.l.items[0].box).background);
+    h.l.items[0].state.armed = true;
+    _ = h.l.refresh(&h.t);
+    try testing.expectEqual(h.l.look.row_armed, h.t.paint(h.l.items[0].box).background);
+}
+
+test "a list of things lights no row, because a pointer cannot pick one either" {
+    var h: Harness = undefined;
+    try h.init(.none, .{});
+    defer h.deinit();
+
+    // Lit exactly where pickable: the same rule as focusable, and for the
+    // same reason. Twenty file rows lighting under the pointer would promise
+    // twenty times that something was about to happen.
+    h.l.setHovered(&h.t, h.l.items[1].box);
+    for (h.l.items) |it| try testing.expect(!it.state.hovered);
+    try testing.expectEqual(@as(?NodeId, null), focus.choosesOnPress(&h.at, h.l.items[1].node));
+}
+
+test "the list owns the paint between its rows, not just on them" {
+    var h: Harness = undefined;
+    try h.init(.{ .one = 0 }, .{});
+    defer h.deinit();
+
+    // `indexOf` answers "which row"; `contains` answers "is this mine at
+    // all". A window that tints whatever is under the pointer unless a
+    // widget claims it needs the second question: the gap between two rows
+    // is the list's, and `indexOf` says null there.
+    try testing.expect(h.l.contains(&h.t, h.l.box));
+    try testing.expect(h.l.contains(&h.t, h.l.items[2].box));
+    try testing.expectEqual(@as(?usize, null), h.l.indexOf(&h.t, h.l.box));
+    try testing.expect(!h.l.contains(&h.t, h.t.root()));
+    try testing.expect(!h.l.contains(&h.t, tree_mod.none));
 }

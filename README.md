@@ -9,11 +9,11 @@ A declarative GPU UI toolkit for Zig.
 > backends draw text; accessibility is Linux-only so far.
 > There are **six** widgets — a text field, a push button, a check box, a
 > scroll bar, a radio group and a list — and nothing else: no menu, no combo
-> box. The list has a keyboard and no pointer: arrows select, clicks do not.
-> Expect the API to change without notice.
+> box. The list picks one row or none: no ranges, no Shift-click, no drag
+> across rows. Expect the API to change without notice.
 
 ```sh
-zig build test                           # 339 tests, no platform dependencies
+zig build test                           # 344 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 40 tests, needs a font installed
@@ -3946,11 +3946,167 @@ the code, like the rest of that file.
 
 ### What this still does not do
 
-The pointer. A row cannot be clicked, and `setHovered` is still called by
-nothing. Arrows select, which is what every desktop list does, and a row has
-no press of its own on purpose: a Space that selected would be a second owner
-of what the arrows already move, and this repository has one rule about two
-owners of one value.
+~~The pointer. A row cannot be clicked, and `setHovered` is still called by
+nothing.~~ Done in the next chapter. What stands is the rest: arrows select,
+which is what every desktop list does, and a row has no press of its own on
+purpose — a Space that selected would be a second owner of what the arrows
+already move, and this repository has one rule about two owners of one value.
+
+## A press that chooses, and a highlight with one owner
+
+The list had no pointer. What that meant exactly, measured before anything
+was written, pressing the fourth row of a four-row list:
+
+```
+onPress on row 3 -> node 5            (focus does move to the row)
+selection after that press: 0         (the selection does not)
+Press.down on row 3 armed anything: false
+Press.up  on row 3 activates: null    (so activate() never runs)
+the list's Tab stop is row 0 while focus sits on row 3
+row 3 hovered bit: false, armed bit: false
+```
+
+Three separate things in six lines. Focus moved and the selection did not,
+which in a list is not a small discrepancy: the group's one Tab stop **is**
+the selection, so tabbing out and back threw away the row that had just been
+clicked. `focus.Press` armed nothing, because a row is not pressable, so the
+click never reached `activate` at all. And no row ever had its `hovered` bit
+set by anything but a unit test, which made `Look.row_hovered` a colour the
+widget could not produce.
+
+### A press chooses, where a press on a button only arms
+
+`focus.choosesOnPress` is the whole rule: the member of a group at or above
+the pressed node that is **not** a pressable control. A list row is the only
+one today.
+
+The asymmetry with `Press` is the point. A radio button is a member of a
+group too, and it is pressable, so it goes the other way — armed on the
+press, chosen on a release over it, which is how a person backs out of a
+click they have started. A row has nothing to back out of, because the
+selection is where the keyboard is: a press that moved focus and left the
+selection behind is the measurement above.
+
+It takes no `Options`. The Mac's `click_focuses_controls` is about a
+*control* not taking focus from a click, and a row is not one — clicking a
+row of a Mac table selects it, as it does everywhere.
+
+Four clauses, four falsifications, because a clause with no failing case is
+decoration:
+
+| what was broken | what the test said |
+| --- | --- |
+| grouped, without "not pressable" | the radio button gets chosen *and* armed |
+| no `selectable` guard | `expected null, found 8` |
+| no `disabled` guard | `expected null, found 7` |
+| no walk up from a leaf in a row | `expected 9, found null` |
+
+The first of those needed the test changed before it would fail at all. The
+radio button in the fixture carried `checked`, which is the bit the radio
+widget writes, and the `selectable` guard excluded it for that reason alone —
+so the role clause was doing nothing a test could see. The fixture now marks
+the radio `selectable` on purpose, a state no widget here writes, so that
+what keeps the press off it is the *role* and not the state.
+
+### Selection beats hover, which it did not
+
+A test written to check that selection still wins under the pointer failed:
+`expected 76, found 42`. `rowPaintFor` folds selection into `fillFor`'s
+**resting** colour, and hover sits above resting, so pointing at the selected
+row wiped its selection colour off. The widget's own doc had said selection
+and hover both beat the stripe and had never said which of the two wins.
+
+Selection wins now. A press still beats both: a press on the row that is
+already selected is the one gesture that has something new to say about it.
+
+### Lit exactly where pickable
+
+A `.none` list lights nothing under the pointer. That is the same rule as
+`focusable` and for the same reason — a row that a click cannot choose and an
+arrow cannot reach has no business looking like it is about to be chosen, and
+twenty file rows lighting under the pointer would promise twenty times that
+something was about to happen.
+
+`List.contains` is the other half, and it is not `indexOf`. The window tints
+whatever is under the pointer unless a widget says it owns the paint there,
+and the gap *between* two rows is the list's paint while `indexOf` says null
+there. Both lists answer yes to `contains` — the file list lights nothing and
+claims its paint anyway — which is the second-owner bug `src/button.zig`
+measured, not repeated for a sixth widget.
+
+### An enter the direct path never sent
+
+The `--focus` script gained four steps, and the fourth of them failed:
+
+```
+DEBUG place1=false place0=false hovered_el=0 file1=false
+DEBUG row1 box=(10,78,180,28) point=(118,92) pointer=(118,92) inside=false
+```
+
+The pointer was in the row. `pointer_inside` was false, and that bit is what
+the hover highlight asks before it asks what is under the pointer. The path
+fed motion and never fed an **enter**, which is a sequence no compositor
+sends: a real one sends `wl_pointer.enter` first. `Window.feedPointerIn` is
+that event, and the script sends it before a motion now.
+
+Which half of that was a guess, so it was measured — the call taken back out
+and both paths run:
+
+```
+ok    sway-1-focus       37 steps, 0 wrong
+FAIL  weston-1-focus     exit 1: error: FocusScriptDiverged; 37 steps, 1 wrong
+```
+
+sway passes because its compositor's own pointer enters the surface; Weston's
+checks feed the window's queues, and there the window never hears that the
+pointer arrived. The bug was never in the hover code.
+
+That is the second time in this repository that a step failing on one path
+and passing on another was the honest finding rather than the nuisance. The
+first was `isCurrentInGroup`, a chapter up.
+
+### Where it runs
+
+```
+37 steps, 0 wrong; 12 control presses, 0 pointer events dropped
+```
+
+and under a headless sway, through a virtual pointer and keyboard that the
+compositor delivers — the only path where a click on a row is a *click* and
+not a queue entry:
+
+```
+ok    sway-1-focus        37 steps, 0 wrong
+ok    sway-1.25-focus     37 steps, 0 wrong
+ok    sway-1.5-focus      37 steps, 0 wrong
+ok    sway-1.75-focus     37 steps, 0 wrong
+ok    sway-2-focus        37 steps, 0 wrong
+```
+
+### What this still does not do
+
+A row does not **arm**. `Look.row_armed` is painted when a caller sets the
+bit and nothing sets it, because selection happens on the press and there is
+no press-and-hold to show. Tracking one would make the list a second owner of
+a gesture, which is the rule this widget was written under; it is left
+undone and said so rather than half-wired.
+
+No drag across rows, no rubber band, no Shift-click range and no
+Control-click toggle — `Selection` is `one` or `none`, and a range would be a
+third shape in that union rather than a flag on this one.
+
+The macOS script got **three** of the four steps, and not the hover one. Its
+`sendMouse` takes `ui.pointer.Kind` — `down`, `dragged`, `up` — so there is
+no way to send a bare mouse-move through it at all; a hover step there needs
+an `NSMouseMoved` path that `src/platform/macos.zig` does not have.
+
+Those three steps are reasoning from the code, and this time something else
+will check that reasoning: since "Every window check, on a Mac and in CI" the
+Mac's `--focus` runs on a macOS runner with real `CGEventPost` events, where
+it was `30 steps, 0 wrong`. It is 33 steps now, and whether the three new
+ones are right is a question the next CI run answers rather than this
+paragraph. They have not been run here — this machine is not a Mac — and
+`zig build check-macos` type-checks them and nothing more.
 
 ## The Vulkan backend
 

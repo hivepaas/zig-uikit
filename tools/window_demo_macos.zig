@@ -252,6 +252,10 @@ const Focus = struct {
         switch (ev.kind) {
             .down => {
                 if (ui.focus.onPress(self.at, node, self.options())) |n| self.set(n);
+                // A row is chosen by the press: see `focus.choosesOnPress`,
+                // which takes no options because the Mac's rule about a
+                // click not focusing a *control* does not reach a row.
+                if (ui.focus.choosesOnPress(self.at, node)) |row| self.activate(row);
                 _ = self.press.down(self.at, node);
             },
             .dragged => self.press.moved(self.at, node),
@@ -607,6 +611,9 @@ const focus_steps = [_][]const u8{
     "Tab away from the field wraps to the sidebar, which is the first stop now",
     "a click in the field focuses it and places the caret, in one click",
     "a click on the popover where it covers the field leaves the caret alone",
+    "a click on a place selects it and focuses it, both at once",
+    "a click on the place already selected moves nothing",
+    "a click on a file row selects nothing and leaves focus where it was",
 };
 
 const kVK_Tab = 48;
@@ -1351,6 +1358,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     28 => on_field and std.mem.startsWith(u8, text_now[doc.focus..], "ngang"),
                     29 => on_field and focus.activated == 10 and
                         doc.focus == focus_caret[0] and doc.anchor == focus_caret[1],
+                    // A press chooses the row and focuses it at once --
+                    // `focus.choosesOnPress`, which takes no options because
+                    // the Mac's rule about a click not focusing a *control*
+                    // does not reach a row. Clicking a row of a Mac table
+                    // selects it, as it does everywhere.
+                    30 => onPlace(l, &at, focus.node, 0) and focus.activated == 11,
+                    31 => onPlace(l, &at, focus.node, 0) and focus.activated == 12,
+                    // A list with no current item takes no clicks either.
+                    32 => onPlace(l, &at, focus.node, 0) and focus.activated == 12 and
+                        demo.file_list.?.current() == null,
                     else => unreachable,
                 };
                 if (!ok) focus_wrong += 1;
@@ -1455,6 +1472,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     29 => {
                         focus_caret = .{ doc.focus, doc.anchor };
                         const p = demo.popoverOverField(&t) orelse return error.PopoverNoLongerCoversTheField;
+                        win.sendMouse(p, .down, 1, false);
+                        win.sendMouse(p, .up, 1, false);
+                    },
+                    30, 31 => {
+                        const r = t.bounds(demo.nav_list.?.items[0].box);
+                        const p: ui.Point = .{ .x = r.x + r.w * 0.6, .y = r.y + r.h / 2 };
+                        win.sendMouse(p, .down, 1, false);
+                        win.sendMouse(p, .up, 1, false);
+                    },
+                    32 => {
+                        const r = t.bounds(demo.file_list.?.items[1].box);
+                        const p: ui.Point = .{ .x = r.x + r.w * 0.2, .y = r.y + r.h / 2 };
                         win.sendMouse(p, .down, 1, false);
                         win.sendMouse(p, .up, 1, false);
                     },

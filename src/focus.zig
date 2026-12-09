@@ -228,6 +228,41 @@ fn pressableOf(at: *const access.Tree, node: NodeId) ?NodeId {
     }
 }
 
+/// What a press *chooses* there and then, rather than arming: the member of
+/// a group at or above `node` that is not a pressable control. A list row is
+/// the only one today.
+///
+/// The asymmetry with `Press` is the point, and it is not an inconsistency.
+/// A radio button is a member of a group too, and it is pressable, so it
+/// goes the other way -- armed on the press, chosen on a release over it,
+/// which is how a user backs out of a click they have started. A row has
+/// nothing to back out of, because in a list the selection *is* where the
+/// keyboard is: `isGroupStop` puts the group's Tab stop on the selected row,
+/// so a press that moved focus and left the selection behind would make Tab
+/// out and back throw the clicked row away. Measured before this existed:
+/// pressing the fourth row of a four-row list focused it, left the selection
+/// on the first, and the list's one Tab stop stayed on the first.
+///
+/// Null for a row that is disabled, and for one in a list that has no notion
+/// of a current item -- `selectable` is the same bit that decides whether an
+/// arrow has anywhere to go, so a list a keyboard cannot pick from is a list
+/// a pointer cannot pick from either.
+///
+/// It takes no `Options`: the Mac's `click_focuses_controls` is about a
+/// *control* not taking focus from a click, and a row is not one. Clicking a
+/// row of a Mac table selects it, as it does everywhere else.
+pub fn choosesOnPress(at: *const access.Tree, node: NodeId) ?NodeId {
+    var id = node;
+    while (true) {
+        const n = at.get(id) orelse return null;
+        if (access.isOneOfAGroup(n.role) and !access.isPressable(n.role)) {
+            if (n.state.disabled or !n.state.selectable) return null;
+            return id;
+        }
+        id = at.parent(id) orelse return null;
+    }
+}
+
 /// A button or a check box pressed with the pointer.
 ///
 /// Armed on the press and activated on a release *over the same button*; a
@@ -449,6 +484,93 @@ test "a press lands on the nearest node, and only a focusable one takes focus" {
     try testing.expectEqual(f.button, b);
     try testing.expectEqual(@as(?NodeId, f.button), onPress(&f.at, b, .{}));
     try testing.expectEqual(@as(?NodeId, null), onPress(&f.at, b, Options.mac));
+}
+
+test "a press chooses a row, and a radio button it arms instead" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    // A list of two rows, the first one current, and a caption inside the
+    // second that is not a node of its own -- what a pointer actually lands
+    // on when it lands on a row.
+    const list_el = try f.lt.appendChild(f.lt.root(), .{});
+    const row0_el = try f.lt.appendChild(list_el, .{});
+    const row1_el = try f.lt.appendChild(list_el, .{});
+    const caption_el = try f.lt.appendChild(row1_el, .{});
+    // A second row whose caption *is* a node: the file list's rows have
+    // four, so a press inside a row often lands on a node of its own and
+    // the walk up to the row is load-bearing.
+    const row2_el = try f.lt.appendChild(list_el, .{});
+    const size_el = try f.lt.appendChild(row2_el, .{});
+    _ = try f.at.add(&f.lt, list_el, .{ .role = .list, .name = "Places" });
+    const row0 = try f.at.add(&f.lt, row0_el, .{
+        .role = .list_item,
+        .name = "one",
+        .state = .{ .focusable = true, .selectable = true, .selected = true },
+    });
+    const row1 = try f.at.add(&f.lt, row1_el, .{
+        .role = .list_item,
+        .name = "two",
+        .state = .{ .focusable = true, .selectable = true },
+    });
+
+    const row2 = try f.at.add(&f.lt, row2_el, .{
+        .role = .list_item,
+        .name = "three",
+        .state = .{ .focusable = true, .selectable = true },
+    });
+    const size = try f.at.add(&f.lt, size_el, .{ .role = .static_text, .name = "12 kB" });
+
+    // A radio button is grouped *and* pressable, so it is armed, never
+    // chosen on the press. This is the case the role pair exists for.
+    const radio_el = try f.lt.appendChild(f.lt.root(), .{});
+    // `selectable` on a radio button is not a state the radio widget ever
+    // writes -- its bit is `checked`. It is here on purpose, so that what
+    // keeps this press from choosing it is the *role* and not the state: with
+    // `!isPressable` dropped from the rule, this is the node that catches it.
+    const radio = try f.at.add(&f.lt, radio_el, .{
+        .role = .radio_button,
+        .name = "By name",
+        .state = .{ .focusable = true, .checked = true, .selectable = true },
+    });
+
+    // The caption is not a node, so the press is the row's, and the row is
+    // chosen by it.
+    try testing.expectEqual(row1, nodeAt(&f.at, &f.lt, caption_el));
+    try testing.expectEqual(@as(?NodeId, row1), choosesOnPress(&f.at, row1));
+    try testing.expectEqual(@as(?NodeId, row0), choosesOnPress(&f.at, row0));
+
+    // And armed by nothing: a row is not pressable, which is why choosing it
+    // on the press is the only way a click on it does anything at all.
+    var p: Press = .{};
+    try testing.expect(!p.down(&f.at, row1));
+    try testing.expectEqual(@as(?NodeId, null), p.up(&f.at, row1));
+
+    // A press on a node inside a row chooses the row, not the node: the
+    // size label is a `static_text`, which is neither grouped nor pressable.
+    try testing.expectEqual(@as(?NodeId, row2), choosesOnPress(&f.at, size));
+
+    // The radio button is armed, not chosen -- the whole asymmetry in one
+    // line. Breaking `choosesOnPress` into "grouped" without "not pressable"
+    // chooses it here and fires it twice: once now, once on the release.
+    try testing.expectEqual(@as(?NodeId, null), choosesOnPress(&f.at, radio));
+
+    // A button and a label are not chosen by a press. The button is armed
+    // instead and fires on the release, which is the asymmetry the doc
+    // comment argues for.
+    try testing.expectEqual(@as(?NodeId, null), choosesOnPress(&f.at, f.button));
+    try testing.expectEqual(@as(?NodeId, null), choosesOnPress(&f.at, f.label));
+    try testing.expect(p.down(&f.at, f.button));
+
+    // A row in a list with no current item is not chosen: `selectable` is the
+    // same bit that keeps an arrow out, so a pointer stays out too.
+    _ = f.at.setState(row1, .{ .focusable = true });
+    try testing.expectEqual(@as(?NodeId, null), choosesOnPress(&f.at, row1));
+
+    // Nor a disabled one.
+    _ = f.at.setState(row0, .{ .focusable = true, .selectable = true, .selected = true, .disabled = true });
+    try testing.expectEqual(@as(?NodeId, null), choosesOnPress(&f.at, row0));
 }
 
 test "a button fires on a release over it, and a release elsewhere backs out" {
