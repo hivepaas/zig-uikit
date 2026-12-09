@@ -716,6 +716,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var cursor_shape = true;
     var fractional = true;
     var settle = true;
+    var hold_ns: u64 = 0;
+    const started_ns = nowNs();
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
     while (args.next()) |a| {
@@ -774,6 +776,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // channel, rather than only saying by how much. Off by default: the
         // bound depends on the driver's rounding, and a machine that has
         // not measured its own has no number to hold it to.
+        // `--hold N`: keep the window up N seconds and then close it, so
+        // that a client in another process (`tools/a11y_at_point.py`) has
+        // something to ask and the run still ends on its own.
+        if (std.mem.eql(u8, a, "--hold")) hold_ns = std.time.ns_per_s * (try std.fmt.parseInt(u64, args.next() orelse return error.HoldNeedsSeconds, 10));
         if (std.mem.eql(u8, a, "--max-difference")) max_difference = try std.fmt.parseInt(u32, args.next() orelse return error.MaxDifferenceNeedsANumber, 10);
     }
     // With `--virtual`, `--scroll` is a script through the compositor, each
@@ -915,6 +921,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var scene = ui.Scene.init(gpa);
     defer scene.deinit();
+    // Which box is on top at a point, for `GetAccessibleAtPoint`.
+    if (bridge) |b| b.scene = &scene;
     // Glyphs snap to the device grid, which at scale two is every half unit.
     scene.setPixelScale(win.scale);
     // Trees thrown away for a new scale. See the resize below.
@@ -2027,6 +2035,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
         if (sweep > 0 and frames >= sweep) break;
         if (scroll_test > 0 and scroll_sent >= scroll_test) break;
+        if (hold_ns > 0 and nowNs() - started_ns > hold_ns) break;
         // Long enough after the last scripted keystroke for the frame it
         // produced to have been presented.
         if (type_test and script_at >= script.len and win.keys.len() == 0 and frames >= script.len * 4 + 20) break;

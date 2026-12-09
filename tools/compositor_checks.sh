@@ -15,6 +15,8 @@
 # and then once each:
 #   rescale      the output going from 1.25 to 1.75 while the window is up
 #   atlas        a 64-texel atlas that has to grow while the window types
+#   at-point     Orca's mouse review asking what is under each leaf
+#                (`tools/a11y_at_point.py`), once, at 1
 # Under a headless Weston (`tools/weston_demo.sh`), at 1 and 2: `--capture`,
 # and `--focus`, `--scroll` and `--sweep` fed to the window's own queues.
 #
@@ -137,6 +139,61 @@ check sway-rescale sway \
     'the scale changed [1-9]' --sweep --capture --screencopy --max-difference 2
 check sway-atlas sway "ZUK_SWAY_SCALE=1.5" 'atlas grew' \
     --atlas 64 --type --capture --screencopy --max-difference 2
+# Orca's mouse review against the demo: `tools/a11y_at_point.py` asks what
+# is under the centre of every leaf that shows, while the demo holds its
+# window up. Needs an accessibility bus (`dbus-run-session` gives one), Orca
+# and gir1.2-atspi-2.0; skipped without them.
+at_point() {
+    name=sway-at-point
+    if [ -n "$only" ] && ! printf '%s\n' "$name" | grep -Eq -- "$only"; then
+        return 0
+    fi
+    missing=
+    command -v sway >/dev/null 2>&1 || missing=sway
+    ls /usr/lib/python3*/dist-packages/orca/ax_utilities.py >/dev/null 2>&1 || missing="${missing:+$missing, }Orca"
+    python3 -c 'import gi; gi.require_version("Atspi", "2.0")' 2>/dev/null || missing="${missing:+$missing, }gir1.2-atspi-2.0"
+    if [ -n "$missing" ]; then
+        printf '%-5s %-26s %6sno %s here\n' skip "$name" "" "$missing"
+        skipped=$((skipped + 1))
+        return 0
+    fi
+    dir="$out/$name"
+    mkdir -p "$dir/docs"
+    start=$(date +%s)
+    (cd "$dir" && exec env ZUK_TIMEOUT=200 sh "$tools/sway_demo.sh" "$demo" --hold 180) >"$dir/demo.log" 2>&1 &
+    held=$!
+    i=0
+    while ! grep -Eq '^(accessibility: registered|no accessibility bridge)' "$dir/demo.log" 2>/dev/null; do
+        i=$((i + 1))
+        if [ "$i" -gt 300 ] || ! kill -0 "$held" 2>/dev/null; then break; fi
+        sleep 0.1
+    done
+    if ! grep -q '^accessibility: registered' "$dir/demo.log"; then
+        kill "$held" 2>/dev/null || true
+        wait "$held" 2>/dev/null || true
+        printf '%-5s %-26s %6sno accessibility bus here\n' skip "$name" ""
+        skipped=$((skipped + 1))
+        return 0
+    fi
+    status=0
+    timeout 170 python3 "$tools/a11y_at_point.py" >"$dir/log" 2>&1 || status=$?
+    kill "$held" 2>/dev/null || true
+    wait "$held" 2>/dev/null || true
+    took=$(($(date +%s) - start))
+    said=$(grep -E '^[0-9]+ leaves' "$dir/log" | tail -n 1 | cut -c 1-110)
+    if [ "$status" -eq 0 ]; then
+        printf '%-5s %-26s %3ss  %s\n' ok "$name" "$took" "$said"
+        passed=$((passed + 1))
+    else
+        why="exit $status"
+        [ "$status" -eq 124 ] && why="timed out"
+        printf '%-5s %-26s %3ss  %s%s\n' FAIL "$name" "$took" "$why" "${said:+: $said}"
+        failed=$((failed + 1))
+        failures="$failures $name"
+    fi
+}
+at_point
+
 for s in 1 2; do
     check "weston-$s-capture" weston "ZUK_WESTON_SCALE=$s" - --capture --max-difference 2
     check "weston-$s-focus" weston "ZUK_WESTON_SCALE=$s" - --focus

@@ -582,6 +582,31 @@ pub fn screenRect(local: Rect, origin_x: f32, origin_y: f32) Rect {
     };
 }
 
+/// `AtspiCoordType`: what a point a client sends is relative to.
+pub const CoordType = enum(u32) {
+    screen = 0,
+    window = 1,
+    /// The receiving object's parent.
+    parent = 2,
+    _,
+};
+
+/// A point a client sent, in layout units from the top-left of the window's
+/// content: the inverse of `screenRect` for a screen point, as it is for a
+/// window point (where `screenRect`'s origin is the window's), and offset
+/// by the parent's position, given in layout units, for a parent-relative
+/// one. An unknown type is read as screen, which is what a client that sends
+/// one most likely meant.
+pub fn pointToLocal(x: i32, y: i32, coord: CoordType, origin_x: f32, origin_y: f32, parent: Rect) geometry.Point {
+    const fx: f32 = @floatFromInt(x);
+    const fy: f32 = @floatFromInt(y);
+    return switch (coord) {
+        .window => .{ .x = fx, .y = fy },
+        .parent => .{ .x = fx + parent.x, .y = fy + parent.y },
+        else => .{ .x = fx - origin_x, .y = fy - origin_y },
+    };
+}
+
 // ---------------------------------------------------------------------- tests
 
 const testing = std.testing;
@@ -1064,4 +1089,21 @@ test "a bar's orientation is read off where it reads its value" {
     // change name is a bug and `changeName` has no case for one. The two
     // are reported inside a `StateSet` and never as a signal.
     for (announced) |a| try testing.expect(a != .vertical and a != .horizontal);
+}
+
+test "a point a client sends is read back in layout units" {
+    const parent: Rect = .{ .x = 30, .y = 40, .w = 100, .h = 50 };
+    // Screen: less the window's origin, the inverse of `screenRect`.
+    const r = screenRect(.{ .x = 12, .y = 7, .w = 1, .h = 1 }, 100, 200);
+    const back = pointToLocal(@intFromFloat(r.x), @intFromFloat(r.y), .screen, 100, 200, parent);
+    try testing.expectEqual(@as(f32, 12), back.x);
+    try testing.expectEqual(@as(f32, 7), back.y);
+    // Window: as it is.
+    try testing.expectEqual(@as(f32, 12), pointToLocal(12, 7, .window, 100, 200, parent).x);
+    // Parent: plus where the parent is.
+    const p = pointToLocal(5, 6, .parent, 100, 200, parent);
+    try testing.expectEqual(@as(f32, 35), p.x);
+    try testing.expectEqual(@as(f32, 46), p.y);
+    // An unknown type is screen.
+    try testing.expectEqual(@as(f32, -88), pointToLocal(12, 7, @fromBackingInt(@intCast(9)), 100, 200, parent).x);
 }

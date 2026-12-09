@@ -186,6 +186,14 @@ pub const Bridge = struct {
     origin_x: f32 = 0,
     origin_y: f32 = 0,
 
+    /// The last scene drawn, borrowed, for `GetAccessibleAtPoint`: which
+    /// box is on top at a point is the scene's to say, because a popover is
+    /// painted over boxes it does not belong to. Set it once there is one;
+    /// until then a point is answered by bounds, child order deciding
+    /// between children that overlap, which never finds anything out of
+    /// flow.
+    scene: ?*const ui.Scene = null,
+
     calls_served: u32 = 0,
     events_emitted: u32 = 0,
     /// Scratch for NUL-terminating a string before it goes on the wire.
@@ -673,6 +681,35 @@ pub const Bridge = struct {
         };
     }
 
+    /// The child of `t` toward what is on top at `p` (layout units), or
+    /// null when that is `t` itself or nothing of `t`'s.
+    fn childAtPoint(self: *const Bridge, t: Target, p: ui.Point) ?Target {
+        const top: ui.access.NodeId = if (self.scene) |scene| blk: {
+            const box = scene.hitTest(p) orelse return null;
+            break :blk self.access.nodeAbove(self.layout, box);
+        } else blk: {
+            // By bounds alone: the last child that holds the point, down
+            // to the deepest.
+            var at: ui.access.NodeId = ui.access.Tree.root;
+            const whole = self.access.bounds(at, self.layout) orelse return null;
+            if (!whole.contains(p)) return null;
+            descend: while (true) {
+                var found: ?ui.access.NodeId = null;
+                for (self.access.children(at)) |k| {
+                    const b = self.access.bounds(k, self.layout) orelse continue;
+                    if (b.contains(p)) found = k;
+                }
+                at = found orelse break :descend;
+            }
+            break :blk at;
+        };
+        return switch (t) {
+            // The application's one child is the window.
+            .app => .{ .node = ui.access.Tree.root },
+            .node => |id| if (self.access.childToward(id, top)) |k| .{ .node = k } else null,
+        };
+    }
+
     fn indexInParent(self: *const Bridge, t: Target) i32 {
         return switch (t) {
             .app => -1,
@@ -963,7 +1000,7 @@ fn appendLabelledBy(arr: *c.DBusMessageIter, self: *Bridge, t: Target) void {
     const label = node.labelled_by orelse return;
     var entry: c.DBusMessageIter = undefined;
     _ = c.dbus_message_iter_open_container(arr, c.DBUS_TYPE_STRUCT, null, &entry);
-    appendU32(&entry, @intFromEnum(a11y.Relation.labelled_by));
+    appendU32(&entry, @backingInt(a11y.Relation.labelled_by));
     var targets: c.DBusMessageIter = undefined;
     _ = c.dbus_message_iter_open_container(&entry, c.DBUS_TYPE_ARRAY, "(so)", &targets);
     appendNodeRef(&targets, self, .{ .node = label });
@@ -984,7 +1021,7 @@ fn appendPopupFor(arr: *c.DBusMessageIter, self: *Bridge, t: Target) void {
     const anchor = node.popup_for orelse return;
     var entry: c.DBusMessageIter = undefined;
     _ = c.dbus_message_iter_open_container(arr, c.DBUS_TYPE_STRUCT, null, &entry);
-    appendU32(&entry, @intFromEnum(a11y.Relation.popup_for));
+    appendU32(&entry, @backingInt(a11y.Relation.popup_for));
     var targets: c.DBusMessageIter = undefined;
     _ = c.dbus_message_iter_open_container(&entry, c.DBUS_TYPE_ARRAY, "(so)", &targets);
     appendNodeRef(&targets, self, .{ .node = anchor });
@@ -1004,7 +1041,7 @@ fn appendMemberOf(arr: *c.DBusMessageIter, self: *Bridge, t: Target) void {
 
     var entry: c.DBusMessageIter = undefined;
     _ = c.dbus_message_iter_open_container(arr, c.DBUS_TYPE_STRUCT, null, &entry);
-    appendU32(&entry, @intFromEnum(a11y.Relation.member_of));
+    appendU32(&entry, @backingInt(a11y.Relation.member_of));
     var targets: c.DBusMessageIter = undefined;
     _ = c.dbus_message_iter_open_container(&entry, c.DBUS_TYPE_ARRAY, "(so)", &targets);
     // Including `id` itself. See `a11y.Relation.member_of`: leaving it out is
@@ -1356,6 +1393,25 @@ fn handleComponent(self: *Bridge, msg: ?*c.DBusMessage, t: Target, member: []con
         send(self.conn, reply);
         return true;
     }
+    // One level at a time, as ATK does: the child of this object toward
+    // the deepest thing at the point, which the client asks again. Orca's
+    // mouse review walks it down like that, and falls back to `Contains`
+    // on each child when the answer is null -- which finds whatever is
+    // under a popover rather than the popover.
+    if (std.mem.eql(u8, member, "GetAccessibleAtPoint")) {
+        const coord: a11y.CoordType = @fromBackingInt(@intCast(@as(u32, @bitCast(argI32(msg, 2)))));
+        const parent_rect: ui.Rect = if (self.parentOf(t)) |up| switch (up) {
+            .app => .{},
+            .node => |id| self.access.bounds(id, self.layout) orelse .{},
+        } else .{};
+        const p = a11y.pointToLocal(argI32(msg, 0), argI32(msg, 1), coord, self.origin_x, self.origin_y, parent_rect);
+        const reply = c.dbus_message_new_method_return(msg);
+        var it: c.DBusMessageIter = undefined;
+        c.dbus_message_iter_init_append(reply, &it);
+        if (self.childAtPoint(t, p)) |k| appendNodeRef(&it, self, k) else appendRef(&it, "", PATH_NULL);
+        send(self.conn, reply);
+        return true;
+    }
     if (std.mem.eql(u8, member, "Contains")) {
         const px = argI32(msg, 0);
         const py = argI32(msg, 1);
@@ -1527,6 +1583,7 @@ const introspect_xml =
     \\  </interface>
     \\  <interface name="org.a11y.atspi.Component">
     \\    <method name="Contains"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="in" type="u"/><arg direction="out" type="b"/></method>
+    \\    <method name="GetAccessibleAtPoint"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="in" type="u"/><arg direction="out" type="(so)"/></method>
     \\    <method name="GetExtents"><arg direction="in" type="u"/><arg direction="out" type="(iiii)"/></method>
     \\    <method name="GetPosition"><arg direction="in" type="u"/><arg direction="out" type="i"/><arg direction="out" type="i"/></method>
     \\    <method name="GetSize"><arg direction="out" type="i"/><arg direction="out" type="i"/></method>

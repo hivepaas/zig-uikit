@@ -7,7 +7,10 @@
 # cursor checks read the compositor's picture with. The GPU is lavapipe and
 # the compositors are headless, so the runner needs no GPU and no display.
 # `fonts-droid-fallback` gives fontconfig a CJK font, without which the
-# fallback test has nothing to fall back to.
+# fallback test has nothing to fall back to. Orca and gir1.2-atspi-2.0 are
+# for `tools/a11y_at_point.py`, which asks with Orca's own code what is under
+# a point; `dbus-run-session` gives the checks a session bus to start the
+# accessibility bus on.
 #
 # macOS runs the tests, the Metal tests and the GPU demo, and then every
 # window check (`tools/macos_window_checks.sh`). The runner is logged in,
@@ -58,7 +61,8 @@ jobs:
             libharfbuzz-dev libfreetype-dev libfontconfig-dev \
             fonts-dejavu-core fonts-droid-fallback \
             libxkbcommon-dev xkb-data libdbus-1-dev \
-            sway weston adwaita-icon-theme
+            sway weston adwaita-icon-theme \
+            dbus-daemon at-spi2-core gir1.2-atspi-2.0 orca
 
       - uses: actions/checkout@v7
 
@@ -84,7 +88,9 @@ jobs:
       - name: Window checks under sway and Weston
         run: |
           zig build install
-          ZUK_CHECK_DIR="$RUNNER_TEMP/compositor-checks" \
+          # A session bus of its own, so that the accessibility bus is
+          # started on demand and the at-point check has Orca to ask with.
+          ZUK_CHECK_DIR="$RUNNER_TEMP/compositor-checks" dbus-run-session -- \
             sh tools/compositor_checks.sh zig-out/bin/window_demo
 
       - name: Keep what the checks wrote

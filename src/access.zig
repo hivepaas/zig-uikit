@@ -424,10 +424,12 @@ pub const Tree = struct {
     ///
     /// The question a hit test asks once it knows which box is under a
     /// point. Which box is the scene's answer (`Scene.hitTest`), not this
-    /// tree's: walking down from the root through nodes whose bounds hold
-    /// the point never reaches a popover, because a popover is out of flow,
-    /// outside the bounds of the row that owns it, and painted over things
-    /// that are not its ancestors.
+    /// tree's. Walking down from the root through nodes whose bounds hold
+    /// the point gets a popover wrong two ways: registered under the row
+    /// that owns it, it is outside that row's bounds and never reached;
+    /// registered as a later sibling (`Info.parent`), it is found only by a
+    /// walk that prefers the last child holding the point. And neither walk
+    /// knows about layers, which decide what is painted on top.
     pub fn nodeAbove(self: *const Tree, layout: *const LayoutTree, el: Index) NodeId {
         var at = el;
         while (at != tree_mod.none) : (at = layout.parentOf(at)) {
@@ -436,6 +438,18 @@ pub const Tree = struct {
             }
         }
         return root;
+    }
+
+    /// The child of `ancestor` on the way down to `n`: what a protocol that
+    /// answers one level at a time (AT-SPI's `GetAccessibleAtPoint`) returns
+    /// when `n` is what is under the point. Null when `n` is `ancestor`
+    /// itself or not below it.
+    pub fn childToward(self: *const Tree, ancestor: NodeId, n: NodeId) ?NodeId {
+        var at = n;
+        while (self.parent(at)) |up| : (at = up) {
+            if (up == ancestor) return at;
+        }
+        return null;
     }
 
     pub fn children(self: *const Tree, id: NodeId) []const NodeId {
@@ -631,6 +645,13 @@ test "the node under a point is the painted box's, found through the scene" {
     try testing.expectEqual(r, at.nodeAbove(&lt, pop));
     try testing.expectEqual(Tree.root, at.nodeAbove(&lt, main));
     try testing.expectEqual(l, at.nodeAbove(&lt, label));
+    // One level at a time, as AT-SPI asks: the root's child toward the
+    // button is the row, the row's is the button, and the button has none.
+    try testing.expectEqual(@as(?NodeId, r), at.childToward(Tree.root, b));
+    try testing.expectEqual(@as(?NodeId, b), at.childToward(r, b));
+    try testing.expectEqual(@as(?NodeId, null), at.childToward(b, b));
+    // The label is not on the way to the button.
+    try testing.expectEqual(@as(?NodeId, null), at.childToward(l, b));
     // A removed node does not answer.
     at.remove(b);
     try testing.expectEqual(r, at.nodeAbove(&lt, button));

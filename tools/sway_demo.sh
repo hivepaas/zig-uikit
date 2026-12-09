@@ -56,6 +56,13 @@ WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
 sway_pid=$!
 rescale_pid=
 trap 'kill $rescale_pid "$sway_pid" 2>/dev/null || true; wait 2>/dev/null || true; rm -rf "$run"' EXIT
+# Stopped from outside (`compositor_checks.sh` stops a held window that way),
+# the EXIT trap still runs, so sway does not outlive the script.
+# The demo runs in the background so that `wait` is what the shell sits in:
+# a signal interrupts a `wait` at once, and a foreground command not until it
+# ends.
+demo_pid=
+trap 'kill $demo_pid 2>/dev/null; exit 143' INT TERM
 
 # Both sockets: the Wayland one for the window and the IPC one for swaymsg.
 i=0
@@ -81,5 +88,7 @@ if [ -n "${ZUK_SWAY_RESCALE:-}" ]; then
 fi
 
 status=0
-timeout "${ZUK_TIMEOUT:-120}" "$demo" "$@" || status=$?
+timeout "${ZUK_TIMEOUT:-120}" "$demo" "$@" &
+demo_pid=$!
+wait "$demo_pid" || status=$?
 exit "$status"

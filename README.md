@@ -25,7 +25,8 @@ zig build window                         # opens a window and renders into it
 zig build a11y-probe                     # drives the accessibility bridge with no window
 python3 tools/a11y_oracle.py             # asks Orca what it makes of a held-open tree
 python3 tools/a11y_speech.py             # asks Orca's generator what it would say out loud
-sh tools/compositor_checks.sh zig-out/bin/window_demo   # 30 window checks under sway and Weston
+python3 tools/a11y_at_point.py           # asks Orca's mouse review what is under each label
+sh tools/compositor_checks.sh zig-out/bin/window_demo   # 31 window checks under sway and Weston
 ```
 
 `window` takes `--capture`, `--sweep`, `--type`, `--scroll` and
@@ -1827,9 +1828,76 @@ not need — `set_cursor_rectangle` is surface-local — and the half it cannot
 supply.
 
 Also absent: `EditableText`, so a screen reader can read the field and not
-change it, and `GetAccessibleAtPoint`. UI Automation on Windows is its own
-piece of work; `NSAccessibility` on macOS is done, against the same internal
-tree, which is the argument for that tree being where it is.
+change it. (`GetAccessibleAtPoint` was absent too, until "What is under the
+pointer, as Orca asks" below.) UI Automation on Windows is its own piece of
+work; `NSAccessibility` on macOS is done, against the same internal tree,
+which is the argument for that tree being where it is.
+
+### What is under the pointer, as Orca asks
+
+When the pointer stops, Orca's mouse review asks the window
+`Component.GetAccessibleAtPoint`, takes the child it gets, and asks that
+child the same question, down to a leaf. If an object answers nothing but
+`Contains` the point, Orca looks through that object's children with
+`Contains`. The bridge did not implement the method, so every question came
+back as an error. Asked with Orca's own `get_descendant_at_point` at the
+centre of each label that shows, the answer was the window itself every
+time, and mouse review had nothing to read.
+
+The bridge answers it now, one level at a time as ATK does. The object's
+child is the one on the way down to whatever is on top at the point:
+
+- `Scene.hitTest` gives the box on top, which is the question clicks
+  already ask;
+- `access.Tree.nodeAbove` gives the node that box belongs to (see the Mac's
+  hit test in "Every window check, on a Mac and in CI");
+- `access.Tree.childToward` gives the step from the object toward that node.
+
+A point in screen, window or parent coordinates becomes layout units through
+`a11y.pointToLocal`, with the same window origin `GetExtents` uses. Before
+the window sets `Bridge.scene`, the bridge answers by bounds instead: the last
+child holding the point, at each level.
+
+`tools/a11y_at_point.py` asks Orca, using Orca's own code, for every leaf
+that shows. It asks at the centre of the part that can be seen: inside the
+window, and inside every list and scroll pane around the leaf. It checks
+three things:
+
+- the answer holds the point;
+- the answer is the leaf, or something painted over it, never the leaf's
+  own ancestor;
+- everything under the popover's button answers as that button.
+
+```
+97 leaves showing, 42 of them clipped out of sight; 7 covered by something else, 0 wrong
+```
+
+The seven covered leaves are the sidebar's labels under the popover. They
+answer as the popover's heading, its paragraphs, its check box and its
+button, which is what the picture shows there. With the method switched off,
+every leaf asked answered as the window: 37 of them before the demo's
+90-second hold ran out, because Orca's fallback asks `Contains` of child after
+child, which took 4,263 calls in that run. With `Bridge.scene` left unset, the
+check still passes, for a reason that is worth knowing: since "A popup where
+AT-SPI wants it", the popover is the window's last child, so the last child
+holding a point is the popover's. The walk by bounds goes wrong once a
+layer's paint order and the tree's child order disagree. The unit test for
+`nodeAbove` builds that case. This demo does not.
+
+`compositor_checks.sh` runs this as `sway-at-point`: it holds the demo's
+window up under sway with `--hold`, asks, and then stops it. The check
+needs an accessibility bus, Orca and gir1.2-atspi-2.0, and is skipped where
+they are missing. CI installs them and runs the checks under
+`dbus-run-session`. With a bus, every other check registers its tree too,
+and all 31 checks pass.
+
+Two things the check turned up and does not fix. Rows scrolled below the
+list's edge, and labels hanging past the window's right edge, are still
+`showing`: 42 of the 97 leaves the bridge calls showing cannot be seen.
+`showing` follows scrolled boxes, not the window. And importing Orca's input
+event module with no display crashes in `XQueryPointer`: libatspi picks its
+X11 device. The script sets `WAYLAND_DISPLAY` to a placeholder when neither
+display is set.
 
 A note for anyone reading the code: `DBusError` carries five one-bit bitfields,
 and Zig has no C bitfield support, so `translate-c` renders the whole struct as
@@ -4857,7 +4925,7 @@ not read the compositor's picture. The job runs:
 
 - `test`, `demo`, `test-text`, `test-input`, `test-gpu`, `gpu-demo` and
   `check-macos`;
-- all 30 compositor checks.
+- all the compositor checks (31 since "What is under the pointer, as Orca asks").
 
 The GPU is lavapipe and the compositors are headless, so the runner needs no
 GPU and no display. If a check fails, the job keeps its logs and images as an
@@ -5729,12 +5797,14 @@ and both were on this Mac too.
 
 **The accessibility hit test had not found the button since 3 December.**
 At the OK button's centre, `AXUIElementCopyElementAtPosition` answered
-`AXStaticText`, the paragraph under the popover. Bisected, the first bad
-commit is cb91f7e, which made the popover a child of the selected sidebar
-row. `viewHitTest` walked down from the root through nodes whose bounds
-contain the point. A popover sits out of flow, outside the bounds of the
-row that owns it, so the walk never reached it and stopped at what lay
-underneath. The hit test now asks the scene which box is on top at that
+`AXStaticText`, the paragraph under the popover. `viewHitTest` walked down
+from the root, at each level into the *first* child whose bounds hold the
+point. Bisected, the first bad commit is cb91f7e, which made the popover a
+child of the selected sidebar row. A popover sits out of flow, outside the
+bounds of that row, so the walk never reached it. Since "A popup where
+AT-SPI wants it", the popover is a child of the window, after the content,
+and the walk took the first child holding the point: the content under the
+popover. Either way it stopped at what lay underneath. The hit test now asks the scene which box is on top at that
 point, which is the question `Scene.hitTest` already answers for clicks.
 `access.Tree.nodeAbove` then gives the node that box belongs to: its own,
 or its nearest registered ancestor's. `ax.Target` takes the scene as
