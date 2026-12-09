@@ -308,10 +308,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
         const f = frameOf(button).?;
         var hit: ?AXUIElementRef = null;
         queries += 1;
-        _ = AXUIElementCopyElementAtPosition(app, @floatCast(f.origin.x + f.size.width / 2), @floatCast(f.origin.y + f.size.height / 2), &hit);
+        const cx = f.origin.x + f.size.width / 2;
+        const cy = f.origin.y + f.size.height / 2;
+        const hit_err = AXUIElementCopyElementAtPosition(app, @floatCast(cx), @floatCast(cy), &hit);
         var b4: [64]u8 = undefined;
         const hit_role = if (hit) |h| str(attr(h, "AXRole"), &b4) orelse "" else "";
-        check(std.mem.eql(u8, hit_role, "AXButton"), "the element at the button's centre is the button", .{});
+        // What was there instead, when it is not the button: another
+        // window over this one finds that window's element, and a point
+        // off every screen finds nothing (error -25200 or -25204).
+        var b5: [128]u8 = undefined;
+        const hit_title = if (hit) |h| str(attr(h, "AXTitle"), &b5) orelse "" else "";
+        check(std.mem.eql(u8, hit_role, "AXButton"), "the element at the button's centre ({d:.0},{d:.0}) is the button: {s} \"{s}\", error {d}", .{ cx, cy, hit_role, hit_title, hit_err });
         queries += 1;
         check(AXUIElementPerformAction(button, cf("AXPress")) == 0, "AXPress on the button", .{});
     } else check(false, "found a button", .{});

@@ -345,7 +345,15 @@ fn checkPresentedFrame(
     , .{ w, h, swapchain.scale, glyphs, worst, over1 });
     if (whole) std.debug.print("wrote docs/demo-window-macos.png\n", .{});
     std.debug.print("\n", .{});
+    if (max_difference) |most| if (worst > most) {
+        std.debug.print("that is more than --max-difference {d}\n", .{most});
+        return error.PresentedFrameDiffers;
+    };
 }
+
+/// `--max-difference`, as in window_demo.zig: the most a presented frame may
+/// differ from the software reference, or null to report without judging.
+var max_difference: ?u32 = null;
 
 const Crop = struct {
     path: []const u8,
@@ -842,6 +850,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (std.mem.eql(u8, a, "--capture")) capture = true;
         // As in window_demo.zig: the atlas starts N texels a side and grows.
         if (std.mem.eql(u8, a, "--atlas")) demo.atlas_side = try std.fmt.parseInt(u16, args.next() orelse return error.AtlasNeedsASide, 10);
+        if (std.mem.eql(u8, a, "--max-difference")) max_difference = try std.fmt.parseInt(u32, args.next() orelse return error.MaxDifferenceNeedsANumber, 10);
         if (std.mem.eql(u8, a, "--sweep")) sweep = 180;
         if (std.mem.eql(u8, a, "--type")) type_test = true;
         if (std.mem.eql(u8, a, "--telex")) telex = true;
@@ -914,7 +923,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     _ = t.flush();
     at.setDocument(demo.editable_node, doc);
     at.setFocus(demo.editable_node);
-    win.setAccessTarget(.{ .tree = &at, .layout = &t });
+    win.setAccessTarget(.{ .tree = &at, .layout = &t, .scene = &scene });
     defer win.setAccessTarget(null);
     var focus: Focus = .{ .win = win, .t = &t, .at = &at, .field = &field, .scene = &scene, .node = demo.editable_node, .force_tab_to_controls = focus_test };
     win.setPointerHook(.{ .ctx = &focus, .event = Focus.pointer });
@@ -1077,7 +1086,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 at = try ui.access.Tree.init(gpa, "zig-uikit");
                 try demo.buildUi(&t, &fonts);
                 at.setDocument(demo.editable_node, doc);
-                win.setAccessTarget(.{ .tree = &at, .layout = &t });
+                win.setAccessTarget(.{ .tree = &at, .layout = &t, .scene = &scene });
                 // The nodes were registered in the same order, so the ids
                 // are the same ones; the paint and the tree's focus are new.
                 focus.apply();
@@ -1372,8 +1381,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     4 => win.sendKey(kVK_Space, " ", " ", .{}),
                     5 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
                     6 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
-                    7 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
-                    8 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
+                    // By key code, so that Core Graphics makes the event
+                    // a keyboard would: Shift-Tab is U+0019 both with and
+                    // without modifiers. Made by hand with a plain Tab as
+                    // `charactersIgnoringModifiers`, it bound to
+                    // `insertTab:` and went forwards, and twelve steps of
+                    // this script failed on the first Mac that ran it.
+                    7 => win.sendKeyCode(kVK_Tab, .{ .shift = true }),
+                    8 => win.sendKeyCode(kVK_Tab, .{ .shift = true }),
                     9 => win.sendKey(kVK_Space, " ", " ", .{}),
                     10 => win.sendKey(kVK_Tab, "\t", "\t", .{}),
                     11 => win.sendKey(kVK_Space, " ", " ", .{}),
@@ -1386,10 +1401,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     // field's own key script.
                     14 => win.sendKey(kVK_DownArrow, down_arrow, down_arrow, .{}),
                     15 => win.sendKey(kVK_UpArrow, up_arrow, up_arrow, .{}),
-                    16 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
-                    17 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
-                    18 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
-                    19 => win.sendKey(kVK_Tab, "\x19", "\t", .{ .shift = true }),
+                    16 => win.sendKeyCode(kVK_Tab, .{ .shift = true }),
+                    17 => win.sendKeyCode(kVK_Tab, .{ .shift = true }),
+                    18 => win.sendKeyCode(kVK_Tab, .{ .shift = true }),
+                    19 => win.sendKeyCode(kVK_Tab, .{ .shift = true }),
                     20 => {
                         win.sendKeyCode(letterCode('a'), .{});
                         win.sendKeyCode(letterCode('a'), .{});

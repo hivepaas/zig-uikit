@@ -418,6 +418,26 @@ pub const Tree = struct {
         return self.by_element.get(el);
     }
 
+    /// The node layout element `el` belongs to: its own, or that of its
+    /// nearest registered layout ancestor, and the root when nothing above
+    /// it is registered.
+    ///
+    /// The question a hit test asks once it knows which box is under a
+    /// point. Which box is the scene's answer (`Scene.hitTest`), not this
+    /// tree's: walking down from the root through nodes whose bounds hold
+    /// the point never reaches a popover, because a popover is out of flow,
+    /// outside the bounds of the row that owns it, and painted over things
+    /// that are not its ancestors.
+    pub fn nodeAbove(self: *const Tree, layout: *const LayoutTree, el: Index) NodeId {
+        var at = el;
+        while (at != tree_mod.none) : (at = layout.parentOf(at)) {
+            if (self.by_element.get(at)) |n| {
+                if (self.get(n) != null) return n;
+            }
+        }
+        return root;
+    }
+
     pub fn children(self: *const Tree, id: NodeId) []const NodeId {
         const n = self.get(id) orelse return &.{};
         return n.children.items;
@@ -557,6 +577,63 @@ test "a node's parent is its nearest registered layout ancestor" {
     // The layout elements in between are not in the tree at all.
     try testing.expectEqual(@as(?NodeId, null), at.nodeFor(row));
     try testing.expectEqual(@as(usize, 3), at.count());
+}
+
+test "the node under a point is the painted box's, found through the scene" {
+    // A sidebar row owns a popover that sits out of flow over the main
+    // pane, on the popover layer; the popover holds a button. Under the
+    // button's centre the main pane's label is in layout too. Walking down
+    // from the root through bounds that hold the point finds the label,
+    // because the row that owns the popover does not hold it. What is on
+    // screen there is the button, and the scene says so.
+    const Scene = @import("scene.zig").Scene;
+    var lt = try LayoutTree.init(testing.allocator);
+    defer lt.deinit();
+    try lt.setStyle(lt.root(), .{ .axis = .row, .padding = 0 });
+    const side = try lt.appendChild(lt.root(), .{ .axis = .col, .width = .{ .fixed = 100 } });
+    const row = try lt.appendChild(side, .{ .height = .{ .fixed = 20 } });
+    const pop = try lt.appendChild(row, .{
+        .position = .absolute,
+        .left = 150,
+        .top = 0,
+        .width = .{ .fixed = 120 },
+        .height = .{ .fixed = 60 },
+        .padding = 10,
+    });
+    lt.setPaint(pop, .{ .layer = @import("paint.zig").layers.popover });
+    const button = try lt.appendChild(pop, .{ .width = .{ .fixed = 60 }, .height = .{ .fixed = 20 } });
+    const main = try lt.appendChild(lt.root(), .{ .width = .{ .grow = 1 } });
+    const label = try lt.appendChild(main, .{ .width = .{ .fixed = 300 }, .height = .{ .fixed = 200 } });
+    lt.layout(.{ .w = 400, .h = 300 });
+
+    var at = try Tree.init(testing.allocator, "demo");
+    defer at.deinit();
+    const r = try at.add(&lt, row, .{ .role = .list_item, .name = "Tài liệu" });
+    const b = try at.add(&lt, button, .{ .role = .button, .name = "Đồng ý" });
+    const l = try at.add(&lt, label, .{ .role = .static_text, .name = "nội dung" });
+    try testing.expectEqual(@as(?NodeId, r), at.parent(b));
+
+    var scene = Scene.init(testing.allocator);
+    defer scene.deinit();
+    _ = try scene.build(&lt);
+
+    const bb = lt.bounds(button);
+    const p: geometry.Point = .{ .x = bb.x + bb.w / 2, .y = bb.y + bb.h / 2 };
+    // The label is under the point in layout, and the row is not.
+    try testing.expect(lt.bounds(label).contains(p));
+    try testing.expect(!lt.bounds(row).contains(p));
+
+    const hit = scene.hitTest(p) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(b, at.nodeAbove(&lt, hit));
+    // A box with no node of its own belongs to its nearest registered
+    // ancestor: the popover's padding is the row's, and the main pane's
+    // own box, which nothing registered, is the root's.
+    try testing.expectEqual(r, at.nodeAbove(&lt, pop));
+    try testing.expectEqual(Tree.root, at.nodeAbove(&lt, main));
+    try testing.expectEqual(l, at.nodeAbove(&lt, label));
+    // A removed node does not answer.
+    at.remove(b);
+    try testing.expectEqual(r, at.nodeAbove(&lt, button));
 }
 
 test "ids are never reused, and a removed id answers null" {

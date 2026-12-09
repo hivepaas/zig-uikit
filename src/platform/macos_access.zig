@@ -52,6 +52,11 @@ const ic = ui.input_client;
 pub const Target = struct {
     tree: *access.Tree,
     layout: *const ui.Tree,
+    /// The last scene drawn, for hit testing: which box is on top at a
+    /// point is the scene's to say, because a popover is painted over
+    /// boxes it does not belong to. Without one, a hit test walks down the
+    /// tree by bounds, which never reaches anything out of flow.
+    scene: ?*const ui.Scene = null,
 };
 
 /// Calls into the tree, by method: the number spike D measured as 93 for
@@ -250,12 +255,18 @@ pub fn viewFocused(w: *Window, view: id) id {
     return elementFor(w, t.tree.focus) orelse view;
 }
 
-/// The deepest node under a screen point, or the view. Asked by VoiceOver's
-/// mouse-follows mode and by Accessibility Inspector's pointer.
+/// The node of the box on top under a screen point, or the view. Asked by
+/// VoiceOver's mouse-follows mode and by Accessibility Inspector's pointer.
 pub fn viewHitTest(w: *Window, view: id, screen: objc.CGPoint) id {
     w.access_stats.calls[@backingInt(Method.view_hit_test)] += 1;
     const t = w.access orelse return view;
     const p = w.screenPointToLayout(screen);
+    if (t.scene) |scene| {
+        const box = scene.hitTest(p) orelse return view;
+        const n = t.tree.nodeAbove(t.layout, box);
+        if (n == access.Tree.root) return view;
+        return elementFor(w, n) orelse view;
+    }
     var best: NodeId = access.Tree.root;
     var at: NodeId = access.Tree.root;
     descend: while (true) {

@@ -9,9 +9,11 @@
 # `fonts-droid-fallback` gives fontconfig a CJK font, without which the
 # fallback test has nothing to fall back to.
 #
-# macOS runs what a runner without a logged-in user can: the tests, the
-# Metal tests and the GPU demo. The window checks there move the real pointer
-# and switch the input source, and stay manual.
+# macOS runs the tests, the Metal tests and the GPU demo, and then every
+# window check (`tools/macos_window_checks.sh`). The runner is logged in,
+# has a display and a Metal device, and lets bash post events and ask other
+# processes' accessibility trees; it starts with only the U.S. input source,
+# so ABC and Simple Telex are enabled first.
 
 name: CI
 
@@ -120,10 +122,24 @@ jobs:
       - name: zig build gpu-demo
         run: zig build gpu-demo
 
-      - name: Keep what the demos wrote
+      - name: Input sources
+        run: |
+          swift tools/enable_input_sources.swift \
+            com.apple.keylayout.ABC \
+            com.apple.inputmethod.VietnameseIM.VietnameseSimpleTelex
+
+      - name: Window checks
+        run: |
+          zig build install
+          ZUK_CHECK_DIR="$RUNNER_TEMP/window-checks" \
+            sh tools/macos_window_checks.sh zig-out/bin/window_demo
+
+      - name: Keep what the checks and demos wrote
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: macos
-          path: docs/*.png
+          path: |
+            ${{ runner.temp }}/window-checks
+            docs/*.png
           if-no-files-found: ignore

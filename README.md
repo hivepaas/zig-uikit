@@ -4868,16 +4868,16 @@ DejaVu has no font for `日本語`. Without it, "a character the family lacks is
 shaped by a font that has it" has nothing to fall back to. That missing font
 is also why the Linux VM here has always failed that one test.
 
-**macOS** runs `test`, `demo`, `test-text`, `test-gpu` and `gpu-demo`. The
-Mac window checks move the real pointer and switch the input source, so they
-stay manual.
+**macOS** runs `test`, `demo`, `test-text`, `test-gpu` and `gpu-demo`, then
+every Mac window check (see "Every window check, on a Mac and in CI").
 
 Before the workflow was committed, its aarch64 steps were run in the same
 container on an Apple-silicon Mac, and every step and all 30 checks passed.
 The x86_64 steps could not be tried there. Rosetta will not run the x86_64
 binaries Zig builds (`rosetta error: bss_size overflow`), and under it the
 image's own `tar` cannot extract Zig either (`Function not implemented`). So
-the x86_64 job, like the macOS one, ran for the first time on GitHub.
+the x86_64 job, like the macOS one, ran for the first time on GitHub, and
+all three jobs passed on that first run.
 
 ## A check that was not checking
 
@@ -5675,6 +5675,89 @@ selection, substring and bounds all come from the live `Document` through
 `AXBoundsForRange` asks the same geometry callback the input method's
 `firstRectForCharacterRange:` does: one answer to §7's question for both
 clients.
+
+### Every window check, on a Mac and in CI
+
+`tools/macos_window_checks.sh` is the Mac's `compositor_checks.sh`. It runs
+ten checks, each in a directory of its own, one line a check:
+
+```sh
+zig build install
+sh tools/macos_window_checks.sh ./zig-out/bin/window_demo
+```
+
+```
+ok    capture    2s  reference within 1
+ok    type       4s  reference within 1
+ok    telex      3s  reference within 1; composed
+ok    atlas      4s  reference within 1; the glyph atlas grew 3 times, to 64x512, 68% full
+ok    click      3s  10 gestures, 0 wrong; reference within 1
+ok    focus      5s  30 steps, 0 wrong
+ok    cursor     2s  7 steps, 0 wrong
+ok    scroll    17s  5 checks, 0 wrong
+ok    resize     4s  live resizes 1, size changes during them 15, frames drawn during them 15
+ok    ax        10s  694 queries in all, 0 wrong
+10 passed, 0 failed; logs and images in /Users/runner/work/_temp/window-checks
+```
+
+That is the CI runner, at scale 1. On a Retina Mac the atlas starts the
+same and grows more (five times, to 64x2048), because the glyphs are twice
+the size.
+
+The script uses the machine it runs on. `cursor`, `scroll` and `resize`
+move the real pointer, and four checks switch the input source; each puts
+back what it changed. A check stopped by the time limit does not put it
+back. On a Mac someone is using, keep the keyboard and mouse still while it
+runs.
+
+The CI runner turned out to allow all ten checks. Asking it first, from a
+branch that existed only for the question:
+
+- It has a logged-in session, a display at scale 1 and Metal
+  (`Apple Paravirtual device`). `--capture` is within 1 of the reference
+  there, as it is on an Apple-silicon Mac.
+- Its TCC database gives `/bin/bash` Accessibility. Events posted with
+  `CGEventPost` arrive, and `ax_probe` may read another process's tree.
+- It starts with only the U.S. input source. ABC and Simple Telex are
+  installed but off, and `--type`, `--telex` and `--focus` stopped with
+  `InputSourceUnavailable`. `tools/enable_input_sources.swift` turns them on
+  with `TISEnableInputSource`, which takes effect at once. It is for a
+  machine that is thrown away afterwards.
+
+The first run found two bugs. Both were in checks nobody had been running,
+and both were on this Mac too.
+
+**The accessibility hit test had not found the button since 3 December.**
+At the OK button's centre, `AXUIElementCopyElementAtPosition` answered
+`AXStaticText`, the paragraph under the popover. Bisected, the first bad
+commit is cb91f7e, which made the popover a child of the selected sidebar
+row. `viewHitTest` walked down from the root through nodes whose bounds
+contain the point. A popover sits out of flow, outside the bounds of the
+row that owns it, so the walk never reached it and stopped at what lay
+underneath. The hit test now asks the scene which box is on top at that
+point, which is the question `Scene.hitTest` already answers for clicks.
+`access.Tree.nodeAbove` then gives the node that box belongs to: its own,
+or its nearest registered ancestor's. `ax.Target` takes the scene as
+`.scene`, and without one the hit test walks the tree as before. A
+`zig build test` case lays out a popover over a label that is not its
+ancestor: the scene finds the button where the label is the box underneath
+in layout. `ax_probe` also says now what it found instead, which is how the
+`AXStaticText` showed up.
+
+**Shift-Tab went forwards, so 12 of the 30 `--focus` steps failed.** The
+Mac's `--focus` script had grown with each widget and, as its own commit
+said, had never been run. Shift-Tab was a hand-made `NSEvent` whose
+`characters` were U+0019 (back-tab) and whose `charactersIgnoringModifiers`
+was a plain Tab. AppKit's key bindings matched the plain Tab and sent
+`insertTab:`. A Shift-Tab that Core Graphics makes from the key code has
+U+0019 in both fields and binds to `insertBacktab:`. The script now sends it
+by key code (`sendKeyCode`), as `--telex` already sent its letters, and
+passes 30 of 30. The toolkit had no bug here. The test was the one sending
+the wrong key.
+
+Both demos also take `--max-difference N` now (see "Every compositor
+check"). The Mac checks pass 1, because on both the Mac and the runner every
+capture is within 1.
 
 ### Not done on macOS
 
