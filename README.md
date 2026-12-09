@@ -1891,10 +1891,12 @@ they are missing. CI installs them and runs the checks under
 `dbus-run-session`. With a bus, every other check registers its tree too,
 and all 31 checks pass.
 
-Two things the check turned up and does not fix. Rows scrolled below the
-list's edge, and labels hanging past the window's right edge, are still
-`showing`: 42 of the 97 leaves the bridge calls showing cannot be seen.
-`showing` follows scrolled boxes, not the window. And importing Orca's input
+Two things the check turned up and does not fix. Of the 97 leaves the bridge
+calls `showing`, 42 cannot be seen: they are rows scrolled past the list's
+edge, or labels past the window's right edge. That is not new, and not an
+oversight. `showing` is sent for every node, on purpose; see "A lie the
+client requires" for what telling the truth would cost the list. The script
+therefore asks only at points that can be seen. And importing Orca's input
 event module with no display crashes in `XQueryPointer`: libatspi picks its
 X11 device. The script sets `WAYLAND_DISPLAY` to a placeholder when neither
 display is set.
