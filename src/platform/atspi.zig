@@ -114,6 +114,9 @@ comptime {
 /// removed, and after the edit it is gone.
 const Extra = struct {
     mirror: a11y.Mirror = .{},
+    /// `showing` as a client was last told it, so that a scene that moves
+    /// a node on or off screen sends a change and nothing else does.
+    showing: bool = true,
 };
 
 /// Either the synthetic application node or a node of the internal tree.
@@ -410,6 +413,35 @@ pub const Bridge = struct {
     /// `GetState` would answer. Nothing is sent when nothing moved, so a
     /// caller may hand over the result of a `setState` that changed nothing
     /// without checking first.
+    /// The scene was rebuilt: send `showing` for every node a scroll, a
+    /// resize or a new tree moved on screen or off it. Call it after each
+    /// `Scene.build` that rebuilt; it compares with what each node last
+    /// said, so a build that moved nothing sends nothing. Remembered even
+    /// with nobody listening, so a client that arrives later is not told
+    /// of changes it never saw the start of.
+    pub fn sceneBuilt(self: *Bridge) void {
+        const emit_now = self.emitting();
+        var id: ui.access.NodeId = 0;
+        while (id < self.access.nodes.items.len) : (id += 1) {
+            if (self.access.get(id) == null) continue;
+            const now = self.showingNow(id);
+            const ex = self.extraFor(id) orelse continue;
+            if (ex.showing == now) continue;
+            ex.showing = now;
+            if (!emit_now) continue;
+            var buf: [64]u8 = undefined;
+            self.emit(
+                self.pathOf(.{ .node = id }, &buf),
+                EV_OBJECT,
+                "StateChanged",
+                a11y.State.showing.changeName(),
+                if (now) 1 else 0,
+                0,
+                .none,
+            );
+        }
+    }
+
     pub fn stateChanged(self: *Bridge, id: ui.access.NodeId, was: ui.access.State) void {
         if (!self.emitting()) return;
         const n = self.access.get(id) orelse return;
@@ -631,10 +663,21 @@ pub const Bridge = struct {
             // nothing else about it is true.
             .app => a11y.StateSet.of(&.{ .enabled, .sensitive, .showing, .visible }),
             .node => |id| if (self.access.get(id)) |n|
-                a11y.statesOf(n, self.access.focus == id)
+                a11y.statesOf(n, self.access.focus == id).set(.showing, self.showingNow(id))
             else
                 .{},
         };
+    }
+
+    /// Whether node `id` is `showing` now: on screen in the last scene
+    /// drawn, or everywhere before there is one. See `a11y.showing`.
+    fn showingNow(self: *const Bridge, id: ui.access.NodeId) bool {
+        const n = self.access.get(id) orelse return false;
+        const scene = self.scene orelse return true;
+        // A scene that has not been built for this tree yet, or was thrown
+        // away with the last one, says nothing either way.
+        if (scene.boxes.items.len == 0) return true;
+        return a11y.showing(n, scene.onScreen(n.element));
     }
 
     fn parentOf(self: *const Bridge, t: Target) ?Target {

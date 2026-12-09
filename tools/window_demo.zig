@@ -1949,6 +1949,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         try demo.refreshBars(&t);
         const layout = t.flush();
         const built = try scene.build(&t);
+        // What a scroll or a new size moved on screen or off it.
+        if (built.rebuilt) if (bridge) |b| b.sceneBuilt();
         const cpu = nowNs() - t0;
 
         // The I-beam over the field where it is on top, and for the whole of

@@ -182,6 +182,9 @@ pub const State = enum(u6) {
             .focusable => "focusable",
             .focused => "focused",
             .sensitive => "sensitive",
+            // Sent by `Bridge.sceneBuilt`, from the scene, not by
+            // `stateChangesBetween`: no bit of `access.State` moves it.
+            .showing => "showing",
             else => unreachable,
         };
     }
@@ -386,6 +389,19 @@ pub fn statesOf(node: *const access.Node, focused: bool) StateSet {
         .scroll_x => s = s.with(.horizontal),
     };
     return s.set(.focused, focused);
+}
+
+/// Whether a node is `showing`, given whether any of its element is on
+/// screen (`Scene.onScreen`).
+///
+/// Told truthfully, except for a list's rows. Orca counts a set's members
+/// by `showing` unless they are in a list box or a combo box, so a list
+/// that said which of its rows are scrolled out of sight would be read as
+/// "1 of 2" and the rest with no position at all -- see "A lie the client
+/// requires" in the README. A row keeps `showing` wherever it is; what is
+/// *in* a row, and everything else, says where it is.
+pub fn showing(node: *const access.Node, on_screen: bool) bool {
+    return on_screen or node.role == .list_item;
 }
 
 // ----------------------------------------------------------------- text, in
@@ -928,6 +944,7 @@ test "one toolkit bit is two AT-SPI states, and an unmoved set is no signals" {
     try testing.expectEqualStrings("focusable", State.focusable.changeName());
     try testing.expectEqualStrings("editable", State.editable.changeName());
     try testing.expectEqualStrings("focused", State.focused.changeName());
+    try testing.expectEqualStrings("showing", State.showing.changeName());
 }
 
 test "the signals for a change land exactly on what statesOf then reports" {
@@ -1106,4 +1123,14 @@ test "a point a client sends is read back in layout units" {
     try testing.expectEqual(@as(f32, 46), p.y);
     // An unknown type is screen.
     try testing.expectEqual(@as(f32, -88), pointToLocal(12, 7, @fromBackingInt(@intCast(9)), 100, 200, parent).x);
+}
+
+test "showing is where the element is, except for a list's rows" {
+    var no_name: [0]u8 = .{};
+    var n: access.Node = .{ .id = 1, .role = .static_text, .name = &no_name, .element = 0, .state = .{}, .parent = 0 };
+    try testing.expect(showing(&n, true));
+    try testing.expect(!showing(&n, false));
+    // A row scrolled out of its list still shows, so Orca still counts it.
+    n.role = .list_item;
+    try testing.expect(showing(&n, false));
 }

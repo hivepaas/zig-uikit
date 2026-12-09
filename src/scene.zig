@@ -254,6 +254,11 @@ pub const Scene = struct {
     /// element is hit where its box is, as in the tree's own hit test, and not
     /// only where it has ink.
     boxes: std.ArrayList(HitBox) = .empty,
+    /// Indexed by element: set for each element in `boxes`, so whether
+    /// something has any part on screen is a lookup (`onScreen`) rather
+    /// than a walk of the boxes. What an accessibility bridge's `showing`
+    /// asks of every node it describes.
+    on_screen: std.DynamicBitSetUnmanaged = .{},
 
     stack: std.ArrayList(Frame) = .empty,
     layer_of: std.ArrayList(Layer) = .empty,
@@ -283,6 +288,7 @@ pub const Scene = struct {
         self.quads.deinit(self.gpa);
         self.owners.deinit(self.gpa);
         self.boxes.deinit(self.gpa);
+        self.on_screen.deinit(self.gpa);
         self.stack.deinit(self.gpa);
         self.layer_of.deinit(self.gpa);
         self.box_layer_of.deinit(self.gpa);
@@ -308,6 +314,7 @@ pub const Scene = struct {
     pub fn invalidate(self: *Scene) void {
         self.built_revision = 0;
         self.boxes.clearRetainingCapacity();
+        self.on_screen.unsetAll();
     }
 
     pub fn items(self: *const Scene) []const Quad {
@@ -316,6 +323,16 @@ pub const Scene = struct {
 
     pub fn ownerOf(self: *const Scene, quad_index: usize) Index {
         return self.owners.items[quad_index];
+    }
+
+    /// Whether any part of element `el` was on screen in the last build:
+    /// inside the window and inside every clip around it. Covered by
+    /// something painted over it still counts, as it does for AT-SPI's
+    /// `showing`; scrolled out of its box or past the window's edge does
+    /// not. False for every element before the first build and after
+    /// `invalidate`.
+    pub fn onScreen(self: *const Scene, el: Index) bool {
+        return el < self.on_screen.bit_length and self.on_screen.isSet(el);
     }
 
     /// The element on top at `p`, or null outside the window: the
@@ -378,6 +395,8 @@ pub const Scene = struct {
         try self.owners.ensureTotalCapacity(self.gpa, cap);
         try self.layer_of.ensureTotalCapacity(self.gpa, cap);
         try self.boxes.ensureTotalCapacity(self.gpa, els.len);
+        try self.on_screen.resize(self.gpa, els.len, false);
+        self.on_screen.unsetAll();
         try self.box_layer_of.ensureTotalCapacity(self.gpa, els.len);
 
         var multi_layer = false;
@@ -425,6 +444,7 @@ pub const Scene = struct {
                 }
             } else {
                 self.boxes.appendAssumeCapacity(.{ .rect = visible_part, .el = idx });
+                self.on_screen.set(idx);
                 self.box_layer_of.appendAssumeCapacity(layer);
                 if (layer != self.box_layer_of.items[0]) boxes_multi_layer = true;
 

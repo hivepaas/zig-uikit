@@ -12,10 +12,11 @@ it looks through that object's children with `Contains` itself. So a bridge
 that answers nothing still gets an answer -- the first child whose bounds
 hold the point, whatever is painted over it.
 
-For every leaf that is showing, this asks for the thing at the centre of
-the part of it that can be seen -- inside the window and inside every list
-or scroll pane around it -- as Orca would, and checks the answer three
-ways:
+Every leaf's `showing` has to agree with whether any of it can be seen --
+inside the window and inside every list or scroll pane around it -- except
+a list's row, which says it is showing wherever it is. Then for every leaf
+that can be seen this asks for the thing at the centre of the part that
+can, as Orca would, and checks the answer three ways:
 
 - it holds the point (`Contains`): whatever is named is really there;
 - it is the leaf itself, unless something painted over the leaf answered;
@@ -23,6 +24,9 @@ ways:
   the case a walk by bounds gets wrong: the popover belongs to a sidebar
   row and is outside that row's bounds, so the walk finds the paragraph the
   popover covers.
+
+Every row of every list has to come out of Orca as "N of M", M the number
+of rows: that is what the rows' `showing` is kept for.
 
 Prints one line for each leaf that answered as something else, and a count.
 Exits 1 when a check fails, 2 when the window is not on the bus. Needs `orca`
@@ -93,7 +97,7 @@ def walk(obj):
     n = AXObject.get_child_count(obj)
     if n == 0:
         r = extents(obj)
-        if AXUtilities.is_showing(obj) and r.width > 0 and r.height > 0:
+        if r.width > 0 and r.height > 0:
             leaves.append(obj)
     for i in range(n):
         ch = AXObject.get_child(obj, i)
@@ -103,7 +107,8 @@ def walk(obj):
 
 walk(window)
 
-buttons = [x for x in leaves if AXUtilities.is_button(x) and AXObject.get_name(x) == POPOVER_BUTTON]
+buttons = [x for x in leaves if AXUtilities.is_button(x) and AXObject.get_name(x) == POPOVER_BUTTON
+           and AXUtilities.is_showing(x)]
 if len(buttons) != 1:
     print(f"{len(buttons)} showing buttons are called {POPOVER_BUTTON!r}; want one")
     sys.exit(2)
@@ -130,11 +135,22 @@ def visible(leaf):
 wrong = 0
 covered = 0
 hidden = 0
+showing = 0
 for leaf in leaves:
+    # `showing` has to say whether the leaf can be seen, except on a list's
+    # row, which says it always (see "A lie the client requires").
+    v = visible(leaf)
+    says = AXUtilities.is_showing(leaf)
+    showing += says
+    if says and v is None and not AXUtilities.is_list_item(leaf):
+        print(f"  {label(leaf)}: showing, and out of sight -- WRONG")
+        wrong += 1
+    if not says and v is not None:
+        print(f"  {label(leaf)}: not showing, and in sight at {v} -- WRONG")
+        wrong += 1
     # The centre of what can be seen: a leaf half scrolled out of its list,
     # or hanging past the window's edge, is asked about where it shows.
-    v = visible(leaf)
-    if v is None:
+    if v is None or not says:
         hidden += 1
         continue
     x, y = (v[0] + v[2]) // 2, (v[1] + v[3]) // 2
@@ -162,6 +178,30 @@ for leaf in leaves:
         print(f"  {label(leaf)} at ({x},{y}): {label(got)}, painted over it -- ok")
         covered += 1
 
-print(f"{len(leaves)} leaves showing, {hidden} of them clipped out of sight;"
-      f" {covered} covered by something else, {wrong} wrong")
+# And the reason a row keeps `showing`: Orca counts a list's rows by it, so
+# every row of every list has to come out as "N of M" with M the number of
+# rows, scrolled out of sight or not.
+rows = 0
+
+
+def each(obj):
+    for i in range(AXObject.get_child_count(obj)):
+        ch = AXObject.get_child(obj, i)
+        if ch is not None:
+            yield ch
+            yield from each(ch)
+
+
+for lst in [x for x in each(window) if AXUtilities.is_list(x)]:
+    items = [x for x in (AXObject.get_child(lst, i) for i in range(AXObject.get_child_count(lst)))
+             if x is not None and AXUtilities.is_list_item(x)]
+    for k, it in enumerate(items):
+        rows += 1
+        pos, size = AXUtilities.get_position_in_set(it), AXUtilities.get_set_size(it)
+        if pos != k or size != len(items):
+            print(f"  {label(it)}: Orca says {pos + 1} of {size}, want {k + 1} of {len(items)} -- WRONG")
+            wrong += 1
+
+print(f"{len(leaves)} leaves, {showing} showing, {hidden} out of sight;"
+      f" {covered} covered by something else; {rows} list rows; {wrong} wrong")
 sys.exit(1 if wrong else 0)

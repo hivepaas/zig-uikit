@@ -1108,3 +1108,51 @@ test "a glyph with no ink stays in the run and out of the scene" {
     // reason it is kept.
     try testing.expectEqual(@as(f32, 12), t.text(label).caretX(2));
 }
+
+test "on screen is inside the window and every clip, and covered still counts" {
+    var t = try Tree.init(testing.allocator);
+    defer t.deinit();
+    // A box that clips, holding a row that fits and one scrolled out of it;
+    // a box hanging past the window's right edge; a child that overflows a
+    // parent which does not clip, back into the window; and a cover painted
+    // over the first row on a layer of its own.
+    const box = try t.appendChild(t.root(), .{ .axis = .col, .width = .{ .fixed = 100 }, .height = .{ .fixed = 40 } });
+    t.setPaint(box, .{ .clip_children = true });
+    const seen = try t.appendChild(box, .{ .width = .{ .fixed = 100 }, .height = .{ .fixed = 40 }, .flex_shrink = 0 });
+    const below = try t.appendChild(box, .{ .width = .{ .fixed = 100 }, .height = .{ .fixed = 40 }, .flex_shrink = 0 });
+    const past = try t.appendChild(t.root(), .{ .position = .absolute, .left = 500, .top = 0, .width = .{ .fixed = 50 }, .height = .{ .fixed = 10 } });
+    const holder = try t.appendChild(t.root(), .{ .position = .absolute, .left = 900, .top = 0, .width = .{ .fixed = 10 }, .height = .{ .fixed = 10 } });
+    const back = try t.appendChild(holder, .{ .position = .absolute, .left = -800, .top = 50, .width = .{ .fixed = 10 }, .height = .{ .fixed = 10 } });
+    const cover = try t.appendChild(t.root(), .{ .position = .absolute, .left = 0, .top = 0, .width = .{ .fixed = 100 }, .height = .{ .fixed = 40 } });
+    t.setPaint(cover, .{ .layer = ui.paint.layers.popover, .background = Color.white });
+    t.layout(.{ .w = 400, .h = 300 });
+    _ = t.flush();
+
+    var s = Scene.init(testing.allocator);
+    defer s.deinit();
+    // Nothing before the first build.
+    try testing.expect(!s.onScreen(seen));
+    _ = try s.build(&t);
+
+    try testing.expect(s.onScreen(box));
+    try testing.expect(s.onScreen(seen));
+    // Scrolled out of the box that clips it.
+    try testing.expect(!s.onScreen(below));
+    // Past the window's edge, and its parent, which does not clip, with it.
+    try testing.expect(!s.onScreen(past));
+    try testing.expect(!s.onScreen(holder));
+    // But a child that overflows back into the window is on it.
+    try testing.expect(s.onScreen(back));
+    // Covered is still on screen; the cover is too.
+    try testing.expect(s.onScreen(cover));
+
+    // Scrolled so the second row shows and the first does not.
+    _ = try t.scrollBy(box, 0, 40);
+    _ = t.flush();
+    _ = try s.build(&t);
+    try testing.expect(!s.onScreen(seen));
+    try testing.expect(s.onScreen(below));
+
+    s.invalidate();
+    try testing.expect(!s.onScreen(below));
+}

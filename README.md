@@ -1872,6 +1872,9 @@ three things:
 97 leaves showing, 42 of them clipped out of sight; 7 covered by something else, 0 wrong
 ```
 
+(Since "`showing`, told where it costs nothing", the line reads
+`97 leaves, 55 showing, 42 out of sight; 7 covered by something else; 29 list rows; 0 wrong`.)
+
 The seven covered leaves are the sidebar's labels under the popover. They
 answer as the popover's heading, its paragraphs, its check box and its
 button, which is what the picture shows there. With the method switched off,
@@ -1891,15 +1894,61 @@ they are missing. CI installs them and runs the checks under
 `dbus-run-session`. With a bus, every other check registers its tree too,
 and all 31 checks pass.
 
-Two things the check turned up and does not fix. Of the 97 leaves the bridge
-calls `showing`, 42 cannot be seen: they are rows scrolled past the list's
-edge, or labels past the window's right edge. That is not new, and not an
-oversight. `showing` is sent for every node, on purpose; see "A lie the
-client requires" for what telling the truth would cost the list. The script
-therefore asks only at points that can be seen. And importing Orca's input
-event module with no display crashes in `XQueryPointer`: libatspi picks its
-X11 device. The script sets `WAYLAND_DISPLAY` to a placeholder when neither
-display is set.
+Two things the check turned up. Of the 97 leaves the bridge called
+`showing`, 42 could not be seen: the text of fourteen file rows scrolled
+below the list's edge. `showing` was sent for every node, on
+purpose; see "A lie the client requires" for what telling the truth would
+cost the list. That was changed next, in "`showing`, told where it costs
+nothing". And importing Orca's input event module with no display crashes in
+`XQueryPointer`: libatspi picks its X11 device. The script sets
+`WAYLAND_DISPLAY` to a placeholder when neither display is set.
+
+### `showing`, told where it costs nothing
+
+"A lie the client requires" found the cost of a truthful `showing` in one
+place. Orca counts a set's members by it, so a `list` whose scrolled-out rows
+said so would be read as "1 of 2". It concluded that the whole state set had
+to keep lying. It does not: the lie is needed on a list's *rows* and nowhere
+else. Everything else now says where it is:
+
+- `Scene.onScreen(el)` says whether any part of an element was on screen in
+  the last build. That means inside the window and inside every clip around
+  it; a cover painted over it still counts, as AT-SPI's `showing` does.
+  `Scene.build` already kept a box for every such element, and the bitset
+  makes the question a lookup.
+- `a11y.showing(node, on_screen)` is that answer, except that a `list_item`
+  is `showing` wherever it is.
+- `Bridge.sceneBuilt()` is called after each build that rebuilt. It sends
+  `object:state-changed:showing` for every node whose answer moved, and
+  remembers the answer when nobody is listening.
+
+`a11y_at_point.py` now asks every leaf two more questions, and asks Orca for
+every list row's position:
+
+```
+97 leaves, 55 showing, 42 out of sight; 7 covered by something else; 29 list rows; 0 wrong
+```
+
+- A leaf that says `showing` must be visible, and a visible leaf must say
+  it. The 42 leaves that cannot be seen are the name, size and date of each
+  of the fourteen file rows below the list's edge. (The dates that hang past
+  the window's right edge still show in part, so they are visible.) With
+  the old unconditional `showing`, those are 42 wrong.
+- Every row of both lists must come out of Orca as "N of M", where M is the
+  number of rows: nine places and twenty files, 29 rows. With the rows
+  telling the truth as well, the twenty files become "1 of 6" to "6 of 6",
+  which is the cost the old chapter measured, measured again. A unit test
+  fails first.
+
+`window_demo --scroll --a11y-events` scrolls the list 200 steps. Watched with
+`dbus-monitor`, it sends 492 `showing` changes, 225 on and 267 off, as rows
+come into the list and leave it.
+
+The first run of that panicked. `State.changeName` names only the states the
+bridge announces, and `showing` had never been one. It is now, and has a
+test. The panic happened only with a listener, so the at-point check never
+reached it: under `dbus-run-session` the bus counts no listeners, and the
+bridge sends nothing. Only `--a11y-events`, which sends regardless, found it.
 
 A note for anyone reading the code: `DBusError` carries five one-bit bitfields,
 and Zig has no C bitfield support, so `translate-c` renders the whole struct as
@@ -3451,6 +3500,10 @@ from in AT-SPI and this list is not one: it would be lying about the role to
 tell the truth about the state. What is written down instead is the
 consequence — if clipping ever does reach the state set, the role has to
 become `list box` in the same commit, or the list shrinks to what fits.
+
+The cost is real and was measured again later. It is, however, the rows'
+cost alone: "`showing`, told where it costs nothing" tells the truth
+everywhere else and keeps a list's rows `showing`. The count stays whole.
 
 ### What a screen reader is still not told
 
