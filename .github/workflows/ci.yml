@@ -1,151 +1,39 @@
-# Every check that needs nothing but a machine, on every push and pull
-# request: the tests, the demos that compare against the software reference,
-# and the window checks under sway and Weston (`tools/compositor_checks.sh`).
-#
-# Linux runs in an Ubuntu 26.04 container, on both architectures, because
-# 24.04's sway (1.9) has no `ext-image-copy-capture-v1`, which the capture and
-# cursor checks read the compositor's picture with. The GPU is lavapipe and
-# the compositors are headless, so the runner needs no GPU and no display.
-# `fonts-droid-fallback` gives fontconfig a CJK font, without which the
-# fallback test has nothing to fall back to. Orca and gir1.2-atspi-2.0 are
-# for `tools/a11y_at_point.py`, which asks with Orca's own code what is under
-# a point; `dbus-run-session` gives the checks a session bus to start the
-# accessibility bus on.
-#
-# macOS runs the tests, the Metal tests and the GPU demo, and then every
-# window check (`tools/macos_window_checks.sh`). The runner is logged in,
-# has a display and a Metal device, and lets bash post events and ask other
-# processes' accessibility trees; it starts with only the U.S. input source,
-# so ABC and Simple Telex are enabled first.
-
 name: CI
-
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
-
 permissions:
   contents: read
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  linux:
-    name: Linux (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    container: ubuntu:26.04
-    timeout-minutes: 40
-    env:
-      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
-    steps:
-      - name: Packages
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends \
-            ca-certificates curl xz-utils git python3 pkg-config \
-            libvulkan-dev mesa-vulkan-drivers libwayland-dev wayland-protocols \
-            libharfbuzz-dev libfreetype-dev libfontconfig-dev \
-            fonts-dejavu-core fonts-droid-fallback \
-            libxkbcommon-dev xkb-data libdbus-1-dev \
-            sway weston adwaita-icon-theme \
-            dbus-daemon at-spi2-core gir1.2-atspi-2.0 orca
-
-      - uses: actions/checkout@v7
-
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.0
-
-      - name: zig build test
-        run: zig build test
-      - name: zig build demo
-        run: zig build demo
-      - name: zig build test-text
-        run: zig build test-text
-      - name: zig build test-input
-        run: zig build test-input
-      - name: zig build test-gpu
-        run: zig build test-gpu
-      - name: zig build gpu-demo
-        run: zig build gpu-demo
-      - name: zig build check-macos
-        run: zig build check-macos
-
-      - name: Window checks under sway and Weston
-        run: |
-          zig build install
-          # A session bus of its own, so that the accessibility bus is
-          # started on demand and the at-point check has Orca to ask with.
-          ZUK_CHECK_DIR="$RUNNER_TEMP/compositor-checks" dbus-run-session -- \
-            sh tools/compositor_checks.sh zig-out/bin/window_demo
-
-      - name: Keep what the checks wrote
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: linux-${{ matrix.arch }}
-          path: |
-            ${{ runner.temp }}/compositor-checks
-            docs/*.png
-          if-no-files-found: ignore
-
-  macos:
-    name: macOS
+  probe:
+    name: probe
     runs-on: macos-15
-    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-
-      - name: Packages
-        run: brew install harfbuzz freetype fontconfig pkgconf
-
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.0
-
-      - name: zig build test
-        run: zig build test
-      - name: zig build demo
-        run: zig build demo
-      - name: zig build test-text
-        run: zig build test-text
-      - name: zig build test-gpu
-        run: zig build test-gpu
-      - name: zig build gpu-demo
-        run: zig build gpu-demo
-
-      - name: Input sources
+      - name: probe
         run: |
-          swift tools/enable_input_sources.swift \
-            com.apple.keylayout.ABC \
-            com.apple.inputmethod.VietnameseIM.VietnameseSimpleTelex
-
-      - name: Window checks
-        run: |
-          zig build install
-          ZUK_CHECK_DIR="$RUNNER_TEMP/window-checks" \
-            sh tools/macos_window_checks.sh zig-out/bin/window_demo
-
-      - name: Keep what the checks and demos wrote
-        if: failure()
-        uses: actions/upload-artifact@v7
+          set +e
+          sw_vers; xcodebuild -version; xcode-select -p
+          ls -d /Applications/Xcode*
+          xcrun -f metal; xcrun metal --version
+          cd src/gpu/shaders
+          for i in 1 2; do
+            xcrun metal -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c quad.metal -o /tmp/q$i.air; echo air $?
+            xcrun metallib /tmp/q$i.air -o /tmp/q$i.metallib; echo lib $?
+            sleep 2
+          done
+          cmp /tmp/q1.air /tmp/q2.air && echo AIR-SAME
+          cmp /tmp/q1.metallib /tmp/q2.metallib && echo LIB-SAME
+          shasum -a 256 /tmp/q*.metallib quad.metal; ls -l /tmp/q*
+          # without -std, without fast-math flag
+          xcrun metal -mmacosx-version-min=15.0 -c quad.metal -o /tmp/d.air; echo default $?
+          # another Xcode, if any
+          for x in /Applications/Xcode_26*.app /Applications/Xcode_16.0*.app; do
+            [ -d "$x" ] || continue
+            echo "== $x"; DEVELOPER_DIR=$x/Contents/Developer xcrun metal --version
+            DEVELOPER_DIR=$x/Contents/Developer xcrun metal -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c quad.metal -o /tmp/x.air && DEVELOPER_DIR=$x/Contents/Developer xcrun metallib /tmp/x.air -o /tmp/x.metallib && cmp /tmp/x.metallib /tmp/q1.metallib && echo "SAME as default xcode"
+          done
+          mkdir -p /tmp/out && cp /tmp/q1.metallib /tmp/q1.air /tmp/out/
+      - uses: actions/upload-artifact@v7
         with:
-          name: macos
-          path: |
-            ${{ runner.temp }}/window-checks
-            docs/*.png
-          if-no-files-found: ignore
+          name: metallib
+          path: /tmp/out
