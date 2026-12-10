@@ -13,7 +13,7 @@ A declarative GPU UI toolkit for Zig.
 > across rows. Expect the API to change without notice.
 
 ```sh
-zig build test                           # 344 tests, no platform dependencies
+zig build test                           # 345 tests, no platform dependencies
 zig build demo                           # renders docs/demo.png, and checks the focus layer
 zig build bench -Doptimize=ReleaseFast   # what it costs
 zig build test-text                      # 40 tests, needs a font installed
@@ -4100,13 +4100,58 @@ The macOS script got **three** of the four steps, and not the hover one. Its
 no way to send a bare mouse-move through it at all; a hover step there needs
 an `NSMouseMoved` path that `src/platform/macos.zig` does not have.
 
-Those three steps are reasoning from the code, and this time something else
-will check that reasoning: since "Every window check, on a Mac and in CI" the
-Mac's `--focus` runs on a macOS runner with real `CGEventPost` events, where
-it was `30 steps, 0 wrong`. It is 33 steps now, and whether the three new
-ones are right is a question the next CI run answers rather than this
-paragraph. They have not been run here — this machine is not a Mac — and
-`zig build check-macos` type-checks them and nothing more.
+Those three steps are reasoning from the code, and something else checked
+that reasoning: since "Every window check, on a Mac and in CI" the Mac's
+`--focus` runs on a macOS runner with real `CGEventPost` events. It ran:
+
+```
+ok    focus      8s  33 steps, 0 wrong
+```
+
+The reasoning held. The run failed anyway, on a different check, and that is
+the next section.
+
+### What CI caught that nothing here could
+
+```
+FAIL  cursor     3s  exit 1: error: CursorScriptDiverged; 7 steps, 1 wrong
+```
+
+```
+the pointer on the popover, over the field: arrow, the wrong thing highlighted -- WRONG
+```
+
+The cursor was right. The *highlight* was wrong, and the highlight is what
+this chapter changed.
+
+`List.contains` asked `Tree.isWithin`, and the demo's popover is a layout
+child of the selected sidebar row — `appendChild(row, .{ .position =
+.absolute })`, in the popover layer. So by the tree the popover is inside the
+list, the list claimed its paint, the window's generic tint stayed off it,
+and a popover the list does not draw lost its highlight. `Paint.layer`
+already says what the mistake was: *the tree decides layout and ownership,
+layer decides what covers what*. `isWithin` answers the first question, and
+"is what is under the pointer mine to paint" is the second.
+
+`Tree.isWithinSameLayer` is that second question — inside by the tree, and in
+the same layer, where an element's layer is the nearest one set above it
+because `Paint.layer` moves a whole subtree. Both of the list's `contains`
+ask it now.
+
+Two things worth keeping about how this was found:
+
+- **Nothing runnable here would have caught it.** The Linux script that
+  asserts what is highlighted is `--cursor`, which needs `--vnc`, which needs
+  a user with a password this repository will not create. The compositor
+  suite's 31 checks never ask. The Mac's `cursor` check asks, and it is the
+  only one that does. So the walk asks now too, in `walkHoverOwnership`,
+  which runs in a plain `zig build demo` with no compositor at all — four
+  more checks, 95 to 99, and with the old `isWithin` two of them diverge.
+- **The other widgets still ask the ownership question.** `button`,
+  `check_box`, `radio` and `scroll_bar` all call `isWithin` in their
+  `contains`. That is latent, not a bug today, and only because nothing
+  anchors a popover inside any of them. It is written on `isWithin` itself
+  rather than fixed in four widgets without a test each.
 
 ## The Vulkan backend
 

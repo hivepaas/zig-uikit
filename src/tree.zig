@@ -687,12 +687,50 @@ pub const Tree = struct {
     /// hit test's answer -- is the thing under the pointer part of this
     /// widget -- when the answer is the deepest element and the widget is a
     /// box with a caret, a label and a selection inside it.
+    ///
+    /// This is ownership and nothing else. It says yes to a popover anchored
+    /// inside `ancestor`, which is painted over the top of it and drawn by
+    /// somebody else; for "is what is under the pointer *mine to paint*", use
+    /// `isWithinSameLayer`. `button`, `check_box`, `radio` and `scroll_bar`
+    /// still ask this one in their `contains`, which is latent and not a bug
+    /// today only because nothing anchors a popover inside any of them.
     pub fn isWithin(self: *const Tree, el: Index, ancestor: Index) bool {
         var e = el;
         while (e != none) : (e = self.parentOf(e)) {
             if (e == ancestor) return true;
         }
         return false;
+    }
+
+    /// The layer `el` is painted in: its own, or the nearest one set above
+    /// it, because `Paint.layer` moves an element *and its subtree*.
+    pub fn layerOf(self: *const Tree, el: Index) paint_mod.Layer {
+        var e = el;
+        while (e != none) : (e = self.parentOf(e)) {
+            const l = self.paint(e).layer;
+            if (l != 0) return l;
+        }
+        return 0;
+    }
+
+    /// Whether `el` is inside `ancestor` *and painted with it*: inside by the
+    /// tree, and in the same layer.
+    ///
+    /// The question `isWithin` answers is ownership, and for a widget asking
+    /// "is the thing under the pointer mine" that is the wrong question by
+    /// itself. A popover is laid out as a child of whatever it is anchored to
+    /// and painted over everything -- "the tree decides layout and ownership,
+    /// layer decides what covers what", as `Paint.layer` says -- so a widget
+    /// that owns the anchor owns the popover by the tree and does not own one
+    /// pixel of it on screen.
+    ///
+    /// Measured, on a Mac, in CI: the demo's popover is a child of the
+    /// selected sidebar row, so a list claiming its own paint with `isWithin`
+    /// claimed the popover's too, and the window's highlight went missing
+    /// where the pointer was over it -- `the pointer on the popover, over the
+    /// field: arrow, the wrong thing highlighted -- WRONG`.
+    pub fn isWithinSameLayer(self: *const Tree, el: Index, ancestor: Index) bool {
+        return self.isWithin(el, ancestor) and self.layerOf(el) == self.layerOf(ancestor);
     }
 
     /// Deepest element containing the point, or the root. Front-to-back within

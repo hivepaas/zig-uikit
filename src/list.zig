@@ -165,8 +165,12 @@ pub const Item = struct {
         }
     };
 
+    /// Whether `el` is this row's or something in it -- and painted with it.
+    /// Not a popover anchored to the row, which is the row's child by the
+    /// tree and over the top of everything on screen: see
+    /// `Tree.isWithinSameLayer`, which this cost a CI failure to learn.
     pub fn contains(self: Item, t: *const Tree, el: Index) bool {
-        return el != tree_mod.none and t.isWithin(el, self.box);
+        return el != tree_mod.none and t.isWithinSameLayer(el, self.box);
     }
 
     /// Writes this row's paint if what it is computed from has changed, and
@@ -340,8 +344,13 @@ pub const List = struct {
     /// it owns the paint there: the gap between two rows is the list's, and a
     /// generic highlight on it would be a second owner of a colour this
     /// widget decides.
+    ///
+    /// `isWithinSameLayer` and not `isWithin`, for a reason that cost a CI
+    /// failure: a popover anchored to a row is that row's child in the tree
+    /// and is painted over everything, so a list claiming it would take the
+    /// window's highlight off a popover it does not draw.
     pub fn contains(self: List, t: *const Tree, el: Index) bool {
-        return el != tree_mod.none and t.isWithin(el, self.box);
+        return el != tree_mod.none and t.isWithinSameLayer(el, self.box);
     }
 
     /// Lights the row under the pointer, and unlights the rest.
@@ -753,4 +762,38 @@ test "the list owns the paint between its rows, not just on them" {
     try testing.expectEqual(@as(?usize, null), h.l.indexOf(&h.t, h.l.box));
     try testing.expect(!h.l.contains(&h.t, h.t.root()));
     try testing.expect(!h.l.contains(&h.t, tree_mod.none));
+}
+
+test "a popover anchored to a row is the row's child and none of the row's paint" {
+    var h: Harness = undefined;
+    try h.init(.{ .one = 0 }, .{});
+    defer h.deinit();
+
+    // What the demo does: the popover hangs off the selected row, out of
+    // flow, in the popover layer. By the tree it is the row's child; on
+    // screen it covers the sidebar and the list draws none of it.
+    const pop = try h.t.appendChild(h.l.items[0].box, .{ .position = .absolute });
+    h.t.setPaint(pop, .{ .layer = 64 });
+    const inside_pop = try h.t.appendChild(pop, .{});
+    h.t.layout(.{ .w = 300, .h = 400 });
+    _ = h.t.flush();
+
+    // The list does not own it, so the window's own highlight still applies
+    // there. With `isWithin` in place of `isWithinSameLayer` all four of
+    // these go the other way, and the Mac's cursor check says "the wrong
+    // thing highlighted".
+    try testing.expect(!h.l.contains(&h.t, pop));
+    try testing.expect(!h.l.contains(&h.t, inside_pop));
+    try testing.expectEqual(@as(?usize, null), h.l.indexOf(&h.t, pop));
+    try testing.expectEqual(@as(?usize, null), h.l.indexOf(&h.t, inside_pop));
+
+    // And the row underneath does not light up because the pointer is on the
+    // popover over it.
+    h.l.setHovered(&h.t, inside_pop);
+    for (h.l.items) |it| try testing.expect(!it.state.hovered);
+
+    // The row itself is still the row's, which is the half that must not
+    // break while fixing the other.
+    try testing.expect(h.l.contains(&h.t, h.l.items[0].box));
+    try testing.expectEqual(@as(?usize, 0), h.l.indexOf(&h.t, h.l.items[0].box));
 }

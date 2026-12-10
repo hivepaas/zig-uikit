@@ -1499,6 +1499,9 @@ pub fn main() !void {
     std.debug.print("the pointer half, a Mac's rules (a click presses without focusing):\n", .{});
     wrong += walkPointer(&t, &at, &sc, ui.focus.Options.mac, editable_node);
 
+    std.debug.print("who owns the paint under the pointer:\n", .{});
+    wrong += walkHoverOwnership(&t);
+
     std.debug.print("the scroll bar, over the list this interface has:\n", .{});
     wrong += walkScroll(&t, &sc);
 
@@ -1830,6 +1833,45 @@ fn walkPointer(
             if (ok) "ok" else "WRONG",
         });
     }
+
+    return wrong;
+}
+
+/// Who owns the *paint* under the pointer, which is not who owns the node and
+/// had a different answer for one commit.
+///
+/// A widget that answers yes to `hoverControl` takes the window's generic
+/// highlight off that element. The popover is a layout child of the selected
+/// sidebar row, so a list asking `isWithin` rather than `isWithinSameLayer`
+/// claimed it, and the highlight went missing on a popover the list does not
+/// draw.
+///
+/// Caught on a Mac in CI by a check this walk did not have: the Linux script
+/// that asserts what is highlighted needs `--vnc`, so nothing a plain
+/// `zig build demo` runs had ever asked. It asks now, once -- the answer does
+/// not depend on whose focus rules are in force.
+fn walkHoverOwnership(t: *Tree) u32 {
+    var wrong: u32 = 0;
+    const cases = [_]struct { el: ui.Index, mine: bool, what: []const u8 }{
+        .{ .el = popover_el, .mine = false, .what = "the popover's paint is not the list's" },
+        .{ .el = nav_list.?.items[1].box, .mine = true, .what = "a row's paint is the list's" },
+        .{ .el = nav_list.?.box, .mine = true, .what = "and so is the gap between two rows" },
+    };
+    for (cases) |c| {
+        const owned = hoverControl(t, c.el);
+        if (owned != c.mine) wrong += 1;
+        std.debug.print("  {s} -- {s}\n", .{ c.what, if (owned == c.mine) "ok" else "WRONG" });
+    }
+    // And the row *under* a popover does not light because the pointer is on
+    // the popover above it.
+    _ = hoverControl(t, popover_el);
+    var lit = false;
+    for (nav_rows) |it| lit = lit or it.state.hovered;
+    if (lit) wrong += 1;
+    std.debug.print("  no row lights up under a popover over it -- {s}\n", .{if (lit) "WRONG" else "ok"});
+    // Left as it was found: nothing hovered, so what follows sees the paint
+    // this walk was handed.
+    _ = hoverControl(t, 0);
     return wrong;
 }
 
@@ -1998,6 +2040,7 @@ fn walkTreeShape(at: *const ui.access.Tree) u32 {
         "which is the selected one",
         &wrong,
     );
+
     check.is(
         pop_node != null and at.children(pop).len >= 4,
         "with its heading, paragraphs and controls inside it",
